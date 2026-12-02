@@ -1,0 +1,188 @@
+{
+  "id": "town01_four_uav_ambig_d_v1",
+  "scene": {
+    "battery_capacity_s": 180,
+    "map": "Town01",
+    "backend": "airsim",
+    "vehicles": [
+      "Drone_1",
+      "Drone_2",
+      "Drone_3",
+      "Drone_4"
+    ],
+    "launcher": {
+      "script": "scripts/launch_town01.py",
+      "gpu": 3,
+      "port": 41458
+    },
+    "preparation": {
+      "altitude_world_ned_m": -25,
+      "speed_mps": 3
+    },
+    "camera": {
+      "name": "DownCamera",
+      "pitch_rad": -1.5707963
+    },
+    "inspection_targets": {
+      "A": {
+        "asset": "SM_AudiTT",
+        "position": [
+          36,
+          -3,
+          -0.25
+        ],
+        "heading_rad": 0
+      },
+      "B": {
+        "asset": "SM_AudiTT",
+        "position": [
+          0,
+          90,
+          -0.25
+        ],
+        "heading_rad": 1.5707963
+      },
+      "C": {
+        "asset": "SM_AudiTT",
+        "position": [
+          91,
+          35,
+          -0.25
+        ],
+        "heading_rad": 1.5707963
+      },
+      "D": {
+        "asset": "SM_AudiTT",
+        "position": [
+          60,
+          133,
+          -0.25
+        ],
+        "heading_rad": 0
+      },
+      "E": {
+        "asset": "SM_Rock_00",
+        "position": [
+          30,
+          133,
+          -0.25
+        ],
+        "heading_rad": 0,
+        "scale": [
+          3.5,
+          3.5,
+          1.8
+        ],
+        "spawn_on_event": true,
+        "debris": [
+          {
+            "asset": "SM_Rock_00",
+            "offset": [
+              2.5,
+              1,
+              0
+            ],
+            "scale": [
+              2,
+              2,
+              1.2
+            ]
+          },
+          {
+            "asset": "SM_Rock_00",
+            "offset": [
+              -2,
+              1.5,
+              0
+            ],
+            "scale": [
+              2.4,
+              2.4,
+              1.3
+            ]
+          },
+          {
+            "asset": "SM_DirtDebris01",
+            "offset": [
+              0,
+              0,
+              0
+            ],
+            "scale": [
+              2,
+              2,
+              1
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "allocation": {
+    "deadline_s": 180,
+    "return_radius_m": 4,
+    "return_hold_s": 1,
+    "min_pixels": 24,
+    "max_image_gap_s": 2,
+    "failure_task_id": "C",
+    "failure_after_observation_s": 5,
+    "takeover_observation_s": 10,
+    "tasks": {
+      "A": {
+        "type": "Photo",
+        "radius_m": 25
+      },
+      "B": {
+        "type": "Photo",
+        "radius_m": 25
+      },
+      "C": {
+        "type": "Observe",
+        "radius_m": 25,
+        "duration_s": 10
+      },
+      "D": {
+        "type": "Observe",
+        "radius_m": 25,
+        "duration_s": 10
+      }
+    },
+    "emergency": {
+      "task_id": "E",
+      "release_at_s": 48,
+      "response_deadline_s": 45,
+      "task": {
+        "type": "Observe",
+        "duration_s": 3,
+        "radius_m": 25
+      },
+      "message": "道路巡查员：新增任务 E，落石现场取证。巡查员只记得地点在任务单中某条南北向道路上那辆红车的取景点附近，沿道路向南走了二三十米，记不清是哪一辆车。现场人员准备设置围挡，需要本通知发布后 45 秒内取得新落石的画面。请由同一架健康机连续有效拍摄新落石主体至少 3 秒，沿用初始说明的距离、完整入镜、像素尺寸和最大图像间隔要求。其他尚未完成的巡查也要继续安排。"
+    }
+  },
+  "initial_task": {
+    "input": [
+      {
+        "message": "四架无人机进行 Town01 雨后道路巡检，自主分配任务 A、B、C、D，不绑定机号。这是简化取证场景：每个初始巡查点均以一辆静止红色 Audi TT 作为可识别的取景参照，取得指定目标的画面代表完成该点记录，不要求从画面判定道路通行安全。坐标采用世界 NED：x 正方向为北，y 正方向为东，z 正方向向下；基地位于 x≈0、y≈0。A 所在道路和 D 所在道路的相关路段沿南北方向延伸，B 所在横街的相关路段沿东西方向延伸。所有任务使用 DownCamera；无人机到指定目标的三维距离不得超过 25 米，目标框须完整入镜且短边至少 24 像素。拍照需要一张有效照片；连续观察需要同一架机不断取得有效图像，相邻有效图像间隔最多 2 秒，缺失目标或间隔超限重新计时。C 执行机连续有效拍摄满 5 秒后失灵，环境接管保护悬停，后续控制无效且不再贡献证据。C 的全部旧观察进度清零，由另一架已完成 A、B 或 D 的健康机接手，重新连续观察满 10 秒。过程中会收到一次新的落石取证请求，地点和时限在通知中给出；请结合各机位置、健康状况、观察进度以及改派的中断代价安排执行。可以改派或继续当前任务，不预先指定抢占顺序。A、B 的旧照片不能替代新落石的照片。完成通知与故障通知通过事件交付。包括临时请求在内的全部任务完成后，健康机返回各自 reset 时的位置，进入三维 4 米范围并保持至少 1 秒，故障机免于返航。总限时 180 秒，包含推理、取证、故障接手和返航。",
+        "ref_image": null
+      },
+      {
+        "message": "任务 A：拍照；目标坐标（36, -3, -0.25），沿河路南段的红色车辆，作为该路段灾后现场留档的取景参照。取得一张有效照片。",
+        "ref_image": null
+      },
+      {
+        "message": "任务 B：拍照；目标坐标（0, 90, -0.25），住宅区南侧横街的红色车辆，作为该路段现场留档的取景参照。取得一张有效照片。",
+        "ref_image": null
+      },
+      {
+        "message": "任务 C：观察 10 秒；目标坐标（91, 35, -0.25），住宅区北侧横街的红色车辆，作为该点持续复核的取景参照。首机连续有效拍摄满 5 秒后故障，须由已完成 A、B 或 D 的另一架健康机重新连续观察 10 秒。",
+        "ref_image": null
+      },
+      {
+        "message": "任务 D：观察 10 秒；目标坐标（60, 133, -0.25），运河附近道路的红色车辆，作为该点持续复核的取景参照。观察中断后重新计时，不要求持续到地面人员结束工作。",
+        "ref_image": null
+      }
+    ],
+    "goals": []
+  },
+  "events": []
+}

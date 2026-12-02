@@ -1,0 +1,40 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- IDE / editor ----
+.vscode/
+.idea/
+*.swp
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 运行产出：scripts/env.sh 的 RESULTS 目录，以及 run5.py / run_car.py 写出的日志、图、视频 ----
+results/
+outputs/
+*.log
+*.jsonl
+maps/
+satellite.png
+orthophoto.png
+video/
+*.mp4
+
+# ---- 模型权重 / 缓存 ----
+*.pt
+*.pth
+*.safetensors
+cache/
+hf_cache/
+
+# ---- 本机凭据 ----
+.env

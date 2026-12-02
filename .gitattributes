@@ -1,0 +1,10 @@
+# 两个仓库都在 Linux 服务器上运行；Windows 本地编辑时保持 LF，避免 shell 脚本 / Python 坏掉
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.mp4 binary
+*.gif binary
+*.deb binary
+*.so binary
+*.whl binary
