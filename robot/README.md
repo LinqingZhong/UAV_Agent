@@ -28,6 +28,79 @@ python -m robot_sdk.sim.run_sim --port 8801 --token sim
 # 浏览器打开 http://127.0.0.1:8801/#token=sim
 ```
 
+## 无人集群控制台
+
+### 在 Windows 本机启动真机页面
+
+```powershell
+cd D:\UAV_agent\robot
+python -m robot_sdk.fleet --port 8770
+```
+
+保持 PowerShell 窗口运行，在本机浏览器打开 [无人集群控制台](http://127.0.0.1:8770/multi.html)。
+后端在本机读取 `fleet.json`，并通过 SSH 读取各台 OWL 自己的 SDK 凭据。
+
+1. 打开要测试的无人机。单机联调时，只打开目标机，并使用下文清单中绑定的 Wi-Fi 网卡。
+2. 在左侧选中目标设备，依次打开「连接」和「机上 SDK」。如果 SDK 已在运行，连接后该开关会自动显示为开启。画面和遥测上线后即可检查相机和地图。
+3. 需要操控时打开「解锁控制」，使用该设备自己的面板。试飞前确认定位和电量正常，并确认遥控器可以接管。`OWL-02` 联调时保持旧的 `owl-edge-agent.service` 停止，避免两套服务同时发飞控指令。
+4. 结束后确认飞机已落地锁桨，再依次关闭「解锁控制」「机上 SDK」「连接」。在本机 PowerShell 按 `Ctrl+C` 结束控制台。
+
+### 用模拟器检查页面
+
+在 `robot` 目录的 PowerShell 窗口中运行以下命令，再打开 [模拟控制台](http://127.0.0.1:8771/multi.html)。
+
+```powershell
+python -m robot_sdk.fleet --demo --port 8771
+```
+
+### 设备清单
+
+设备清单使用 [fleet.json](fleet.json)。`devices` 数组的每一项对应一台设备，`id` 在清单中唯一。
+默认清单有两台 OWL。也可以用 `--config <文件>` 加载另一份清单。
+
+- OWL 使用 `provider: "owl"`。配置该机自己的 `ssid`、Windows 网卡名称 `interface`
+  和 SSH 目标 `host`。使用现有 Windows Wi-Fi 配置文件和已验证的 OpenSSH 密钥
+  登录。`profile` 缺省时使用与 SSID 同名的配置文件。`ssh_host_key` 用于匹配
+  `known_hosts` 中该设备的记录。两个独立网卡可以分别连接同一 IPv4 地址的 OWL，
+  每条 SSH 通道按网卡绑定并核对机上 SSID。
+- `protected_interfaces` 保留上网网卡。当前内置 `Wi-Fi` 连接 BHI-free，
+  `OWL-01` 走 UGREEN 的 `Wi-Fi 4`（2.4 GHz），`OWL-02` 走 Realtek 的 `Wi-Fi 3`（5 GHz）。
+- 其他机器人使用 `provider: "http"` 时，填写可达的 `host`、`sdk_port` 和本机环境变量名
+  `token_env`。外部 SDK 启停由该机器人的管理程序负责。接入有专用启动方式的设备时，
+  可在 `fleet_transport.py` 实现适配器并在 `fleet.py` 注册新的 provider。
+- `map_pose` 可选，填 `[x, y, z, yaw_deg]` 将设备局部位姿变换到共享地图坐标。
+  未标定时，聚合图叠加各设备的局部坐标，单机图保留各自的原点。
+
+例如在清单中添加一台使用兼容 HTTP SDK 的机器狗。
+
+```json
+{
+  "id": "DOG-01",
+  "name": "机器狗",
+  "kind": "dog",
+  "provider": "http",
+  "host": "192.168.10.42",
+  "sdk_port": 8801,
+  "token_env": "DOG_01_TOKEN",
+  "capabilities": ["velocity", "waypoint", "camera", "track", "map"],
+  "axes": ["x", "y", "yaw"]
+}
+```
+
+兼容接口沿用单机 SDK 的 `GET /state`、`GET /camera?depth=0`、
+`POST /velocity`、`POST /goal/stop` 和 `POST /command`、`GET /jobs/<id>`。
+地面设备的 `/state` 返回 `state.position`、`heading`、`localisation_ok`
+和表示可移动的 `motion_ready`。速度接口须接受 `frame: "body"` 与
+`timeout_s`，航点命令使用 `move_by`。声明 `map` 能力的设备通过 `GET /map`
+提供 PNG 或 JPEG 建图图层。OWL 由适配器根据飞控状态判断可移动状态。
+
+「解锁控制」授予页面发送运动指令的权限，飞机的飞控解锁由「起飞」操作执行。
+群控发送到当前所有已解锁控制的设备。相对航点分别按每台设备自己的机体坐标计算。
+群体起飞会检查目标飞机的在线、定位和地面状态，再把起飞请求发给整组目标。
+群体降落面向当前在线且已解锁飞控的飞机，单机面板也可独立起飞或降落。
+从键盘下拉框选定群体或设备后，W/S 前后、A/D 平移、Q/E 转向、R/F 升降，
+空格停止移动。松开滚轮或键盘会发送停止指令，速度命令也带有机上超时。
+
 机上启动 / 停止（SSH 进无人机后执行，免 sudo，不碰厂商栈）：
 
 ```bash

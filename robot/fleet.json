@@ -1,0 +1,25 @@
+{
+  "protected_interfaces": ["Wi-Fi"],
+  "devices": [
+    {
+      "id": "OWL-01",
+      "name": "OWL mini3L",
+      "kind": "drone",
+      "provider": "owl",
+      "host": "192.168.2.20",
+      "ssh_host_key": "192.168.2.20",
+      "ssid": "owl3_ap-ad9b084e84861d3d",
+      "interface": "Wi-Fi 4"
+    },
+    {
+      "id": "OWL-02",
+      "name": "OWL mini3L",
+      "kind": "drone",
+      "provider": "owl",
+      "host": "192.168.2.20",
+      "ssh_host_key": "192.168.2.20",
+      "ssid": "owl3_ap-2fb24e5695e37dc9",
+      "interface": "Wi-Fi 3"
+    }
+  ]
+}
