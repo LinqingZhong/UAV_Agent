@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from .fleet_transport import DemoLink, FleetError, HttpLink, LOOPBACK, OwlLink, finite_list, interface_index
+from .mapping import FusionMap
 
 
 WEB = Path(__file__).resolve().with_name("web")
@@ -22,6 +23,7 @@ FILES = {
     "/multi.html": ("multi.html", "text/html; charset=utf-8"),
     "/multi.css": ("multi.css", "text/css; charset=utf-8"),
     "/multi.js": ("multi.js", "text/javascript; charset=utf-8"),
+    "/map3d.js": ("map3d.js", "text/javascript; charset=utf-8"),
 }
 LINK_TYPES = {"owl": OwlLink, "demo": DemoLink, "http": HttpLink}
 PALETTE = ("#087d70", "#4660aa", "#a65d19", "#a34777", "#567426", "#7556a1")
@@ -252,6 +254,19 @@ class Device:
             raise FleetError("地图图层需要 PNG 或 JPEG")
         return image
 
+    def map_frame(self):
+        with self.lock:
+            if not self.linked or not self.sdk or self.link.transport_lost():
+                return {'status': 'offline'}
+            endpoint = self.link.port, self.link.token
+        frame = self.link.request('/map3d', timeout=1.65)
+        with self.lock:
+            if not self.linked or not self.sdk or (self.link.port, self.link.token) != endpoint:
+                return {'status': 'offline'}
+        if not isinstance(frame, dict):
+            raise FleetError('设备未返回 3D 地图帧')
+        return frame
+
     def close(self):
         try:
             if self.jogging:
@@ -263,7 +278,7 @@ class Device:
 
 
 class Fleet:
-    def __init__(self, specs, protected_interfaces=()):
+    def __init__(self, specs, protected_interfaces=(), mapping=None):
         self.devices = {}
         endpoints = set()
         interfaces = set()
@@ -288,6 +303,28 @@ class Fleet:
                     interfaces.add(endpoint[2])
             self.devices[name] = Device(spec, PALETTE[len(self.devices) % len(PALETTE)])
         self.pool = ThreadPoolExecutor(max_workers=max(4, len(self.devices) * 2))
+        self.maps = FusionMap({device.id: device.transform for device in self.devices.values()}, mapping)
+        self.map_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.devices))))
+        self.map_stop = threading.Event()
+        self.map_thread = threading.Thread(target=self._collect_maps, name='fleet-mapping', daemon=True)
+        self.map_thread.start()
+
+    def _collect_maps(self):
+        sources = [device for device in self.devices.values() if 'map3d' in device.link.capabilities]
+        while not self.map_stop.wait(1.0):
+            for _ in self.map_pool.map(self._collect_map, sources):
+                pass
+
+    def _collect_map(self, device):
+        try:
+            frame = device.map_frame()
+            status = frame.get('status', 'ready')
+            if status == 'ready':
+                self.maps.ingest(device.id, frame)
+            else:
+                self.maps.set_status(device.id, status if status in ('offline', 'waiting', 'stale') else 'unavailable')
+        except (FleetError, ValueError, TypeError, OSError):
+            self.maps.set_status(device.id, 'unavailable')
 
     def state(self):
         return list(self.pool.map(lambda device: device.view(), self.devices.values()))
@@ -356,6 +393,9 @@ class Fleet:
         return list(self.pool.map(dispatch, targets))
 
     def close(self):
+        self.map_stop.set()
+        self.map_thread.join()
+        self.map_pool.shutdown()
         for device in self.devices.values():
             with device.lock:
                 device.close()
@@ -396,6 +436,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send((WEB / filename).read_bytes(), mime)
             if method == "GET" and path == "/api/fleet":
                 return self.send({"devices": fleet.state()})
+            if method == "GET" and path == "/api/maps":
+                return self.send(fleet.maps.view())
             if method == "GET" and path.startswith("/api/camera/"):
                 device = fleet.devices.get(path.rsplit("/", 1)[-1])
                 if device:
@@ -432,7 +474,7 @@ def main():
     parser.add_argument("--probe", metavar="ID", help="Check one configured link and report SDK status")
     args = parser.parse_args()
     config = {"devices": demo_inventory()} if args.demo else configuration(args.config)
-    fleet = Fleet(config["devices"], config.get("protected_interfaces", ()))
+    fleet = Fleet(config["devices"], config.get("protected_interfaces", ()), config.get("mapping"))
     try:
         if args.probe:
             result = fleet.batch({"action": "connect", "ids": [args.probe], "on": True})[0]

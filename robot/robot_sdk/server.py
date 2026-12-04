@@ -8,6 +8,7 @@ Endpoints (JSON unless noted):
     GET  /health                 -> {ok, kind, captain, mode, armed, airborne, battery_*, camera}
     GET  /state                  -> full telemetry snapshot (+ goal, gimbal) and teleop status
     GET  /camera?depth=0|1       -> image/jpeg, meta in header X-Image-Meta (depth as base64 .npy)
+    GET  /map3d                  -> current local occupied voxels and their localization frame
     POST /command {"op": "...", "params": {...}, "wait": true}
          ops: takeoff height_m | hover | land | goto x y z yaw | rotate dyaw | set_yaw yaw
               | move_by dx dy dz frame | set_gimbal pitch | return_home | land_smooth descend_to_m
@@ -197,6 +198,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'GET' and path == '/state':
                 return self._json({'ok': True, 'state': self.svc.robot.state(), 'teleop': self.svc.teleop.status(),
                                    'velocity': self.svc.robot.velocity_status()})
+            if method == 'GET' and path == '/map3d':
+                return self._json(self.svc.robot.local_map())
             if method == 'POST' and path == '/teleop':
                 keys = body.get('keys')
                 if not isinstance(keys, list):
@@ -297,6 +300,7 @@ def main() -> None:
                      max_position_m=cfg.get('max_position_m'),
                      backend=cfg.get('backend', 'native'), stop_vendors=bool(cfg.get('stop_vendors', False)),
                      ego=cfg.get('ego'),
+                     mapping=cfg.get('mapping'),
                      max_vel_mps=float(cfg.get('max_vel_mps', 1.0)), yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0))).start()
     srv = serve(robot, host=host, port=port, token=token, teleop_cfg=cfg.get('teleop') or {})
     try:

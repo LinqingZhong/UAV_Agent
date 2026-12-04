@@ -335,7 +335,7 @@ class OwlLink(HttpLink):
         self.ssh = []
         self.installed = False
         self.ssid = spec.get("ssid", "")
-        self.capabilities |= {"flight"}
+        self.capabilities |= {"flight", "map3d"}
         self.axes = frozenset(("x", "y", "z", "yaw"))
 
     def transport_lost(self):
@@ -434,7 +434,7 @@ class DemoLink(HttpLink):
         super().__init__(spec)
         self.can_start = True
         self.process = None
-        self.capabilities |= {"flight"}
+        self.capabilities |= {"flight", "map3d"}
         self.axes = frozenset(("x", "y", "z", "yaw"))
 
     def open(self):
@@ -447,6 +447,7 @@ class DemoLink(HttpLink):
             self.process = None
             return
         self.port = local_port()
+        self.map_epoch = uuid.uuid4().hex
         self.process = subprocess.Popen(
             [sys.executable, "-m", "robot_sdk.sim.run_sim", "--port", str(self.port), "--token", self.token],
             cwd=Path(__file__).resolve().parents[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -457,6 +458,27 @@ class DemoLink(HttpLink):
         except FleetError:
             self.switch_sdk(False)
             raise
+
+    def request(self, path, body=None, *, timeout=1.4):
+        if path != '/map3d':
+            return super().request(path, body, timeout=timeout)
+        state = super().request('/state', timeout=timeout)['state']
+        if not state['localisation_ok']:
+            return {'status': 'stale'}
+        # The two demo views share a wall and an object in a single metric scene.
+        tx, ty, tz, yaw = self.spec.get('map_pose') or (0, 0, 0, 0)
+        c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        scene = [(i*.15, 1.8, k*.15) for i in range(-18, 19) for k in range(10)]
+        scene.extend((i*.15, j*.15, k*.15) for i in range(-2, 3) for j in range(-7, -3)
+                     for k in range(6) if i in (-2, 2) or j in (-7, -4) or k == 5)
+        occupied = []
+        for x, y, z in scene:
+            local = (c*(x-tx)+s*(y-ty), -s*(x-tx)+c*(y-ty), z-tz)
+            if abs(local[0]-state['position'][0]) <= 2.1:
+                occupied.append(local)
+        return dict(status='ready', format='occupancy3d-v1', frame_id='world', epoch=self.map_epoch,
+                    stamp_s=time.time(), timestamp_source='receipt', voxel_m=.15, occupied=occupied,
+                    position=state['position'], heading=state['heading'])
 
     def close(self):
         self.switch_sdk(False)

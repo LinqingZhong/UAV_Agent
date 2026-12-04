@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>无人集群</title>
   <link rel="stylesheet" href="/multi.css">
+  <script defer src="/map3d.js"></script>
   <script defer src="/multi.js"></script>
 </head>
 <body>
@@ -68,10 +69,10 @@
     </div>
 
     <aside class="map-column" aria-labelledby="map-heading">
-      <div class="section-title"><h2 id="map-heading">地图与轨迹</h2></div>
+      <div class="section-title"><h2 id="map-heading">三维建图</h2></div>
       <section class="panel map-panel">
-        <div class="map-heading"><h3>全队位置</h3><span id="map-frame" class="muted">局部原点叠加</span></div>
-        <canvas id="fleet-map" aria-label="全队位置和轨迹"></canvas>
+        <div class="map-heading"><h3>全局融合图</h3><span id="map-frame" class="muted">等待地图数据</span></div>
+        <canvas id="fleet-map" aria-label="全局三维占据图和设备位置" title="拖动旋转，滚轮缩放，双击复位"></canvas>
         <div id="map-legend" class="map-legend"></div>
       </section>
       <div id="device-maps" class="device-maps"></div>
@@ -137,7 +138,7 @@
 
   <template id="map-template">
     <section class="panel map-panel">
-      <div class="map-heading"><div class="device-label"><i class="device-dot"></i><h3></h3></div><span class="coordinates"></span></div>
+      <div class="map-heading"><div class="device-label"><i class="device-dot"></i><h3></h3></div><span class="coordinates muted"></span></div>
       <canvas></canvas>
       <img class="map-image" alt="设备建图图层" hidden>
     </section>

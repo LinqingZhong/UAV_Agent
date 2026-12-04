@@ -90,7 +90,14 @@ python -m robot_sdk.fleet --demo --port 8771
   `token_env`。外部 SDK 启停由该机器人的管理程序负责。接入有专用启动方式的设备时，
   可在 `fleet_transport.py` 实现适配器并在 `fleet.py` 注册新的 provider。
 - `map_pose` 可选，填 `[x, y, z, yaw_deg]` 将设备局部位姿变换到共享地图坐标。
-  未标定时，聚合图叠加各设备的局部坐标，单机图保留各自的原点。
+  集群里没有显式配置任何 `map_pose` 时，第一台返回有效局部图的设备定义全局原点，其余设备的图等待标定。
+  填写外参后，用同一参考坐标系描述各设备的原点和 yaw。定位重置后的新图先保留在该设备的局部图里，重新标定后再开始一次融合。
+
+### 3D 占据融合
+
+右栏上方显示全局占据体素和已对齐的在线设备位置，下方显示每台设备当前的局部占据图。拖动旋转，滚轮缩放，双击复位。本机控制台运行期间按设备时间顺序持续采样，即使网页未打开也会积累已经观测到的区域。`fleet.json` 可用 `"mapping": {"voxel_m": 0.15, "max_voxels": 180000, "max_view_voxels": 16000}` 调节全局分辨率、体素池容量和网页绘制预算。
+
+OWL SDK 通过 `GET /map3d` 导出未膨胀的 EGO 局部占据图，设备配置的 `mapping.topic` 可改数据源。厂商的占据图消息没有有效源时间时，SDK 使用机上接收时刻。其他机器人在 `capabilities` 中声明 `map3d`，并通过同一接口提供 `format: "occupancy3d-v1"`、`frame_id`、`epoch`、`stamp_s`、`voxel_m` 和 `occupied`。`occupied` 是设备固定地图系下以米为单位的 XYZ 占据体素中心点，可附带同坐标系的 `position` 和弧度 `heading`。`epoch` 在局部地图坐标重置时更新。接口支持可选的 `free` 字段，用于清理同一设备先前的占据记录。OWL 的当前接口只提供已占据体素，局部滚动窗口里消失的体素会保留在全局图中。
 
 例如在清单中添加一台使用兼容 HTTP SDK 的机器狗。
 
@@ -108,7 +115,7 @@ python -m robot_sdk.fleet --demo --port 8771
 }
 ```
 
-兼容接口沿用单机 SDK 的 `GET /state`、`GET /camera?depth=0`、
+兼容接口沿用单机 SDK 的 `GET /state`、`GET /camera?depth=0`、`GET /map3d`、
 `POST /velocity`、`POST /goal/stop` 和 `POST /command`、`GET /jobs/<id>`。
 地面设备的 `/state` 返回 `state.position`、`heading`、`localisation_ok`
 和表示可移动的 `motion_ready`。速度接口须接受 `frame: "body"` 与

@@ -126,10 +126,11 @@ class Telemetry:
                     self._jumps += 1
                     self._last_jump_t = now
                     jump = True
-            if self._odom_history is not None and prev is not None and (jump or prev['frame'] != frame or now - prev_t > self._stale_s
+            if prev is not None and (jump or prev['frame'] != frame or now - prev_t > self._stale_s
                     or (stamp_s is not None and prev['stamp_s'] is not None and stamp_s < prev['stamp_s'])):
                 self._odom_epoch += 1
-                self._odom_history.clear()
+                if self._odom_history is not None:
+                    self._odom_history.clear()
             self._odom = dict(position=[p.x, p.y, p.z], velocity=[v.x, v.y, v.z], yaw=yaw, frame=frame,
                               stamp_s=stamp_s, epoch=self._odom_epoch)
             self._odom_t = now
@@ -172,6 +173,11 @@ class Telemetry:
             self._rc_channels = tuple(msg.channels)
 
     # ------------------------------------------------------------------ read
+    def localization_frame(self):
+        """Return the current localization frame and reset epoch for map consumers."""
+        with self._lock:
+            return (self._odom['frame'], self._odom_epoch) if self._odom else (None, self._odom_epoch)
+
     def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
         """Recover the pose exposed by snapshot for a specific sensor observation."""
         with self._lock:

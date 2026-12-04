@@ -6,9 +6,13 @@ const deviceCards = new Map();
 const feeds = new Map();
 const individualCards = new Map();
 const mapCards = new Map();
-const traces = new Map();
 const cameras = new Map();
 const maps = new Map();
+const globalMapView = new VoxelView($("#fleet-map"));
+const mapPalette = [[141, 187, 221], [232, 171, 148], [185, 169, 225], [144, 201, 182], [220, 198, 136], [225, 168, 196]];
+let mapSnapshot = null;
+let mapBusy = false;
+let mapDevicesKey = "";
 const pending = new Set();
 const axes = [
   { key: "x", label: "前后", negative: "后退", positive: "前进" },
@@ -363,131 +367,115 @@ function removeAbsent(entries, ids, cleanup) {
   }
 }
 
-function displayPosition(point, pose) {
-  if (!pose) return point;
-  const [offsetX, offsetY, offsetZ, yaw] = pose;
-  const angle = yaw * Math.PI / 180;
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  return [offsetX + c * point[0] - s * point[1], offsetY + s * point[0] + c * point[1], offsetZ + point[2]];
-}
-
-function track(device) {
-  if (!device.linked) {
-    traces.delete(device.id);
-    return;
+function mixMapColors(ids, colors) {
+  const sums = [0, 0, 0];
+  let count = 0;
+  for (const id of ids) {
+    const color = colors.get(id);
+    if (!color) continue;
+    for (let i = 0; i < sums.length; i++) sums[i] += color[i];
+    count++;
   }
-  if (!device.localised || !device.position || !device.capabilities.includes("track")) return;
-  if (!traces.has(device.id)) traces.set(device.id, []);
-  const trail = traces.get(device.id);
-  const last = trail.at(-1);
-  if (!last || Math.hypot(...device.position.map((value, index) => value - last[index])) >= 0.012) {
-    trail.push(device.position);
-    if (trail.length > 240) trail.shift();
-  }
-}
-
-function drawMap(canvas, list, aggregate) {
-  const size = canvas.getBoundingClientRect();
-  if (!size.width || !size.height) return;
-  const ratio = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(size.width * ratio);
-  canvas.height = Math.round(size.height * ratio);
-  const ctx = canvas.getContext("2d");
-  ctx.scale(ratio, ratio);
-  const { width: w, height: h } = size;
-  const lines = list.map(device => {
-    const pose = aggregate ? device.map_pose : null;
-    return {
-      device,
-      points: (traces.get(device.id) || []).map(point => displayPosition(point, pose)),
-      current: displayPosition(device.position, pose),
-      origin: displayPosition([0, 0, 0], pose),
-    };
-  });
-  const points = lines.flatMap(line => [line.origin, line.current, ...line.points]);
-  const xs = points.map(point => point[0]);
-  const ys = points.map(point => point[1]);
-  const minX = Math.min(-0.75, ...xs), maxX = Math.max(0.75, ...xs);
-  const minY = Math.min(-0.75, ...ys), maxY = Math.max(0.75, ...ys);
-  const scale = Math.min((w - 44) / (maxX - minX), (h - 36) / (maxY - minY));
-  const x = value => w / 2 + (value - (minX + maxX) / 2) * scale;
-  const y = value => h / 2 - (value - (minY + maxY) / 2) * scale;
-  const step = [0.25, 0.5, 1, 2, 5, 10, 20].find(value => scale * value >= 24) || 50;
-  ctx.strokeStyle = "#e6dcc5";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let g = Math.ceil((minX - 1) / step) * step; g <= maxX + 1; g += step) {
-    ctx.moveTo(x(g), 0);
-    ctx.lineTo(x(g), h);
-  }
-  for (let g = Math.ceil((minY - 1) / step) * step; g <= maxY + 1; g += step) {
-    ctx.moveTo(0, y(g));
-    ctx.lineTo(w, y(g));
-  }
-  ctx.stroke();
-  ctx.font = "11px system-ui, sans-serif";
-  ctx.fillStyle = "#74654a";
-  ctx.fillText(lines.length ? `网格 ${step} m` : "等待位置数据", 8, h - 9);
-  lines.forEach(({ device, points: positions, current }, index) => {
-    ctx.strokeStyle = device.color;
-    ctx.fillStyle = device.color;
-    ctx.lineWidth = 1.75;
-    ctx.beginPath();
-    positions.forEach(([px, py], pointIndex) => pointIndex ? ctx.lineTo(x(px), y(py)) : ctx.moveTo(x(px), y(py)));
-    ctx.stroke();
-    ctx.save();
-    ctx.translate(x(current[0]), y(current[1]));
-    ctx.rotate(-(device.heading || 0) - (aggregate ? (device.map_pose?.[3] || 0) * Math.PI / 180 : 0));
-    ctx.beginPath();
-    ctx.moveTo(7, 0);
-    ctx.lineTo(-4, -4);
-    ctx.lineTo(-4, 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
-    if (aggregate) ctx.fillText(device.id, Math.min(x(current[0]) + 9, w - 49), y(current[1]) - 7 - index % 4 * 12);
-  });
+  if (!count) return "#b9cbd7";
+  const density = Math.min(1.2, 1 + 0.1 * (count - 1));
+  return `rgb(${sums.map(sum => Math.round(255 - (255 - sum / count) * density)).join(", ")})`;
 }
 
 function renderMaps() {
-  const mapped = devices.filter(device => device.online && device.localised && device.position && device.capabilities.includes("track"));
-  const withMaps = devices.filter(device => device.online && (mapped.includes(device) || device.capabilities.includes("map")));
-  removeAbsent(mapCards, new Set(withMaps.map(device => device.id)), node => node.remove());
-  const legend = $("#map-legend");
-  legend.replaceChildren(...mapped.map(device => {
-    const node = colorize(document.createElement("span"), device);
+  const global = mapSnapshot?.global_map;
+  const local = mapSnapshot?.local_maps || {};
+  const colors = new Map(devices.map((device, index) => [device.id, mapPalette[index % mapPalette.length]]));
+  const fills = new Map();
+  const fillFor = ids => {
+    const key = ids.join("\0");
+    if (!fills.has(key)) fills.set(key, mixMapColors(ids, colors));
+    return fills.get(key);
+  };
+  const withMaps = devices.filter(device => device.linked &&
+    (device.capabilities.includes("map3d") || device.capabilities.includes("map")));
+  removeAbsent(mapCards, new Set(withMaps.map(device => device.id)), ({ node, view }) => {
+    view.dispose();
+    node.remove();
+  });
+
+  const contributors = new Set();
+  const cells = (global?.occupied || []).map(([x, y, z, ids]) => {
+    ids.forEach(id => contributors.add(id));
+    return [x, y, z, fillFor(ids)];
+  });
+  const positions = Object.entries(global?.positions || {})
+    .filter(([id]) => getDevice(id)?.linked)
+    .map(([id, pose]) => ({ ...pose, id }));
+  positions.forEach(({ id }) => contributors.add(id));
+  $("#map-legend").replaceChildren(...devices.filter(device => contributors.has(device.id)).map(device => {
+    const node = document.createElement("span");
+    node.style.setProperty("--device-color", fillFor([device.id]));
     node.className = "device-label";
     const dot = document.createElement("i");
     dot.className = "device-dot";
     node.append(dot, device.id);
     return node;
   }));
-  $("#map-frame").textContent = mapped.length && mapped.every(device => device.map_pose) ? "已配置共享坐标" : "局部原点叠加";
-  drawMap($("#fleet-map"), mapped, true);
+  $("#map-frame").textContent = global?.count
+    ? `${global.count.toLocaleString()} 个体素${global.anchor ? ` · ${global.anchor} 坐标` : ""}`
+    : "等待地图数据";
+  globalMapView.set(cells, positions, global?.voxel_m, "等待已对齐的占据数据");
+
   for (const device of withMaps) {
     if (!mapCards.has(device.id)) {
       const node = colorize(clone("map-template"), device);
       $("h3", node).textContent = device.id;
-      $("canvas", node).setAttribute("aria-label", `${device.id} 局部轨迹`);
+      const canvas = $("canvas", node);
+      canvas.setAttribute("aria-label", `${device.id} 三维局部占据图`);
+      canvas.title = "拖动旋转，滚轮缩放，双击复位";
       $("#device-maps").append(node);
-      mapCards.set(device.id, node);
+      mapCards.set(device.id, { node, view: new VoxelView(canvas) });
     }
-    const node = mapCards.get(device.id);
+    const { node, view } = mapCards.get(device.id);
+    const frame = local[device.id];
     const canvas = $("canvas", node);
-    canvas.hidden = !mapped.includes(device);
-    $(".coordinates", node).textContent = device.position?.map(value => value.toFixed(2)).join(" / ") || "";
-    if (!canvas.hidden) drawMap(canvas, [device], false);
     const image = $(".map-image", node);
     const url = maps.get(device.id)?.url;
-    image.hidden = !url;
-    if (url && image.getAttribute("src") !== url) image.src = url;
+    const ready = frame?.status === "ready";
+    const status = { offline: "地图离线", stale: "定位或点云已过期", waiting: "等待局部图", unavailable: "设备地图接口未就绪" };
+    const label = frame?.alignment === "reset" ? "定位已重置，待重新对齐"
+      : frame?.alignment === "uncalibrated" ? "待标定全局位姿"
+      : `${(frame?.occupied?.length || 0).toLocaleString()} 个体素`;
+    $(".coordinates", node).textContent = ready ? label : status[frame?.status] || "等待局部图";
+    canvas.hidden = !device.capabilities.includes("map3d") || (!ready && Boolean(url));
+    const localColor = fillFor([device.id]);
+    node.style.setProperty("--device-color", localColor);
+    const localCells = (frame?.occupied || []).map(([x, y, z]) => [x, y, z, localColor]);
+    const marker = ready && frame.position
+      ? [{ id: device.id, position: frame.position, heading: frame.heading }]
+      : [];
+    view.set(localCells, marker, frame?.voxel_m, "等待局部占据数据");
+    image.hidden = !url || !canvas.hidden;
+    if (url && !image.hidden && image.getAttribute("src") !== url) image.src = url;
+  }
+}
+
+async function pollMaps() {
+  if (mapBusy || document.hidden) return;
+  mapBusy = true;
+  try {
+    mapSnapshot = await request("/api/maps", { signal: AbortSignal.timeout(2500) });
+    renderMaps();
+  } catch {
+    // The 3D map is independent of command and telemetry polling.
+  } finally {
+    mapBusy = false;
   }
 }
 
 function render() {
   const linked = devices.filter(device => device.linked);
   const controlled = devices.filter(device => device.enabled && device.online);
+  const mapKey = linked.map(device => `${device.id}:${device.online}`).join("|");
+  if (mapKey !== mapDevicesKey) {
+    mapDevicesKey = mapKey;
+    renderMaps();
+  }
   for (const device of devices) updateDevice(device);
   $("#device-count").textContent = devices.length;
   $("#connection-count").textContent = linked.length;
@@ -520,7 +508,6 @@ function render() {
     select.value = selectable.includes(selected) || selected === "group" ? selected : "";
   }
   groupControls.refresh();
-  renderMaps();
 }
 
 async function poll() {
@@ -529,7 +516,6 @@ async function poll() {
   try {
     const result = await request("/api/fleet");
     devices = result.devices;
-    for (const device of devices) track(device);
     if (movement && movement.ids.some(id => !getDevice(id)?.enabled || !getDevice(id)?.motion_ready)) clearInputs();
     render();
   } catch (error) {
@@ -627,4 +613,7 @@ setInterval(heartbeat, 135);
 setInterval(poll, 450);
 setInterval(() => updateMedia(cameras, "camera"), 350);
 setInterval(() => updateMedia(maps, "map"), 3000);
+setInterval(pollMaps, 1200);
+renderMaps();
+pollMaps();
 poll();

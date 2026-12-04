@@ -22,6 +22,7 @@ from . import topics
 from .native import NativeControl
 from .camera import Camera, CameraError
 from .control import Control, ControlError, SafetyError
+from .map_feed import MapFeed
 from .telemetry import Telemetry
 
 __all__ = ['OwlRobot', 'ControlError', 'SafetyError', 'CameraError']
@@ -35,10 +36,12 @@ class OwlRobot:
                  min_takeoff_battery: float = 0.3, min_flight_battery: float = 0.2,
                  ros_node_name: Optional[str] = None, max_position_m: Optional[float] = None,
                  backend: str = 'native', stop_vendors: bool = False, max_vel_mps: float = 1.0,
-                 yaw_rate_dps: float = 45.0, ego: Optional[Dict[str, Any]] = None):
+                 yaw_rate_dps: float = 45.0, ego: Optional[Dict[str, Any]] = None,
+                 mapping: Optional[Dict[str, Any]] = None):
         self.tele = Telemetry(track_observations=backend == 'ego_planner',
                               **({'max_position_m': max_position_m} if max_position_m is not None else {}))
         self.cam = Camera(camera)
+        self.map_feed = MapFeed(self.tele, mapping)
         if backend == 'native':
             self.ctrl = NativeControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
                                       min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
@@ -121,6 +124,9 @@ class OwlRobot:
 
     def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         return self.cam.grab(depth=with_depth)
+
+    def local_map(self) -> Dict[str, Any]:
+        return self.map_feed.read(self.namespace)
 
     # ------------------------------------------------------------------ motion (delegates)
     def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:

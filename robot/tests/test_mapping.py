@@ -1,0 +1,59 @@
+import math
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace as Struct
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from robot_sdk.mapping import FusionMap
+from robot_sdk.owl.map_feed import cloud_xyz
+
+
+def frame(stamp, occupied, *, epoch='boot-0', free=None, position=(0.2, 0.2, 0.2)):
+    return dict(format='occupancy3d-v1', frame_id='world', epoch=epoch, stamp_s=stamp, voxel_m=.1,
+                occupied=occupied, free=free or [], position=position, heading=0.0, timestamp_source='receipt')
+
+
+class FusionTest(unittest.TestCase):
+    def test_ordered_local_snapshots_fuse_into_shared_frame(self):
+        shared = (.25, .25, .25)
+        fusion = FusionMap({'OWL': (0.,0.,0.,0.), 'DOG': (1.,0.,0.,90.)}, {'voxel_m': .1})
+        fusion.ingest('OWL', frame(50, [shared]))
+        fusion.ingest('OWL', frame(51, [(1.25, .25, .25)]))
+        fusion.ingest('OWL', frame(49, [(2.25, .25, .25)]))
+        fusion.ingest('DOG', frame(4, [(.25, .75, .25)], position=(.25,.75,.25)))
+        state = fusion.view()
+        self.assertEqual(state['global_map']['count'], 2)
+        colors = {tuple(p[:3]): p[3] for p in state['global_map']['occupied']}
+        self.assertEqual(colors[shared], ['DOG', 'OWL'])
+        self.assertEqual(state['local_maps']['OWL']['occupied'], [(1.25,.25,.25)])
+        self.assertAlmostEqual(state['global_map']['positions']['DOG']['heading'], math.pi/2)
+
+    def test_explicit_free_and_epoch_fencing(self):
+        shared = (.25,.25,.25)
+        fusion = FusionMap({'A': None, 'B': None}, {'voxel_m': .1})
+        fusion.ingest('A', frame(3, [shared]))
+        fusion.ingest('B', frame(100, [(1.25,.25,.25)]))
+        fusion.ingest('A', frame(4, [], free=[shared]))
+        self.assertEqual(fusion.view()['global_map']['count'], 0)
+        fusion.ingest('A', frame(5, [shared]))
+        fusion.ingest('A', frame(1, [(5.25,.25,.25)], epoch='boot-1'))
+        fusion.ingest('A', frame(6, [(6.25,.25,.25)]))
+        state = fusion.view()
+        self.assertEqual(state['global_map']['count'], 1)
+        self.assertEqual(state['global_map']['anchor'], 'A')
+        self.assertEqual(state['local_maps']['A']['alignment'], 'reset')
+        self.assertEqual(state['local_maps']['B']['alignment'], 'uncalibrated')
+        self.assertEqual(state['global_map']['positions'], {})
+
+    def test_cloud_decoder_handles_row_padding_and_non_finite_values(self):
+        fields = [Struct(name=name, offset=i*4, datatype=7, count=1) for i,name in enumerate('xyz')]
+        data = struct.pack('<fff', .25, -.5, 3) + b'pad!' + struct.pack('<fff', math.nan, 0, 1) + b'pad!'
+        message = Struct(width=1,height=2,fields=fields,is_bigendian=False,point_step=12,row_step=16,data=data)
+        self.assertEqual(cloud_xyz(message).tolist(), [[.25, -.5, 3.]])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -113,7 +113,9 @@ select { margin-left: 3px; max-width: 104px; }
 .map-panel { padding: 10px; }
 .map-heading { margin-bottom: 7px; }
 .map-heading .muted, .coordinates { font-size: .73rem; }
-.map-panel canvas { display: block; width: 100%; height: auto; aspect-ratio: 1.18; background: #faf5e8; border: 1px solid #e4d8bd; border-radius: 7px; }
+.map-panel canvas { display: block; width: 100%; height: auto; aspect-ratio: 1.18; background: #faf5e8; border: 1px solid #e4d8bd; border-radius: 7px; cursor: grab; touch-action: none; }
+.map-panel canvas:active { cursor: grabbing; }
+.map-panel [hidden] { display: none; }
 .device-maps { margin-top: 11px; gap: 10px; }
 .device-maps canvas { aspect-ratio: 1.7; }
 .map-image { display: block; width: 100%; max-height: 235px; object-fit: contain; margin-top: 8px; border-radius: 6px; }
