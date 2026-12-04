@@ -1,0 +1,27 @@
+{
+  "drone_id": 0,
+  "camera": "gimbal",
+  "hover_height_m": 1.0,
+  "min_takeoff_battery": 0.3,
+  "min_flight_battery": 0.2,
+  "max_position_m": 30.0,
+  "backend": "native",
+  "stop_vendors": false,
+  "max_vel_mps": 1.0,
+  "yaw_rate_dps": 45.0,
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8801,
+    "token": "env:OWL_TOKEN"
+  },
+  "teleop": {
+    "rate_hz": 5.0,
+    "speed_mps": 1.0,
+    "yaw_rate_dps": 45.0,
+    "max_lead_m": 0.5,
+    "max_height_m": 3.0,
+    "min_height_m": 0.3,
+    "max_radius_m": 10.0,
+    "deadman_s": 0.5
+  }
+}

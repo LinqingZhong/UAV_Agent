@@ -38,6 +38,7 @@ from benchmark.examples.recording import ObservationRecorder  # noqa: E402
 MAPS = {
     'Town01': {'area': [[0, 290], [-10, 230]], 'cruise': 6.0, 'dsm': str(HERE / 'Town01_dsm5_wide.json')},
     'TropicalIsland': {'area': [[-260, 260], [-260, 260]], 'cruise': 9.0, 'dsm': str(HERE / 'TropicalIsland_dsm5.json')},
+    'Blocks': {'area': [[-80, 60], [-100, 40]], 'cruise': 3.0, 'dsm': str(HERE / 'Blocks_dsm5_flat.json')},   # local smoke map: flat ground, no canopy
 }
 # Fixed-pattern baseline (--planner fixed): a hand-written mission script per task, no language model planning.
 # Parameters are copied by hand from the initial task text; events and notifications are ignored.
@@ -72,7 +73,7 @@ def case_cfg(name, d):
     """Runner settings derived from the public case file only (map, time budget, area, return requirement)."""
     sc = d.get('scene', {}) if isinstance(d.get('scene'), dict) else {}
     mp = sc.get('map', 'Town01')
-    mp = 'TropicalIsland' if mp == 'TropicalIsland' else 'Town01'
+    mp = mp if mp in MAPS else 'Town01'
     cfg = dict(MAPS[mp]); cfg['map'] = mp
     text = ' '.join(i.get('message', '') for i in d.get('initial_task', {}).get('input', []))
     budgets = [sc.get('battery_capacity_s')] + [d.get(k, {}).get('deadline_s') for k in ('allocation', 'aerial_delivery', 'delivery', 'navigation')]
@@ -94,7 +95,8 @@ def case_cfg(name, d):
     return cfg
 
 
-SAT = {'Town01': (170.0, 100.0, -80.0, 0.0), 'TropicalIsland': (0.0, 0.0, 20.92 - 80.0, 20.92)}
+SAT = {'Town01': (170.0, 100.0, -80.0, 0.0), 'TropicalIsland': (0.0, 0.0, 20.92 - 80.0, 20.92),
+       'Blocks': (-10.0, -30.0, -80.0, 0.0)}
 
 
 def jsonl(f, rec, lock=None):

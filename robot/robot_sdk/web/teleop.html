@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OWL 无人机控制台</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#0f1419;--panel:#1a2029;--line:#2a3340;--fg:#e6edf3;--dim:#8b98a5;--acc:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,"Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--bad);flex:none}
+.dot.ok{background:var(--ok)}
+main{display:grid;grid-template-columns:minmax(440px,2fr) minmax(300px,1fr) minmax(300px,1fr);gap:12px;padding:12px 16px}
+@media(max-width:1300px){main{grid-template-columns:minmax(440px,2fr) minmax(300px,1fr)}}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+#cam{width:100%;aspect-ratio:16/9;background:#000;border-radius:6px;object-fit:contain;display:block}
+#map{width:100%;aspect-ratio:1/1;background:#0b0f14;border:1px solid var(--line);border-radius:6px;display:block;margin-top:10px}
+.wp{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;margin-top:8px}
+.wp b{color:var(--dim);font-weight:500;white-space:nowrap}
+.wp input[type=number]{width:100%}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin-top:10px}
+.kv b{color:var(--dim);font-weight:500;white-space:nowrap}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+button{background:#243040;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px 12px;cursor:pointer;font-size:13px}
+button:hover{background:#2d3b4f}
+button:active{transform:translateY(1px)}
+button.danger{border-color:var(--bad);color:#fecaca}
+button.go{border-color:var(--ok)}
+button:disabled{opacity:.45;cursor:default}
+.keys span{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:1px 7px;margin:3px 2px 0 0;color:var(--dim);font-size:12px}
+.keys span.on{color:var(--fg);border-color:var(--acc);background:#1e2a44}
+#msg{white-space:pre-wrap;font:12px/1.5 ui-monospace,Consolas,monospace;color:var(--dim);max-height:130px;overflow:auto;margin-top:10px}
+#banner{padding:6px 10px;border-radius:6px;background:#3b1d1d;color:#fecaca;border:1px solid var(--bad);margin-top:10px;display:none}
+.pad{display:grid;grid-template-columns:repeat(3,58px);gap:6px;justify-content:center;margin-top:12px}
+.pad button{height:50px;font-size:15px;user-select:none;touch-action:none}
+.pad .blank{visibility:hidden}
+input{background:#0b0f14;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+.legend{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin-top:12px;color:var(--dim);font-size:13px}
+.legend b{color:var(--fg);font-weight:600}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>OWL mini3L 控制台</h1>
+  <span id="host" style="color:var(--dim)"></span>
+  <span style="flex:1"></span>
+  <input id="token" type="password" placeholder="token（留空=无）" style="width:220px">
+  <button onclick="saveToken()">连接</button>
+</header>
+<main>
+  <section class="panel">
+    <img id="cam" alt="相机画面">
+    <div class="kv">
+      <b>位置 x y z (m)</b><span id="pos">-</span>
+      <b>偏航 / 模式 / 解锁</b><span id="mode">-</span>
+      <b>电量 / 电压</b><span id="bat">-</span>
+      <b>Captain / 定位</b><span id="health">-</span>
+      <b>键盘控制</b><span id="tele">未激活</span>
+    </div>
+    <div id="banner"></div>
+    <div class="row">
+      <label style="color:var(--dim)">起飞高度 <input id="hgt" type="number" step="0.1" min="0.5" max="2.5" value="1.0" style="width:64px"> m</label>
+      <button class="go" id="b_takeoff" onclick="takeoffNow()">起飞</button>
+      <button id="b_hover" onclick="cmd('hover',{},5,'悬停/停止')">悬停 / 停止 (空格)</button>
+      <button class="danger" id="b_land_smooth" onclick="cmd('land_smooth',{descend_to_m:0.4},90,'平稳降落')">平稳降落</button>
+      <button class="danger" id="b_land" onclick="cmd('land',{},90,'直接降落')">直接降落</button>
+      <button onclick="cmd('return_home',{},120,'返回原点')">返回原点</button>
+      <label style="margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--dim)"><input type="checkbox" id="velmode" onchange="velModeToggle(this.checked)"> 速度模式（按住=恒速飞，松开=悬停）</label>
+<button onclick="gimbal(-10)">云台 -10°</button>
+      <button onclick="gimbal(10)">云台 +10°</button>
+    </div>
+    <div class="keys" id="keys"></div>
+    <div id="msg"></div>
+  </section>
+  <section class="panel">
+    <h3 style="margin:0 0 6px">键盘控制</h3>
+    <div style="color:var(--dim)">按住 = 持续运动，松开 = 立即悬停。0.5 s 收不到按键心跳也会自动悬停。</div>
+    <div class="pad">
+      <span class="blank"></span>
+      <button onpointerdown="pad('w',true)" onpointerup="pad('w',false)" onpointerleave="pad('w',false)" onpointercancel="pad('w',false)">▲</button>
+      <span class="blank"></span>
+      <button onpointerdown="pad('a',true)" onpointerup="pad('a',false)" onpointerleave="pad('a',false)" onpointercancel="pad('a',false)">◀</button>
+      <button onpointerdown="pad('f',true)" onpointerup="pad('f',false)" onpointerleave="pad('f',false)" onpointercancel="pad('f',false)">▼ 降</button>
+      <button onpointerdown="pad('d',true)" onpointerup="pad('d',false)" onpointerleave="pad('d',false)" onpointercancel="pad('d',false)">▶</button>
+      <button onpointerdown="pad('q',true)" onpointerup="pad('q',false)" onpointerleave="pad('q',false)" onpointercancel="pad('q',false)">↺ 左转</button>
+      <button onpointerdown="pad('r',true)" onpointerup="pad('r',false)" onpointerleave="pad('r',false)" onpointercancel="pad('r',false)">▲ 升</button>
+      <button onpointerdown="pad('e',true)" onpointerup="pad('e',false)" onpointerleave="pad('e',false)" onpointercancel="pad('e',false)">↻ 右转</button>
+    </div>
+    <div class="legend">
+      <b>W / S</b><span>前进 / 后退</span>
+      <b>A / D</b><span>左 / 右平移</span>
+      <b>Q / E</b><span>左转 / 右转</span>
+      <b>R / F</b><span>上升 / 下降</span>
+      <b>空格</b><span>悬停（停止一切运动）</span>
+      <b>方向键</b><span>等同 W A S D</span>
+    </div>
+  </section>
+  <section class="panel">
+    <h3 style="margin:0 0 6px">航点 / WAYPOINT</h3>
+    <div style="color:var(--dim)">相对 = 机体系（前 + / 左 + / 上 +），服务端按当前航向换算成 world 航点；绝对 = world 坐标。</div>
+    <div class="wp">
+      <b>模式</b><span><label><input type="radio" name="wpm" value="rel" checked onchange="wpMode()"> 相对（机体系）</label>　<label><input type="radio" name="wpm" value="abs" onchange="wpMode()"> 绝对（world）</label></span>
+      <b id="l1">前进 m</b><input id="wp1" type="number" step="0.1" value="1.0">
+      <b id="l2">左移 m</b><input id="wp2" type="number" step="0.1" value="0">
+      <b id="l3">上升 m</b><input id="wp3" type="number" step="0.1" value="0">
+    </div>
+    <div class="row">
+      <button class="go" id="b_wp" onclick="wpGo()">飞到航点</button>
+      <button id="b_wphome" onclick="wpHome()">回到起飞点</button>
+      <button onclick="wpFill()">填入当前位置</button>
+    </div>
+    <canvas id="map" width="480" height="480"></canvas>
+    <div class="legend"><b>绿点</b><span>起飞点</span><b>红圈</b><span>航点目标</span><b>蓝线</b><span>最近 60 s 轨迹</span><b>箭头</b><span>无人机（指向机头）</span></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const KEYS = ['w','a','s','d','q','e','r','f'];
+const NAMES = {w:'前进',s:'后退',a:'左移',d:'右移',q:'左转',e:'右转',r:'上升',f:'下降'};
+const base = location.origin;
+let token = localStorage.getItem('owl_token') || '';
+let keys = new Set(), lastSent = '', state = null, tele = null, busy = false;
+
+function hdr(extra){ const h = Object.assign({}, extra||{}); if(token) h['Authorization'] = 'Bearer ' + token; return h; }
+async function api(method, path, body, timeoutMs){
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), timeoutMs || 5000);
+  try {
+    const r = await fetch(base + path, {method, headers: hdr(body !== undefined ? {'Content-Type':'application/json'} : {}), body: body !== undefined ? JSON.stringify(body) : undefined, signal: ctl.signal});
+    const ct = r.headers.get('content-type') || '';
+    const data = ct.includes('json') ? await r.json() : await r.text();
+    if(!r.ok){ const e = new Error((data && data.error) || ('HTTP ' + r.status)); e.status = r.status; e.data = data; throw e; }
+    return data;
+  } finally { clearTimeout(t); }
+}
+function log(s){ const m = $('msg'); m.textContent = new Date().toLocaleTimeString() + '  ' + s + '\n' + m.textContent; }
+function banner(s){ const b = $('banner'); b.style.display = s ? 'block' : 'none'; b.textContent = s || ''; }
+
+$('token').value = token;
+if(location.hash.startsWith('#token=')){ token = decodeURIComponent(location.hash.slice(7)); localStorage.setItem('owl_token', token); $('token').value = token; history.replaceState(null, '', location.pathname); }
+function saveToken(){ token = $('token').value.trim(); localStorage.setItem('owl_token', token); log(token ? 'token 已更新' : 'token 已清空'); tick(); }
+$('host').textContent = base;
+
+async function tick(){
+  try {
+    const r = await api('GET', '/state', undefined, 2000);
+    state = r.state; tele = r.teleop; render();
+  } catch(e){ $('dot').className = 'dot'; banner('无法连接无人机服务 ' + base + ' : ' + e.message + (e.status === 401 ? '（token 不对，在右上角填写后点连接）' : '')); }
+}
+function render(){
+  if(!state) return;
+  const s = state;
+  const locWhy = s.localisation_ok ? '' : (s.odom_fresh ? (s.position_ok ? '跳变，等待稳定' : '发散：位置超 ' + s.max_position_m + ' m') : '过期 ' + s.odom_age_s + ' s');
+  $('dot').className = 'dot' + (s.captain && s.localisation_ok ? ' ok' : '');
+  const p = s.position || [0,0,0];
+  $('pos').textContent = p.map(v => v.toFixed(2)).join('  ') + (s.ground_z !== undefined && s.ground_z !== null ? '   离地 ' + (p[2] - s.ground_z).toFixed(2) + ' m' : '');
+  $('mode').textContent = (s.yaw_deg !== undefined ? s.yaw_deg.toFixed(0) + '°' : '-') + ' / ' + s.mode + (s.armed ? ' / 已解锁' : ' / 未解锁') + (s.airborne ? ' / 空中' : ' / 地面');
+  const bat = s.battery_fraction;
+  const batCls = bat === null || bat === undefined ? '' : (bat < 0.2 ? 'color:var(--bad);font-weight:600' : (bat < 0.3 ? 'color:var(--warn)' : ''));
+  $('bat').innerHTML = '<span style="' + batCls + '">' + (bat === null || bat === undefined ? '-' : (bat*100).toFixed(0) + '%') + '</span> / ' + (s.battery_voltage === null || s.battery_voltage === undefined ? '-' : s.battery_voltage.toFixed(1) + ' V');
+  $('health').textContent = (s.captain ? '在线' : '未运行') + ' / 定位' + (s.localisation_ok ? '正常' : locWhy);
+  const t = tele || {};
+  $('tele').textContent = t.active ? ('运动中 ' + (t.keys||[]).map(k => NAMES[k] || k).join('+') + '  目标 ' + (t.target ? [t.target.x, t.target.y, t.target.z].map(v => v.toFixed(2)).join(' ') : '-')) : ('未激活' + (t.last_stop ? '（' + t.last_stop + '）' : '') + (t.last_error ? '  错误: ' + t.last_error : ''));
+  const active = new Set((t && t.keys) || []);
+  $('keys').innerHTML = KEYS.map(k => '<span class="' + (active.has(k) ? 'on' : '') + '">' + k.toUpperCase() + ' ' + NAMES[k] + '</span>').join('');
+  if(!s.captain) banner('Captain 未运行（/control 无订阅者）：先在机上启动厂商 visquad.sh，再起飞。');
+  else if(!(s.localisation_ok)) banner('定位不可用（' + locWhy + '）：所有运动被拒绝。');
+  else if(busy) ;
+  else if(!(t && t.active) && !bannerReason()) banner('');
+  trail.push([p[0], p[1]]); if(trail.length > 200) trail.shift();
+  drawMap();
+}
+let bannerReason = () => '';
+
+let camBusy = false;
+async function cam(){
+  if(camBusy) return; camBusy = true;
+  try {
+    const r = await fetch(base + '/camera?depth=0&t=' + Date.now(), {headers: hdr(), signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined});
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    $('cam').src = URL.createObjectURL(await r.blob());
+  } catch(e){} finally { camBusy = false; }
+}
+
+function sendKeys(force){
+  const k = [...keys].sort().join('');
+  if(k === lastSent && !(force && keys.size)) return;   // unchanged keys: still refresh while held (deadman)
+  lastSent = k;
+  api('POST', '/teleop', {keys: [...keys]}, 2000).then(r => { tele = r; }).catch(e => { lastSent = ''; if(e.status !== 401) bannerReason = () => '键盘控制被拒绝: ' + e.message; });
+}
+function keyName(e){
+  if(e.target && e.target.tagName === 'INPUT') return null;
+  const m = {ArrowUp:'w', ArrowDown:'s', ArrowLeft:'a', ArrowRight:'d'};
+  const k = e.key === ' ' ? ' ' : (e.key.length === 1 ? e.key.toLowerCase() : m[e.key]);
+  return k === ' ' ? ' ' : (KEYS.includes(k) ? k : null);
+}
+window.addEventListener('keydown', e => {
+  const k = keyName(e); if(!k) return;
+  e.preventDefault();
+  if(k === ' '){ keys.clear(); sendKeys(); velLast = ''; if(!busy) cmd('hover', {}, 5, '悬停'); return; }
+  keys.add(k); if(!velMode) sendKeys(); else velTick();
+});
+window.addEventListener('keyup', e => { const k = keyName(e); if(!k) return; e.preventDefault(); keys.delete(k); if(!velMode) sendKeys(); else velTick(); });
+window.addEventListener('blur', () => { keys.clear(); sendKeys(); });
+document.addEventListener('visibilitychange', () => { if(document.hidden){ keys.clear(); sendKeys(); } });
+function pad(k, down){ if(down) keys.add(k); else keys.delete(k); sendKeys(); }
+
+// ---- velocity mode: held keys -> a velocity command (POST /velocity, body frame, deadman 0.6 s); none held -> hold
+let velMode = false, velTimer = null, velLast = '';
+const VKEY = {w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], r:[0,0,1], f:[0,0,-1]};
+const VSPEED = 0.8, VZ = 0.5, VYAW = 60;
+function velModeToggle(on){
+  velMode = on; keys.clear(); sendKeys(); velLast = '';
+  if(on && !velTimer) velTimer = setInterval(velTick, 200);      // keep refreshing the 0.6 s deadman while keys are held
+  if(!on && velTimer){ clearInterval(velTimer); velTimer = null; if(!busy) cmd('hover', {}, 5, '退出速度模式'); }
+  log(velMode ? '速度模式开启' : '速度模式关闭');
+}
+function velTick(){
+  if(!velMode) return;
+  let vx = 0, vy = 0, vz = 0, yr = 0;
+  for(const k of keys){ const v = VKEY[k]; if(v){ vx += v[0]; vy += v[1]; vz += v[2]; } if(k === 'q') yr += 1; if(k === 'e') yr -= 1; }
+  const sig = [vx,vy,vz,yr].join(',');
+  if(sig === '0,0,0,0'){ if(velLast && velLast !== '0,0,0,0'){ velLast = sig; api('POST', '/goal/stop', {}, 2000).catch(()=>{}); } return; }
+  if(sig === velLast) return;                  // unchanged: server-side 0.6 s deadman keeps it alive only while we refresh
+  velLast = sig;
+  const n = Math.hypot(vx, vy); if(n > 1){ vx /= n; vy /= n; }
+  api('POST', '/velocity', {vx: vx*VSPEED, vy: vy*VSPEED, vz: vz*VZ, yaw_rate: yr*VYAW*Math.PI/180, frame:'body', timeout_s:0.6}, 2000)
+    .then(r => { if(r.velocity) bannerReason = () => ''; }).catch(e => { bannerReason = () => '速度控制被拒绝: ' + e.message; });
+}
+
+function setBusy(b){ ['b_takeoff','b_hover','b_land_smooth','b_land','b_wp','b_wphome'].forEach(id => { $(id).disabled = b; }); }
+async function cmd(op, params, wait, label){
+  if(busy) return;
+  busy = true; setBusy(true); bannerReason = () => '';
+  keys.clear(); sendKeys();
+  log('→ ' + label);
+  try {
+    const r = await api('POST', '/command?wait=' + wait, {op, params}, (wait + 5) * 1000);
+    if(r.status === 'done') log('✓ ' + label + '  ' + JSON.stringify(r.result || {}));
+    else if(r.status === 'running') log('… ' + label + ' 仍在执行 (job ' + r.id + ')');
+    else { log('✗ ' + label + ': ' + (r.error && r.error.message)); bannerReason = () => label + ' 失败: ' + (r.error && r.error.message); }
+  } catch(e){
+    log('✗ ' + label + ': ' + e.message);
+    bannerReason = () => label + ' 失败: ' + e.message + (e.status === 401 ? '（token 不对）' : (e.status === 400 ? '' : ''));
+  } finally { busy = false; setBusy(false); }
+}
+function gimbal(d){ if(!state) return; cmd('set_gimbal', {pitch: (state.gimbal_pitch || 0) + d * Math.PI / 180}, 5, '云台 ' + (d > 0 ? '+' : '') + d + '°'); }
+
+// ---- waypoints: relative (body: forward/left/up -> service-side move_by) or absolute (world goto); home = where it took off
+let homePos = null, wpTarget = null, trail = [];
+function wpIsRel(){ return document.querySelector('input[name=wpm]:checked').value === 'rel'; }
+function takeoffNow(){
+  const h = Math.min(2.5, Math.max(0.5, parseFloat($('hgt').value) || 1.0));
+  if(state && state.position) homePos = state.position.slice();
+  wpTarget = null; trail = [];
+  cmd('takeoff', {height_m: h}, 45, '起飞 ' + h.toFixed(1) + ' m');
+}
+function wpMode(){ const rel = wpIsRel(); $('l1').textContent = rel ? '前进 m' : 'x (world)'; $('l2').textContent = rel ? '左移 m' : 'y (world)'; $('l3').textContent = rel ? '上升 m' : 'z (world)'; }
+function wpFill(){ if(!state) return; const p = state.position, rel = wpIsRel(); $('wp1').value = rel ? 1 : p[0].toFixed(2); $('wp2').value = rel ? 0 : p[1].toFixed(2); $('wp3').value = rel ? 0 : p[2].toFixed(2); }
+function wpGo(){
+  if(!state || busy) return;
+  const a = parseFloat($('wp1').value) || 0, b = parseFloat($('wp2').value) || 0, c = parseFloat($('wp3').value) || 0;
+  const p = state.position, h = state.heading || 0;
+  if(wpIsRel()){
+    const wx = p[0] + Math.cos(h) * a - Math.sin(h) * b, wy = p[1] + Math.sin(h) * a + Math.cos(h) * b;   // topics.body_to_world
+    wpTarget = [wx, wy, p[2] + c];
+    log('→ 航点(机体系) 前 ' + a + ' 左 ' + b + ' 上 ' + c + ' m  => world ' + [wx, wy, p[2] + c].map(v => v.toFixed(2)).join(' '));
+    cmd('move_by', {dx: a, dy: b, dz: c, frame: 'body'}, 60, '飞到航点');
+  } else {
+    wpTarget = [a, b, c];
+    log('→ 航点(world) ' + [a, b, c].map(v => v.toFixed(2)).join(' '));
+    cmd('goto', {x: a, y: b, z: c}, 60, '飞到航点');
+  }
+}
+function wpHome(){ if(!homePos || busy) return; wpTarget = homePos.slice(); log('→ 回到起飞点 ' + homePos.map(v => v.toFixed(2)).join(' ')); cmd('goto', {x: homePos[0], y: homePos[1], z: homePos[2]}, 60, '回到起飞点'); }
+function drawMap(){
+  const cv = $('map'), g = cv.getContext('2d'), W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  if(!state) return;
+  const p = state.position;
+  const pts = trail.concat(wpTarget ? [wpTarget] : [], homePos ? [homePos] : []);
+  let xmin = 1e9, xmax = -1e9, ymin = 1e9, ymax = -1e9;
+  for(const q of pts){ xmin = Math.min(xmin, q[0]); xmax = Math.max(xmax, q[0]); ymin = Math.min(ymin, q[1]); ymax = Math.max(ymax, q[1]); }
+  const span = Math.max(2.0, xmax - xmin, ymax - ymin) * 1.2;
+  const cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2, k = Math.min(W, H) / span;
+  const X = v => W / 2 + (v - cx) * k, Y = v => H / 2 - (v - cy) * k;      // world +y (left) is up
+  g.strokeStyle = '#2a3340'; g.lineWidth = 1; g.beginPath(); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+  g.fillStyle = '#8b98a5'; g.font = '12px system-ui'; g.fillText('俯视  窗口 ' + span.toFixed(1) + ' m  上 = world +y', 8, 14);
+  if(trail.length > 1){ g.strokeStyle = '#3b82f6'; g.lineWidth = 1.5; g.beginPath(); trail.forEach((q, i) => i ? g.lineTo(X(q[0]), Y(q[1])) : g.moveTo(X(q[0]), Y(q[1]))); g.stroke(); }
+  if(homePos){ g.fillStyle = '#22c55e'; g.beginPath(); g.arc(X(homePos[0]), Y(homePos[1]), 4, 0, 7); g.fill(); }
+  if(wpTarget){ g.strokeStyle = '#ef4444'; g.lineWidth = 2; g.beginPath(); g.arc(X(wpTarget[0]), Y(wpTarget[1]), 7, 0, 7); g.stroke(); }
+  const h = state.heading || 0;
+  g.save(); g.translate(X(p[0]), Y(p[1])); g.rotate(-h);                   // world heading is CCW; canvas y is down
+  g.fillStyle = '#e6edf3'; g.beginPath(); g.moveTo(11, 0); g.lineTo(-7, 6); g.lineTo(-4, 0); g.lineTo(-7, -6); g.closePath(); g.fill(); g.restore();
+  g.fillStyle = '#8b98a5'; g.fillText('x ' + p[0].toFixed(2) + '  y ' + p[1].toFixed(2) + '  航向 ' + (h * 180 / Math.PI).toFixed(0) + '°', 8, H - 8);
+}
+
+setInterval(tick, 300);
+setInterval(cam, 250);
+setInterval(() => sendKeys(true), 100);
+tick();
+</script>
+</body>
+</html>

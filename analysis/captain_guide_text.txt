@@ -1,0 +1,689 @@
+
+
+===== PAGE 1 ===== (images=0, chars=4011)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+Captain编程指南V1.5
+目录
+1. OWL无人机系统概述 ...................................................................................................................................... 2
+1.1. 硬件平台描述 ................................................................................................................................... 2
+1.2. OWL软件框架系统 ............................................................................................................................. 2
+1.3. 可扩展性 ...........................................................................................................................................4
+2. 控制流图 .......................................................................................................................................................4
+2.1. stereo_cam/itof模块 ..................................................................................................................... 5
+2.2. mavros模块 .......................................................................................................................................5
+2.3. vision_fusion模块 ......................................................................................................................... 5
+2.4. ego_planner模块 ............................................................................................................................. 6
+2.5. captain模块 .....................................................................................................................................6
+2.6. mavros controller模块 ..................................................................................................................6
+2.7. 无人机客⼾端 ................................................................................................................................... 7
+3. Captain编程简介 .......................................................................................................................................... 7
+3.1. captain处理流程 ............................................................................................................................. 7
+3.2. Plugin的配置流程 .............................................................................................................................. 9
+3.3. Plugin接⼝定义 ..................................................................................................................................9
+3.3.1. Mission Plugin ...................................................................................................................... 9
+3.3.2. Task Plugin ......................................................................................................................... 10
+3.3.3. Trajectory Plugin .............................................................................................................. 10
+3.3.4. 核⼼数据对象定义 ................................................................................................................ 11
+3.3.5. ⽀持库函数定义 ....................................................................................................................12
+4. 编程示例 .....................................................................................................................................................12
+4.1. 运行环境 .......................................................................................................................................... 12
+4.2. 安装与编译 .......................................................................................................................................13
+4.3. 配置和试运⾏ ................................................................................................................................... 13
+4.4. plugin例⼦列表 ................................................................................................................................13
+4.5. 创建新的task ................................................................................................................................... 16
+
+===== PAGE 2 ===== (images=1, chars=362)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+1. OWL无人机系统概述
+1.1. 硬件平台描述
+Captain模块主要功能是协调管理无人机飞行任务, OWL智能无人机平台系统基于OWL猫头鹰无人机硬件上运行，考虑
+到调试方便，软件框架及其中部分软件模块也可以在VISIM仿真平台上调试运⾏。以OWL mini3为例，无人机硬件结构
+如下图所⽰：
+◆ 飞控模块运⾏开源的 PX4 开源固件
+◆ 机载电脑上运⾏了 Ubuntu20.04 操作系统，以及ROS1 框架下的无人机算法和应⽤
+◆ 通过 wiﬁ 链接的客户端 APP 可以访问无人机应⽤的数据和对无人机的控制
+1.2. OWL软件框架系统
+OWL智能无人机软件是⼀整套系统框架，基于该可扩展的框架，可以实现⼀系列⽤⼾业务领域相关的功能。框架结构如
+下图所⽰：
+
+===== PAGE 3 ===== (images=1, chars=330)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+◆ 系统层：
+⌑ 硬件平台：⽀持OWL⽆⼈机平台和VISIM仿真平台
+⌑ 采⽤Ubuntu 20.04操作系统
+⌑ 提供传感器，硬件加速等模块的Linux的驱动
+◆ 中间件层：
+⌑ ROS：使⽤ROS1的中间件软件框架
+⌑ PX4：⻜控模块，⽀持独⽴硬件和SITL仿真
+⌑ MAVROS服务：与PX4交互的服务节点
+⌑ Stereo，iToF服务：双⽬视觉采集及深度图⽣成的服务节点
+⌑ VIO 服务：基于双⽬视觉实现定位的服务节点
+⌑ Planner服务：实现路径规划及避障功能的服务节点
+⌑ Media服务：采集视频的编解码及⽹络传输功能的服务节点Tracker服务：实现⽬标识别及跟踪功能的服务
+节点
+
+===== PAGE 4 ===== (images=1, chars=721)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+⌑ Gimbal服务：实现云台⻆度控制功能的服务节点
+⌑ Monitor服务：对系统状态检测的服务节点
+◆ 控制层：
+⌑ captain服务：管理⽆⼈机飞行任务的服务节点
+⌑ Mission Plugin： 提供⽤户⾃⾏开发mission的接⼝插件，由⼀系列内建或⾃开发的Task组成，⽤于控制
+⽆⼈机实现由多个任务组成的整体业务逻辑
+⌑ Task Plugin：提供⽤户⾃⾏开发的task接⼝插件，⽤于控制⽆⼈机完成单独的⼯作任务
+⌑ Trajectory Plugin：提供⽤户⾃⾏开发的trajectory插件，为某⼀类任务⽣成⻜⾏轨迹的功能
+⌑ Mavros Controller：⽤于向⻜控发控制命令的独⽴服务节点
+◆ 地⾯端
+⌑ QGC：通⽤地⾯端，可管理⻜控，并可以实时显⽰云台拍摄的视频信号
+⌑ Rviz Tools：基于Rviz实现的界⾯控制端，可监看地图及⻜⾏轨迹，并向⽆⼈机发出控制命令
+⌑ RC： 无人机遥控器
+1.3. 可扩展性
+基于OWL智能无人机系统框架，可以⽐较⽅便的扩展，便于实现客⼾需要的业务逻辑
+◆ 基于Linux操作系统及标准内核版本，⽅便增加对新加⼊传感器设备的驱动⽀持中间件层基于ROS框架，
+新增算法和服务以ROS节点加⼊系统中⽐较便捷
+◆ captain管理服务将业务逻辑结构化为Mission，Task，Trajectory对象概念，并且这些对象以动态库⽅
+式替换和扩展，便于规划客⼾⾃有业务逻辑。
+◆ 地面端采用开源的QGC软件，⽤⼾也可以基于QT开发⽤⼾操作界⾯，且实现跨平台操作
+2. 控制流图
+以OWL mini3为例：
+控制流图
+
+===== PAGE 5 ===== (images=0, chars=1426)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+注：captain编程不涉及visbot_media/ros_tracker模块，这两个模块的内容参见用户手册
+2.1. stereo_cam/itof模块
+stereo_cam模块控制USB连接的双目硬件，同时接收双目的硬时钟同步信号。Stereo_cam会根据配置⽣成双目
+图像、视差图、深度图和点云图。ROS的启动⽂件在launch/stereo_cam.launch, 双目的内外参在roscd
+vins/config 目录下。 模块输出的主要ROS topic：
+◆ /stereo_cam/left/image_raw
+◆ /stereo_cam/right/image_raw
+◆ /stereo_cam/depth
+◆ /stereo_cam/cloud_point
+itof模块控制MIPI连接的iToF传感器，同时进行相应的后端处理，并生成深度图。ROS的启动⽂件在
+launch/visbot_itof.launch, 双目的内外参在conﬁg/config_file.yaml。 模块输出的主要ROS topic：
+◆ /visbot_itof/depth
+需要注意：双目和itof的深度图功能实时只能使用一个,目前使用的是itof的深度图。
+2.2. mavros模块
+mavros是基于1.5.0版本（https://github.com/mavlink/mavros）。 我们做了如下修改：
+◆ 坐标系的修改和静态TF的发布
+◆ 修改了/mavros/local_position/odom的坐标系为“world”
+模块输出的主要ROS topic：
+◆ /mavros/imu/data_raw： IMU原始数据
+◆ /mavros/local_position/odom: 飞控融合后无人机位置
+◆ /mavros/state ：PX4状态
+模块主要的输⼊ROS topic：
+◆ /mavros/vision_pose/pose ： VIO定位信息
+◆ /mavros/setpoint_raw/local ：目标点 （位置/速度/加速度控等）
+◆ /mavros/setpoint_position/local ：目标点（位置控）
+◆ /mavros/set_mode ： PX4状态控制
+2.3. vision_fusion模块
+我们使⽤VINS_Fusion作为双目定位模块（https://github.com/HKUST-Aerial-Robotics/VINS-Fusion）。 主要
+修改如下：
+◆ 接收stereo_cam模块发出的双目图像和mavros发出imu消息。
+◆ 消息定义可以在conﬁg/stereo中的yaml⽂件⾥修改。双目的内参，双目相机和IMU之间的外参也在这⾥修
+改。
+◆ 具体参数的标定⽅法可以参⻅kalibr⼯具说明和⽹上教程。
+◆ 发布world坐标系下的/mavros/vision_pose/pose。Mavros会转换到map坐标系，进⽽发送给飞控。
+◆ VINS_Fusion的⼯作原理，可以参⻅其官⽅⽹站。
+模块主要的输⼊ROS topic：
+◆ /stereo_cam/left/image_raw 和 /stereo_cam/right/image_raw
+◆ /mavros/imu/data_raw
+
+===== PAGE 6 ===== (images=0, chars=1374)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+模块主要的输出ROS topic：
+◆ /mavros/vision_pose/pose： VIO的定位信息，以20hz提供给飞控
+2.4. ego_planner模块
+我们适配了ego-planner项目来作为避障导航模块，详情可以参⻅（https://github.com/ZJU-FAST-Lab/EGO-
+Planner-v2）。 并做了如下修改：
+◆ 去除了模拟器，取⽽代之的是mavros_controller，来控制PX4。删除了
+src/uav_simulator/Utils/rviz_plugins；
+◆ 增加了/reference/ﬂatsetpoint消息，这个消息传递规划好的路径给captain,后者再发送
+setpoint_local 给飞控。
+◆ 采⽤深度图和飞控的位姿（/mavros/local_position/odom）作为ego-planner的输⼊。
+模块主要的输⼊ROS topic：
+◆ /mavros/local_position/odom: 无人机的当前位置
+◆ /visbot_itof/depth：iToF的深度图
+◆ /visbot_itof/extrinsic：深度图对应相机的位置
+◆ /planning/goal： 触发planner的目标
+◆ /planning/cmd： planner开始和结束等命令
+模块主要的输出ROS topic：
+◆ /planning/trajectory：接到目标后，planner会实时避障计算路径，并发出轨迹规划的信息
+2.5. captain模块
+为了控制无人机的飞行任务，需要管理和链接上⾯各个无人机算法模块，我们使⽤captain模块完成这些控制。
+同时该模块采⽤可扩展结构设计，使得⽤⼾可以基于现有平台进⾏⼆次开发，将⾃有的控制流程和算法可以⽆
+缝的嵌⼊到整个系统流程之中。
+◆ 启动时读取配置⽂件，得到mission名称及参数，转⼊对应的Task任务和对应的Trajectory对象， 并开
+始执⾏
+◆ 接收/control 消息，随时响应外部命令，包括起⻜，降落，开始demo，结束demo，解锁，上
+◆ 锁，切换定位模式，切换避障模式等。
+◆ 接收/mavros/rc/in消息，随时响应外部命令，包括模式切换，开始demo任务，结束demo任务等。
+◆ 可以通过修改配置⽂件，装⼊定制的各类plugin并执⾏。
+模块主要的输⼊ROS topic：
+◆ /control : 响应外界的各种命令
+◆ /mavros/rc/in ：遥控器的通道
+◆ /mavros/local_position/odom: 飞控融合后无人机位置
+◆ /mavros/local_position/velocity_local: 飞控融合后⽆⼈机速度
+◆ /mavros/state ：PX4状态
+模块主要的输出ROS topic：
+◆ /reference/ﬂatsetpoint: 计算后生成的⻜⾏轨迹点
+◆ /planning/cmd：ego-planner开始、结束等命令
+◆ /planning/goal: ego-planner 的目标
+2.6. mavros controller模块
+
+===== PAGE 7 ===== (images=0, chars=875)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+为了提⾼系统稳定性，将给飞控发控制命令的相关功能单独从Captain中剥离出来整合为独⽴进程-Mavros
+controller模块。在其他软件出现意外错误时，无人机⻜⾏控制能够继续正常⼯作，以减少炸机概率。
+主要⼯作：监听/reference/ﬂatsetpoint消息，转换成setpoint_local消息发送给mavros，最终控制PX4。
+模块主要的输⼊ROS topic：
+◆ /reference/ﬂatsetpoint: captain计算后给出的⻜⾏轨迹点
+◆ /mavros/local_position/odom: 飞控融合后无人机位置
+◆ /mavros/local_position/velocity_local: 飞控融合后⽆⼈机速度
+◆ /mavros/state: PX4状态
+模块主要的输出ROS topic：
+◆ /mavros/setpoint_raw/local: 送给飞控的⻜⾏位置信息
+◆ /mavros/cmd/arming: 控制飞控桨叶加解锁
+◆ /mavros/set_mode: 设置飞控模式
+2.7. 无人机客⼾端
+⽤⼾可以配置Ubuntu系统和ROS1的客⼾端，通过以下配置可以和无人机建⽴远程ROS连接。进⽽通过RVIZ远程监控无
+人机状态，或者通过发布/control消息等⽅式来控制无人机任务。
+◆ ROS远程连接
+机载电脑上的软件已经配置成ROS MASTER。客⼾端可以通过如下命令设置本地ROS环境：
+>export ROS_IP=192.168.2.本机IP
+>export ROS_MASTER_URI=http://192.168.2.20:11311
+#然后运行“rosnode list”查看ROS节点，来检测连接是否正常。
+>rosnode list
+◆ RVIZ中常⽤的监看及控制
+上述ROS连接成功后，可以运⾏rviz图形界⾯显⽰ROS消息结果。
+3. Captain编程简介
+3.1. captain处理流程
+
+===== PAGE 8 ===== (images=1, chars=180)
+北京威斯博科技有限公司 2026/06/24
+0
+/
+如上图所⽰，caption在启动中动态装⼊下述三类对象：
+◆ Mission对象：在BuildMissionInfo虚函数中创建Task列表
+◆ Task对象：在Run虚函数中实现当前任务的执⾏
+◆ Trajectory对象：为了实现多个任务共享使⽤轨迹⽣成功能，将Trajectory抽象为对象便于复⽤
+
+
+===== PAGE 9 ===== (images=0, chars=1925)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+注意：Task对象根据实际需求，可能不创建Trajectory对象，也可能创建多个Trajectory对象
+3.2. Plugin的配置流程
+通过编写新的Mission、Task、Trajectory插件，可以扩展captain以实现⽤⼾定制的的功能。⼤体流程如下：
+◆ Captaion sdk对外暴露Mission、Task、Trajectory基类接⼝定义
+◆ ⽤户只需要在此接⼝上实现扩展功能，所有的扩展类需要使⽤CLASS_LOADER_REGISTER_CLASS()宏注册
+◆ 这些扩展的对象编译成动态链接库
+◆ 在captain的launch⽂件设置动态链接库路径，定义启动时加载的mission名称和遥控器触发的Demo任务
+等参数
+<node pkg="captain" type="captain_node" name="captain" output="screen" >
+<param name="plugin_base_path" value="$(find captain)/../../lib/libcaptain_plugin.so" /> //动态链接库路径
+<param name="captain_ext_path" value="$(find captain_extend)/config/captain_ext.json" /> //配置文件路径
+<param name="start_task" value="TrackerTask" /> //遥控器demo任务
+<param name="mission_name" value="GeneralMission" /> //开机时自动加载的Mission
+◆ 通过cmd.sh脚本（或是编程）发/control 话题消息（消息中带有cmd id）给captain节点，captain节点
+收到消息后根据不同cmd id调用内部任务或外部任务来控制无人机飞行，内部任务和外部任务的说明：
+- 内部任务和外部任务都包括基础的任务，如起飞，降落，返回，飞指定（可配置）的多个航点
+- 内部任务代码不开源，外部任务代码开源（~/ros_ws/sourcecode/captain-plugin/src)
+具体操作细节可⻅⽰例代码部分
+3.3. Plugin接⼝定义
+3.3.1.Mission Plugin
+Mission插件主要是在初始化时创建Task列表并提供给captain节点，由captain节点来调度这些Task的执⾏。
+◆ 扩展Mission插件需要实现InitParam虚函数来处理captain传下来的初始化参数（launch⽂件中指定）
+◆ 扩展Mission插件需要实现BuildMissionInfo纯虚函数，完成对Task列表的构建
+◆ 上层captain节点调⽤GetMissionInfo函数获得Task列表后进⾏调度
+class Mission {
+public:
+Mission(){};
+virtual ~Mission() {};
+static std::shared_ptr<Mission> CreateMission(const std::string &mission_name) {
+return CaptainData::Instance()->CreateMission(mission_name);
+}
+virtual int InitParam(const Json::Value &param_json = Json::Value::nullRef) {
+param_json_ = param_json;
+return BuildMissionInfo();
+}
+virtual int BuildMissionInfo() = 0;
+MissionInfo& GetMissionInfo() {return mission_info_;}
+// std::vector<TaskInfo>& GetTaskListInfo() {return mission_info_.task_list;}
+Json::Value& GetParam() {return param_json_;}
+protected:
+MissionInfo mission_info_;
+Json::Value param_json_;
+};
+MissionInfo结构实际就是维护⼀个Taskinfo的列表，mission定义完成后开机后会直接加载，需谨慎定义。
+
+===== PAGE 10 ===== (images=0, chars=2259)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+struct TaskInfo {
+uint32_t task_id;
+uint32_t task_flags;
+std::string task_name;
+std::string task_param;
+TaskInfo(uint32_t id,std::string name,std::string param="",uint32_t flags=0) {
+task_id = id;
+task_name = name;
+task_param = param;
+task_flags = flags;
+}
+};
+3.3.2.Task Plugin
+接口定义如下：
+enum TaskState { TASK_INIT = 0, TASK_RUNNING, TASK_DONE, TASK_ERROR, TASK_NONE
+};
+class Task {
+public:
+Task(){}; virtual ~Task();
+static std::shared_ptr<Task> CreateTask(const std::string &task_name);
+//初始化参数，参数由Mission中TaskList参数配置，要转成jsoncpp对象
+virtual int InitParam(CaptainData * data,const Json::Value &param_json = Json::Value::nullRef) ;
+//接收请求
+virtual int SendRequest(Json::Value &request_json) ;
+virtual void *GetPrivateObj();
+//启动Task，进入处理循环
+virtual void Run();
+//停止Task
+virtual void Stop();
+virtual bool WaitForStop(int ms=1000);
+virtual void WaitTillStop();
+Json::Value& GetParam();
+TaskType GetTaskType();
+string GetTaskName();
+TaskState GetTaskStatus();
+//设置任务的工作模式，TrackerTask会使用
+virtual bool SetTaskWorkMode(uint32_t work_mode);
+uint32_t GetTaskWorkMode();
+}
+3.3.3.Trajectory Plugin
+接口定义如下：
+class Trajectory {
+public:
+static std::shared_ptr<Trajectory>CreateTraj(const std::string &traj_name);
+Trajectory() ; virtual ~Trajectory();
+//读取参数
+virtual int InitParam(const Json::Value &param_json = Json::Value::nullRef) ;
+virtual int SendRequest(Json::Value &request_json) ;
+//初始化轨迹接口：用于shapeTrajectory
+virtual void initPrimitives(Eigen::Vector3d pos, Eigen::Vector3d axis, double omega) = 0;
+//初始化轨迹接口：用于setpointTrajectory
+virtual void initPrimitive(Eigen::Vector3d pos, Eigen::Vector3d goal_p, Eigen::Quaterniond att, Eigen::Quaterniond goal_att,
+Eigen::Vector3d vel, Eigen::Vector3d goal_vel, double duration = 1.0) = 0;
+//初始化轨迹接口：用于polynomialTrajectory
+virtual void generatePrimitives(Eigen::Vector3d pos) = 0;
+//初始化轨迹接口：用于polynomialTrajectory
+virtual void generatePrimitives(Eigen::Vector3d pos, Eigen::Vector3d vel)= 0;
+//初始化轨迹接口：用于polynomialTrajectory
+virtual void generatePrimitives(Eigen::Vector3d pos, Eigen::Vector3d vel, Eigen::Vector3d jerk) = 0;
+//初始化轨迹接口：用于polynomialTrajectory
+virtual void generatePrimitives(Eigen::Vector3d pos, Eigen::Vector3d vel, Eigen::Vector3d acc,Eigen::Vector3d jerk) = 0;
+//接口：获取时刻t轨迹的位置、速度、偏航角
+
+===== PAGE 11 ===== (images=0, chars=2246)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+virtual bool getPose(double time, Eigen::Vector3d &position, Eigen::Vector3d &vel, Eigen::Vector2d &yaw) = 0;
+//接口：获取时刻t轨迹的无人机位置
+virtual Eigen::Vector3d getPosition(double time) = 0;
+//接口：获取时刻t轨迹的无人机速度
+virtual Eigen::Vector3d getVelocity(double time) = 0;
+//接口：获取时刻t轨迹的无人机加速度
+virtual Eigen::Vector3d getAcceleration(double time) = 0; virtual double getsamplingTime();
+virtual double getDuration() ;
+virtual nav_msgs::Path getSegment() = 0;
+virtual geometry_msgs::PoseStamped vector3d2PoseStampedMsg(Eigen::Vector3d position, Eigen::Vector4d orientation) = 0;
+//接口：获取时刻t轨迹的位置、速度、偏航角，相对于无人机当前位姿
+virtual bool getPose(double time, Eigen::Vector3d &localPos,
+Eigen::Vector3d &localOrient, Eigen::Vector3d &position, Eigen::Vector3d &vel, Eigen::Vector3d &acc, Eigen::Vector2d &yaw);
+//接口：获取时刻t轨迹的位置，相对于无人机当前位姿
+virtual Eigen::Vector3d getPosition(double time, Eigen::Vector3d localPos);
+virtual void reset(Eigen::Vector3d localPos, Eigen::Vector3d localVel, Eigen::Vector3d goalPos, Eigen::Vector3d goalVel,
+Eigen::Quaterniond goalOrient) ;
+Json::Value& GetParam()；
+}
+3.3.4.核⼼数据对象定义
+定义如下：
+enum PX4State { OFFBOARD, POSCTL, AUTOLAND, OTHERMODE
+};
+class DroneState {
+public:
+PX4State state;
+bool armed;
+};
+struct Pose {
+double t;
+Eigen::Vector3d pos;
+Eigen::Quaterniond orient;
+Eigen::Vector3d vel;
+Eigen::Vector3d acc;
+};
+class CaptainData {
+public:
+virtual ~CaptainData() ;
+//读取带有时间戳t的无人机位姿
+bool getPose(Eigen::Vector3d &pos, Eigen::Quaterniond &orient, double t) ;
+//读取无人机当前位姿
+void getPose(Eigen::Vector3d &pos, Eigen::Quaterniond &orient) ;
+//读取无人机当前位姿和速度
+void getPose(Eigen::Vector3d &pos, Eigen::Vector3d &speed, Eigen::Quaterniond &orient) ;
+//设置无人机位姿、速度（带时间戳）
+void setPose(double t, Eigen::Vector3d &pos, Eigen::Quaterniond &orient, Eigen::Vector3d &speed, Eigen::Vector3d &rate);
+//设置无人机位姿
+void setPose(Eigen::Vector3d &pos, Eigen::Quaterniond &orient) ;
+//根据captain.launch文件中的goal_dist设置目标点
+void setSimpleGoal() ;
+//接收/move_base_simple/goal并储存目标点
+void setGoal(Eigen::Vector3d &pos, Eigen::Quaterniond &orient) ;
+//读取储存的目标点
+int getGoal(Eigen::Vector3d &pos, Eigen::Quaterniond &orient) ;
+int getDroneState(int drone_id) ;
+int updateDroneState(int drone_id) ;
+//集群中同步所有无人机任务完成状态（带超时）
+bool droneSync(double timeOut);
+};
+
+===== PAGE 12 ===== (images=0, chars=2158)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+3.3.5. ⽀持库函数定义
+1）mavros函数接⼝
+//接口：在此初始化ROS话题
+void registerPub(ros::NodeHandle &n, int drone_id = -1);
+//接口：发送mavros设定点消息
+void sendSetpoint(Eigen::Vector3d &pos, Eigen::Vector3d &vel, Eigen::Vector3d &acc, Eigen::Vector2d &yaw, bool
+enable_yaw=false, int control_mode=0);
+//接口：设置PX4飞行模式
+bool setMode(PX4State mode);
+//接口：发送PX4上锁/解锁命令
+bool sendArmingCmd(bool arm);
+//接口：发布当前无人机状态
+void sendDroneState(int drone_id, int state);
+//接口：启用ego-planner（在线自主规划）
+void startOA();
+//接口：禁用ego-planner
+void stopOA();
+//接口：发送ego-planner目标点
+void sendOASetpoint(Eigen::Vector3d &pos, Eigen::Quaterniond &orient);
+//接口：发布目标点
+void publishTarget(Eigen::Vector3d &pos, Eigen::Quaterniond &orient);
+//接口：发送云台俯仰角增量控制
+void sendDeltaPitch(double deltaPitch);
+2）utils函数接⼝
+// 将向量从地图坐标系转换到世界坐标系
+void Vecter3dMap2World(Eigen::Vector3d &vecMap, Eigen::Vector3d &vecWorld);
+// 将向量从世界坐标系转换到地图坐标系
+void Vector3dWorld2Map(Eigen::Vector3d &vecWorld, Eigen::Vector3d &vecMap);
+// 将四元数（姿态）从地图坐标系转换到世界坐标系
+void QuaternionMap2World(Eigen::Quaterniond &quatMap, Eigen::Quaterniond &quatWorld);
+// 将四元数（姿态）从世界坐标系转换到地图坐标系
+void QuaternionWorld2Map(Eigen::Quaterniond &quadWorld, Eigen::Quaterniond &quadMap);
+// 将完整位姿（位置+姿态）从地图坐标系转换到世界坐标系
+void PoseMap2World(Eigen::Vector3d &posMap, Eigen::Quaterniond &orientMap,
+Eigen::Vector3d &posWorld, Eigen::Quaterniond &orientWorld);
+// 将完整位姿（位置+姿态）从世界坐标系转换到地图坐标系
+void PoseWorld2Map(Eigen::Vector3d &posWorld, Eigen::Quaterniond &orientWorld,
+Eigen::Vector3d &posMap, Eigen::Quaterniond &orientMap);
+double calDistance(Eigen::Vector3d p1, Eigen::Vector3d p2);
+//获取系统时间
+double get_systime_ms(); int Sign(float value);
+float normalRadian(float rad);
+// 从四元数中提取偏航角（绕Z轴旋转角）
+double quaternionGetYaw(const Eigen::Quaterniond &q);
+// 从四元数中提取横滚角（绕X轴旋转角）
+double quaternionGetRoll(const Eigen::Quaterniond &q);
+// 从四元数中提取俯仰角（绕Y轴旋转角）
+double quaternionGetPitch(const Eigen::Quaterniond &q);int sign(float value);
+int sign(double value);
+float constrain(float value, float min_value, float max_value);
+double constrain(double value, double min_value, double max_value);
+4. 编程示例
+4.1. 运行环境
+可以在以下任一平台进行编程开发：
+◆ OWL3/OWL Mini3智能无人机开发平台
+◆ VISIM 视觉无人机仿真软件平台
+
+===== PAGE 13 ===== (images=0, chars=1438)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+4.2. 安装与编译
+◆ VISIM上源代码的目录是~/VISIM_swarm/ros_ws/src/captain-plugin, 修改代码后可以直接在ros_ws目
+录下执行catkin_make来编译
+◆ 无人机上源代码的目录是~/ros_ws/sourcecode/captain-plugin, 需要将整个目录拷贝到
+~/ros_ws/src/目录下然后可以修改代码并执行catkin_make来编译
+4.3. 配置和试运⾏
+编译后判断 ros_ws/devel/lib/libcaptain_extend.so是否存在并且时间是当前时间,并按需配置下述文件
+◆ ～/VISIM_swarm/ros_ws/install/share/captain/launch/captain_swarm_sim.launch （VISIM）
+◆ 输入roscd captain命令, launch目录下captain.launch（无人机平台）
+<node pkg="captain" type="captain_node" name="captain" output="screen" >
+....
+<param name="start_task" value="TrackerTask" /> //遥控器demo任务
+<param name="mission_name" value="GeneralMission" /> //开机时自动加载的Mission
+注意：飞机上缺省配置的mission是GeneralMission ，不带有任何飞行相关的任务，如果想要执行自定义
+mission，mission_name要改成ExtGeneralMission，这时候飞机一开机就会自动直接执行
+ExtGeneralMission中定义的任务，请务必确保这些任务适合开机直接执行。
+4.4. plugin例⼦列表
+例子源代码在captain-plugin/src目录下：
+1）Mission⽰例
+◆ generalMission：⼀个简单的mission。
+◆ jsonMission：⼀个通过json⽂件可灵活配置其内部task的mission。
+2）Task ⽰例
+◆ prepareTask：用于确认本机系统初始化完成，总是mission的第⼀个task。
+◆ droneSyncTask：蜂群间多机同步状态
+◆ takeOﬀTask：控制无人机起⻜
+◆ landingTask：控制无人机降落
+◆ returnTask：控制无人机返回
+◆ setpointTask：控制无人机⾃主⻜往目标点（⽀持避障）
+◆ setpointTrajectoryTask：控制无人机按指定顺序航点⻜⾏（⽆避障）
+◆ shapeTrajectoryTask：控制无人机按指定形状⻜⾏（⽆避障）
+◆ turnAroundTask：控制无人机原地偏航旋转
+3）Trajectory ⽰例
+◆ setpointTrajectory:⽤于⽣成航点间⻜⾏轨迹
+◆ shapeTrajectory：⽤于⽣成圆形，双扭线等⻜⾏轨迹
+例⼦1 ext_takeoﬀ Task
+调用ext_takeoﬀ Task的步骤如下：
+◆ 使用脚本（cmd.sh)或是CPP节点程序(例子参见Captain编程示例）给captain节点发基于/control话题的
+
+===== PAGE 14 ===== (images=0, chars=2080)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+消息(消息定义~/ros_ws/src/captain/controller_msgs/msg/control.msg)，control消息中会带有cmd
+id （起飞为132）
+◆ captain模块根据收到的cmd id动态的创建ExtTakeOffTask, id和task的对应关系可以查看
+~/VISIM_swarm/ros_ws/src/capatin-plugin/conﬁg/captain_ext_sim.json （VISIM）或
+~/ros_ws/src/capatin-plugin/conﬁg/captain_ext.json （无人机平台），如下：
+{
+"plugin_list" : [
+"/home/visbot/ros_ws/devel/lib/libcaptain_extend.so"
+],
+"task_list" : [
+{"id":130,"name":"ExtPrepareTask"},
+{"id":131,"name":"ExtDroneSyncTask"},
+{"id":132,"name":"ExtTakeOffTask"},
+{"id":133,"name":"ExtLandingTask"},
+{"id":134,"name":"ExtReturnTask"},
+{"id":135,"name":"ExtSetpointTask"},
+{"id":136,"name":"ExtSetpointTrajectoryTask"},
+{"id":137,"name":"ExtShapeTrajectoryTask"},
+{"id":138,"name":"ExtTurnAroundTask"}
+]
+}
+◆ ExtTakeOffTask会调用下面takeOﬀTask程序来实现缺省起飞功能，客户可以重定义
+~/VISIM_swarm/ros_ws/src/capatin-plugin/src/task_plugin/takeOﬀTask.cpp （VISIM）
+~/ros_ws/src/capatin-plugin/src/task_plugin/takeOﬀTask.cpp （无人机平台）
+程序的部分说明如下：
+#include "mavros/rosCmd.h" #include "takeOffTask.hpp"
+CLASS_LOADER_REGISTER_CLASS(ExtTakeOffTask,Task) //注册Task类对象ExtTakeOffTask::ExtTakeOffTask()
+{
+type_ = TASK_TYPE_TAKEOFF; //定义Task 类型
+};
+int ExtTakeOffTask::InitParam(CaptainData * data,const Json::Value &param_json) {
+Task::InitParam(data,param_json); //初始化参数，主要参数是起飞高度
+height_ = data->hoverHeight_; return 0;
+}
+void ExtTakeOffTask::Run() {
+//set state
+Task::Run(); //设置任务运行状态
+//check px4State_ == OFFBOARD,
+while(data_->droneState_.state != OFFBOARD) {
+setMode(POSCTL);
+usleep(100000);
+setMode(OFFBOARD); usleep(100000);
+}
+//calculate target
+Eigen::Vector3d pos, speed(0.0, 0.0, 0.0), acc(0.0, 0.0, 0.0);
+Eigen::Quaterniond orient;
+Eigen::Vector2d yaw;
+data_->getPose(pos, orient);
+targetPos_.x() = pos.x();
+targetPos_.y() = pos.y();
+targetPos_.z() = pos.z() + height_; //设置目标高度
+yaw[0] = quaternionGetYaw(orient); //方向保持不变
+//arming first
+sendArmingCmd(true); //解锁打桨
+usleep(10000);
+dueDate_ = get_systime_ms() + duration_*1000.0;
+//continuely publish flatsetpoint in the duration
+while(state_ != TASK_DONE) {
+if(get_systime_ms() > dueDate_) { Stop();
+break;
+
+===== PAGE 15 ===== (images=0, chars=1371)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+}
+data_->getPose(pos, orient);
+if(calDistance(pos, targetPos_) < 0.1) {
+Stop(); //到达预定飞行高度，任务完成并结束
+break;
+}
+//send flatsetpoint 指定目标位置
+sendSetpoint(targetPos_, speed, acc, yaw, true);
+//control freq: 100 usleep(10000);
+}
+printf("exit takeoffTask\n");
+};
+void ExtTakeOffTask::Stop() {
+Task::Stop(); //通知结束任务循环
+};
+如果使用脚本（cmd.sh)调用起飞任务时，需要做如下修改：
+◆ 进入脚本所在目录
+>cd ~/VISIM_swarm/ros_ws/src/captain/cmd （无人机平台为~/ros_ws/src/captain/cmd)
+>vim cmd/ext_takeoff.msg
+◆ 将cmd/ext_takeoﬀ.msg⽂件修改为
+header:
+seq: 0
+stamp:
+secs: 0
+nsecs: 0
+frame_id: ''
+cmd: 132
+drone_id: -1
+◆ 同时修改cmd.sh,将ext_takeoﬀ替换takeoﬀ命令
+#!/bin/bash
+#CMDDIR="$HOME/bin/cmd" CMDDIR="$PWD/cmd"
+if test $# != 1; then
+echo "Usage: $0 [ext_takeoff|landing|start|stoptask|track|hit|follow]" exit
+fi
+case $1 in
+"ext_takeoff") cmd=ext_takeoff
+;;
+"landing")
+cmd=landing
+;;
+"start")
+cmd=start
+◆ 执⾏起飞命令，无人机起⻜并悬停在空中
+>./cmd.sh ext_takeoff
+例⼦2 json mission （VISIM）
+◆ 查看~/VISIM_swarm/ros_ws/src/capatin-plugin/src/mission_plugin/jsonMission.cpp
+#include <iostream> #include <fstream> #include "jsonMission.hpp"
+#include "cyber/class_loader/class_loader_register_macro.h" CLASS_LOADER_REGISTER_CLASS(ExtJsonMission,Mission) //注
+册Mission对象ExtJsonMission::ExtJsonMission()
+{
+}
+int ExtJsonMission::BuildMissionInfo()
+{
+//查询配置文件路径
+if(param_json_.isNull() || param_json_["task_list_file"].isNull()) { return -1;
+}
+
+===== PAGE 16 ===== (images=0, chars=1484)
+北京威斯博科技有限公司 2025/10/2
+0
+/
+5
+//解析配置文件并创建任务列表ifstream
+json_in(param_json_["task_list_file"].asString(),std::ios::binary);
+if(!json_in.is_open()) {
+return -1;
+}
+Json::Reader reader;
+Json::Value root;
+if(reader.parse(json_in,root))
+{
+if(!root.isNull() && !root["task_list"].isNull() )
+for(int idx=0;idx<(int)root["task_list"].size();idx++)
+{
+mission_info_.task_list.push_back(TaskInfo(idx,root["task_list"][idx] ["task_name"].asString()));
+}
+}
+json_in.close();
+return 0;s
+}
+◆ 修改captain launch⽂件
+<node pkg="captain" type="captain_node" name="captain" output="screen" >
+<param name="plugin_base_path" value="$(find captain)/../../lib/libcaptain_plugin.so" />
+<param name="captain_ext_path" value="$(find captain_extend)/config/captain_ext.json" />
+<param name="mission_name" value="ExtJsonMission" />
+<param name="mission_param" value='{"task_list_file" : "$(find captain_extend)/config/mission.json"}' />
+◆ 修改mission.json⽂件
+{
+"task_list" : [
+{"id":0,"task_name":"ExtPrepareTask"},
+{"id":1,"task_name":"ExtTakeOffTask"},
+{"id":2,"task_name":"ExtDroneSyncTask"},
+{"id":3,"task_name":"TrackerTask"},
+{"id":4,"task_name":"ExtLandingTask"}
+]
+}
+◆ 重新启动px4下 run.sh ,无人机将按照新的mission使命执⾏任务列表。
+4.5. 创建新的task
+在飞机上创建新task的步骤为：
+1) 仿照已有 task 编写自己的 task
+2) 将新增 task 的 cpp/hpp 文件加到~/ros_ws/src/captain-plugin/src/task_plugin 目录下
+3) 在 captain_ext.json 里增加新的 task id 和名字，task id 顺着 json 文件里的 id 排即可 (要求大于
+128 且小于 218）
+4) 在 captain-plugin/cmake/build_lib.cmake 文件中的 set_sources 下添加 cpp 文件的名字
+5) catkin_make 编译

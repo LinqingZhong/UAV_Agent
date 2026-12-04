@@ -1,0 +1,175 @@
+"""OwlRobot: the facade an agent uses on the drone. Wraps the vendor stack, nothing else.
+
+    from robot_sdk.owl import OwlRobot
+    robot = OwlRobot(drone_id=0, camera='gimbal').start()
+    robot.state()                       # position / yaw / battery / mode / armed ...
+    rgb, depth, meta = robot.camera()   # uint8 RGB (H, W, 3); depth only with camera='stereo'
+    robot.takeoff(1.2); robot.goto(3.0, 2.0); robot.set_gimbal(math.radians(-30))
+    robot.hover(); robot.land_smooth()         # descend under position control, then AUTO.LAND
+
+Units: metres, radians. Frame: vendor 'world' (see topics.py). All calls block until done or raise
+ControlError / SafetyError / CameraError. ``robot.close()`` stops subscribers.
+"""
+from __future__ import annotations
+
+import math
+import os
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+from . import topics
+from .native import NativeControl
+from .camera import Camera, CameraError
+from .control import Control, ControlError, SafetyError
+from .telemetry import Telemetry
+
+__all__ = ['OwlRobot', 'ControlError', 'SafetyError', 'CameraError']
+
+
+class OwlRobot:
+    kind = 'owl_quadrotor'
+
+    def __init__(self, *, drone_id: int = 0, camera: str = 'gimbal', namespace: str = '',
+                 hover_height_m: float = topics.HOVER_HEIGHT_M, use_captain: bool = True,
+                 min_takeoff_battery: float = 0.3, min_flight_battery: float = 0.2,
+                 ros_node_name: Optional[str] = None, max_position_m: Optional[float] = None,
+                 backend: str = 'native', stop_vendors: bool = False, max_vel_mps: float = 1.0,
+                 yaw_rate_dps: float = 45.0):
+        self.tele = Telemetry(**({'max_position_m': max_position_m} if max_position_m is not None else {}))
+        self.cam = Camera(camera)
+        if backend == 'native':
+            self.ctrl = NativeControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
+                                      min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
+                                      max_vel_mps=max_vel_mps, yaw_rate_dps=yaw_rate_dps)
+        elif backend == 'captain':
+            self.ctrl = Control(self.tele, drone_id=drone_id, hover_height_m=hover_height_m, use_captain=use_captain,
+                                min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery)
+        else:
+            raise ValueError("backend must be 'native' or 'captain'")
+        self.backend = backend
+        self.namespace = namespace
+        # ROS node names must be unique on the master: a second process registering the same name makes the
+        # master shut the first node down (the HTTP service would silently lose every subscription). So the
+        # default is per-process; pass ros_node_name explicitly only when you really want a fixed name.
+        self._ros_node_name = ros_node_name or f'robot_sdk_owl_{drone_id}_{os.getpid()}'
+        self._started = False
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self, *, wait_odom_s: float = 10.0) -> 'OwlRobot':
+        import rospy
+        if not rospy.core.is_initialized():
+            rospy.init_node(self._ros_node_name, disable_signals=True)
+        self.tele.start(namespace=self.namespace)
+        try:
+            self.ctrl.start(namespace=self.namespace)
+        except Exception:
+            self.tele.stop()
+            raise
+        self.cam.start(namespace=self.namespace)
+        try:
+            self.tele.wait_for_odom(wait_odom_s)
+        except TimeoutError:
+            self.close()
+            raise
+        self._started = True
+        return self
+
+    def close(self) -> None:
+        self.ctrl.stop()
+        self.tele.stop()
+        self.cam.stop()
+        self._started = False
+
+    def __enter__(self) -> 'OwlRobot':
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ reads
+    @property
+    def ground_z(self) -> Optional[float]:
+        """Floor level in the odom frame (take-off z; see Control.ground_z)."""
+        return self.ctrl.ground_z
+
+    def state(self) -> Dict[str, Any]:
+        snap = self.tele.snapshot()
+        snap['airborne'] = self.ctrl.airborne(snap)
+        snap.update(kind=self.kind, captain=self.ctrl.captain_ok, goal=self.ctrl.current_goal(),
+                    gimbal_pitch=self.ctrl._gimbal_pitch, ground_z=self.ground_z, backend=self.backend,
+                    velocity=self.velocity_status())
+        return snap
+
+    def health(self) -> Dict[str, Any]:
+        s = self.tele.snapshot()
+        return {'ok': self._started, 'kind': self.kind, 'captain': self.ctrl.captain_ok,
+                'mode': s['mode'], 'armed': s['armed'], 'airborne': self.ctrl.airborne(s),
+                'landed_state': s['landed_state'], 'position_ok': s['position_ok'], 'jump_recent': s['jump_recent'],
+                'localisation_ok': s['localisation_ok'], 'battery_fraction': s['battery_fraction'],
+                'battery_voltage': s['battery_voltage'], 'camera': self.cam.topic, 'ground_z': self.ground_z,
+                'backend': self.backend}
+
+    def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
+        return self.cam.grab(depth=with_depth)
+
+    # ------------------------------------------------------------------ motion (delegates)
+    def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:
+        return self.ctrl.takeoff(height_m, timeout_s)
+
+    def hover(self) -> Dict[str, Any]:
+        return self.ctrl.hover()
+
+    def land(self, timeout_s: float = 60.0) -> Dict[str, Any]:
+        return self.ctrl.land(timeout_s)
+
+    def land_smooth(self, descend_to_m: float = 0.4, timeout_s: float = 60.0) -> Dict[str, Any]:
+        """Gentle landing: vertical descent to ``descend_to_m`` then AUTO.LAND."""
+        return self.ctrl.land_smooth(descend_to_m, timeout_s)
+
+    def goto(self, x: float, y: float, z: Optional[float] = None, *, yaw: Optional[float] = None,
+             timeout_s: float = 120.0) -> Dict[str, Any]:
+        return self.ctrl.goto(x, y, z, yaw=yaw, timeout_s=timeout_s)
+
+    def rotate(self, dyaw: float, timeout_s: float = 20.0) -> Dict[str, Any]:
+        return self.ctrl.rotate(dyaw, timeout_s)
+
+    def set_yaw(self, yaw: float, timeout_s: float = 20.0) -> Dict[str, Any]:
+        return self.ctrl.rotate(math.remainder(yaw - self.tele.snapshot()['heading'], 2 * math.pi), timeout_s)
+
+    def move_by(self, dx: float, dy: float, dz: float = 0.0, *, frame: str = 'body', timeout_s: float = 60.0) -> Dict[str, Any]:
+        """Relative move. body: dx forward, dy left (rotated by the current vision heading). world: vendor 'world' frame."""
+        s = self.tele.snapshot()
+        if frame == 'body':
+            wx, wy = topics.body_to_world(dx, dy, s['heading'])
+        elif frame == 'world':
+            wx, wy = dx, dy
+        else:
+            raise ValueError("frame must be 'body' or 'world'")
+        return self.ctrl.goto(s['position'][0] + wx, s['position'][1] + wy, s['position'][2] + dz, timeout_s=timeout_s)
+
+    def set_gimbal(self, pitch: float) -> Dict[str, Any]:
+        return self.ctrl.set_gimbal(pitch)
+
+    def set_goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None,
+                 restart: Optional[bool] = None) -> Dict[str, Any]:
+        """Non-blocking goal for reactive control loops (see Control.set_goal)."""
+        return self.ctrl.set_goal(x, y, z, yaw, restart=restart)
+
+    def set_velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
+                     timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Velocity control (native backend only): fly at (vx, vy, vz) until stop_velocity()/hover() or timeout_s.
+        body: vx forward, vy left; world: vendor 'world' frame. |v| clamped to max_vel_mps."""
+        if not hasattr(self.ctrl, 'set_velocity'):
+            raise ControlError('velocity control needs backend="native"')
+        return self.ctrl.set_velocity(vx, vy, vz, yaw_rate=yaw_rate, frame=frame, timeout_s=timeout_s)
+
+    def stop_velocity(self) -> Dict[str, Any]:
+        """Leave velocity mode and hold (= hover)."""
+        return self.hover()
+
+    def velocity_status(self) -> Dict[str, Any]:
+        return self.ctrl.velocity_status() if hasattr(self.ctrl, 'velocity_status') else {'active': False}
+
+    def stop_goal(self) -> None:
+        self.ctrl.stop_goal()

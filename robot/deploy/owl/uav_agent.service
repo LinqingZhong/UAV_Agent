@@ -1,0 +1,22 @@
+[Unit]
+Description=OWL uav_agent: vendor-stack SDK + HTTP console for one drone
+After=network-online.target
+Wants=network-online.target
+# Captain may come up later than this unit; the service exits with an error until /control has a
+# subscriber and systemd restarts it every 5 s.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=visbot
+Group=visbot
+WorkingDirectory=/home/visbot/uav_agent/sdk
+EnvironmentFile=/etc/uav_agent.env
+ExecStart=/home/visbot/uav_agent/sdk/deploy/owl/run_service.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

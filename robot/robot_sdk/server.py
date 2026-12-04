@@ -1,0 +1,306 @@
+"""On-drone HTTP service over OwlRobot (or any robot with the same facade).
+
+    python -m robot_sdk.server --config deploy/owl/robot.json
+    (on the drone: cd ~/uav_agent/sdk && python3 -m robot_sdk.server --config deploy/owl/robot.json)
+
+Endpoints (JSON unless noted):
+    GET  /                        -> keyboard teleop page (web/teleop.html; no auth, token comes from #token=)
+    GET  /health                 -> {ok, kind, captain, mode, armed, airborne, battery_*, camera}
+    GET  /state                  -> full telemetry snapshot (+ goal, gimbal) and teleop status
+    GET  /camera?depth=0|1       -> image/jpeg, meta in header X-Image-Meta (depth as base64 .npy)
+    POST /command {"op": "...", "params": {...}, "wait": true}
+         ops: takeoff height_m | hover | land | goto x y z yaw | rotate dyaw | set_yaw yaw
+              | move_by dx dy dz frame | set_gimbal pitch | return_home | land_smooth descend_to_m
+         wait=false (default) returns a job (202); wait=true blocks until done (HTTP 409 on error, 408 if still running)
+    GET  /jobs/<id>?wait=s       -> job status/result
+    POST /teleop {"keys": ["w", "d", ...]}  -> keyboard teleop (see teleop.py); [] = hold. 0.5 s deadman.
+    POST /goal {"x","y","z","yaw"}  -> one goal handed to Captain's setpoint task (non-blocking)
+    POST /goal/stop                -> hold where it is (STOP_TASK); use command land to land
+
+Only one blocking motion runs at a time (hover/land always allowed: they interrupt).
+Auth: ``Authorization: Bearer <token>``; the server refuses to start without a token unless the config
+sets ``server.allow_insecure`` (bench only - anyone who can reach the port can fly the drone).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import math
+import os
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+from .owl import CameraError, ControlError, OwlRobot, SafetyError
+from .teleop import Teleop
+
+WEB_DIR = Path(__file__).resolve().parent / 'web'
+
+OPS: Dict[str, Callable[[OwlRobot, Dict[str, Any]], Any]] = {
+    'takeoff':     lambda r, p: r.takeoff(height_m=_opt(p, 'height_m', float), timeout_s=float(p.get('timeout_s', 40.0))),
+    'hover':       lambda r, p: r.hover(),
+    'land':        lambda r, p: r.land(timeout_s=float(p.get('timeout_s', 60.0))),
+    'goto':        lambda r, p: r.goto(float(p['x']), float(p['y']), _opt(p, 'z', float), yaw=_opt(p, 'yaw', float),
+                                        timeout_s=float(p.get('timeout_s', 120.0))),
+    'rotate':      lambda r, p: r.rotate(float(p['dyaw']), timeout_s=float(p.get('timeout_s', 20.0))),
+    'set_yaw':     lambda r, p: r.set_yaw(float(p['yaw']), timeout_s=float(p.get('timeout_s', 20.0))),
+    'move_by':     lambda r, p: r.move_by(float(p['dx']), float(p['dy']), float(p.get('dz', 0.0)),
+                                           frame=p.get('frame', 'body'), timeout_s=float(p.get('timeout_s', 60.0))),
+    'set_gimbal':  lambda r, p: r.set_gimbal(float(p['pitch'])),
+    'return_home': lambda r, p: _return_home(r, float(p.get('timeout_s', 120.0))),
+    'land_smooth': lambda r, p: r.land_smooth(descend_to_m=float(p.get('descend_to_m', 0.4)),
+                                               timeout_s=float(p.get('timeout_s', 60.0))),
+    'velocity':    lambda r, p: r.set_velocity(float(p['vx']), float(p['vy']), float(p.get('vz', 0.0)),
+                                                yaw_rate=float(p.get('yaw_rate', 0.0)), frame=p.get('frame', 'body'),
+                                                timeout_s=_opt(p, 'timeout_s', float)),
+}
+
+
+def _opt(p: Dict[str, Any], key: str, cast: Callable) -> Optional[Any]:
+    return cast(p[key]) if p.get(key) is not None else None
+
+
+def _return_home(r: OwlRobot, timeout_s: float) -> Dict[str, Any]:
+    """Fly back to the odom origin (VIO init = take-off point) at the configured hover height."""
+    return r.goto(0.0, 0.0, r.ctrl.hover_height_m, timeout_s=timeout_s)
+
+
+class Job:
+    __slots__ = ('id', 'op', 'params', 'status', 'result', 'error', 't0', 't1')
+
+    def __init__(self, op: str, params: Dict[str, Any]):
+        self.id, self.op, self.params = uuid.uuid4().hex[:12], op, dict(params)
+        self.status, self.result, self.error, self.t0, self.t1 = 'running', None, None, time.time(), None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {'id': self.id, 'op': self.op, 'params': self.params, 'status': self.status, 'result': self.result,
+                'error': self.error, 't0': self.t0, 't1': self.t1, 'elapsed_s': (self.t1 or time.time()) - self.t0}
+
+
+class _NullLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class Service:
+    def __init__(self, robot: OwlRobot, token: str = '', teleop_cfg: Optional[Dict[str, Any]] = None):
+        self.robot, self.token = robot, token
+        self.jobs: Dict[str, Job] = {}
+        self.motion_lock = threading.Lock()      # one blocking motion at a time
+        self.teleop = Teleop(robot, self.motion_lock, **(teleop_cfg or {}))
+        self.t_start = time.time()
+
+    def submit(self, op: str, params: Dict[str, Any]) -> Job:
+        if op not in OPS:
+            raise ControlError(f'unknown op {op!r}; allowed {sorted(OPS)}')
+        if op in ('hover', 'land', 'land_smooth'):
+            self.teleop.stop(f'operator {op}')       # never fight a held key while landing
+        job = Job(op, params)
+        if op not in ('hover', 'land') and self.motion_lock.locked():
+            raise ControlError(f'{op}: another motion is running (hover/land to interrupt)')
+        self.jobs[job.id] = job
+        threading.Thread(target=self._run, args=(job,), daemon=True, name=f'job-{job.op}').start()
+        return job
+
+    def _run(self, job: Job) -> None:
+        with self.motion_lock if job.op not in ('hover', 'land') else _NullLock():
+            try:
+                job.result = OPS[job.op](self.robot, job.params)
+                job.status = 'done'
+            except (ControlError, SafetyError, CameraError, KeyError, ValueError, TypeError) as exc:
+                job.status = 'error'
+                job.error = {'message': str(exc), 'type': type(exc).__name__}
+        job.t1 = time.time()
+
+    def wait(self, job: Job, timeout_s: float) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        while job.status == 'running' and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return job.to_dict()
+
+
+def _npy_b64(arr) -> str:
+    import numpy as np
+    buf = io.BytesIO()
+    np.save(buf, arr, allow_pickle=False)
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def _json_default(o):
+    if isinstance(o, float) and (math.isnan(o) or math.isinf(o)):
+        return None
+    return str(o)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'robot-sdk/0.3'
+    svc: Service = None  # type: ignore[assignment]
+
+    def log_message(self, fmt, *args):  # keep stdout clean for systemd
+        return
+
+    def _auth(self) -> bool:
+        return not self.svc.token or self.headers.get('Authorization') == f'Bearer {self.svc.token}'
+
+    def _json(self, obj: Any, status: int = 200) -> None:
+        data = json.dumps(obj, ensure_ascii=False, default=_json_default).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _fail(self, exc: Exception, status: int = 400) -> None:
+        self._json({'ok': False, 'error': str(exc), 'type': type(exc).__name__}, status)
+
+    def _page(self) -> None:
+        data = (WEB_DIR / 'teleop.html').read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _dispatch(self, method: str) -> None:
+        from urllib.parse import urlparse, parse_qs
+        parsed = urlparse(self.path)
+        path, query = parsed.path.rstrip('/') or '/', parse_qs(parsed.query)
+        if method == 'GET' and path == '/':
+            return self._page()                       # static page; API calls below carry the token
+        if not self._auth():
+            self._json({'ok': False, 'error': 'unauthorized'}, HTTPStatus.UNAUTHORIZED)
+            return
+        body: Dict[str, Any] = {}
+        if method == 'POST':
+            n = int(self.headers.get('Content-Length') or 0)
+            if n > 256 * 1024:
+                self._fail(ControlError('body too large'), HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
+            try:
+                body = json.loads(self.rfile.read(n) or b'{}')
+            except Exception:
+                self._fail(ControlError('invalid json'))
+                return
+        try:
+            if method == 'GET' and path == '/health':
+                return self._json(self.svc.robot.health())
+            if method == 'GET' and path == '/state':
+                return self._json({'ok': True, 'state': self.svc.robot.state(), 'teleop': self.svc.teleop.status(),
+                                   'velocity': self.svc.robot.velocity_status()})
+            if method == 'POST' and path == '/teleop':
+                keys = body.get('keys')
+                if not isinstance(keys, list):
+                    raise ControlError('body must be {"keys": [...]}')
+                return self._json({'ok': True, 'teleop': self.svc.teleop.update(keys)})
+            if method == 'GET' and path == '/camera':
+                depth = query.get('depth', ['0'])[0] in ('1', 'true')
+                rgb, dep, meta = self.svc.robot.camera(with_depth=depth)
+                import cv2
+                ok, buf = cv2.imencode('.jpg', rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if not ok:
+                    raise CameraError('jpeg encode failed')
+                if dep is not None:
+                    meta['depth_b64_npy'] = _npy_b64(dep)
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(buf)))
+                self.send_header('X-Image-Meta', json.dumps(meta, default=_json_default))
+                self.end_headers()
+                self.wfile.write(buf.tobytes())
+                return
+            if method == 'GET' and path.startswith('/jobs/'):
+                jid = path.rsplit('/', 1)[-1]
+                if jid not in self.svc.jobs:
+                    raise ControlError('no such job')
+                wait = float(query.get('wait', ['0'])[0] or 0)
+                j = self.svc.wait(self.svc.jobs[jid], wait) if wait else self.svc.jobs[jid].to_dict()
+                return self._json(j)
+            if method == 'POST' and path == '/command':
+                op, params = body.get('op'), dict(body.get('params') or {})
+                job = self.svc.submit(op, params)
+                wait = float(query.get('wait', [body.get('wait', 0)])[0] or 0)
+                if wait:
+                    j = self.svc.wait(job, float(wait))
+                    if j['status'] == 'error':
+                        return self._json(j, HTTPStatus.CONFLICT)
+                    if j['status'] == 'running':
+                        return self._json(j, HTTPStatus.REQUEST_TIMEOUT)
+                    return self._json(j)
+                return self._json(job.to_dict(), HTTPStatus.ACCEPTED)
+            if method == 'POST' and path == '/goal':
+                goal = self.svc.robot.set_goal(float(body['x']), float(body['y']), _opt(body, 'z', float), _opt(body, 'yaw', float))
+                return self._json({'ok': True, 'goal': goal}, HTTPStatus.ACCEPTED)
+            if method == 'POST' and path == '/goal/stop':
+                return self._json(self.svc.robot.hover())
+            if method == 'POST' and path == '/velocity':
+                # non-blocking: {"vx","vy","vz","yaw_rate","frame","timeout_s"}; stop with POST /goal/stop
+                if self.svc.teleop.active:
+                    self.svc.teleop.stop('velocity mode')
+                r = self.svc.robot.set_velocity(float(body['vx']), float(body['vy']), float(body.get('vz', 0.0)),
+                                                yaw_rate=float(body.get('yaw_rate', 0.0)), frame=body.get('frame', 'body'),
+                                                timeout_s=_opt(body, 'timeout_s', float))
+                return self._json(dict(r, velocity=self.svc.robot.velocity_status()), HTTPStatus.ACCEPTED)
+            if method == 'GET' and path == '/velocity':
+                return self._json({'velocity': self.svc.robot.velocity_status()})
+            raise ControlError(f'no route {method} {path}')
+        except (ControlError, SafetyError, CameraError, KeyError, ValueError) as exc:
+            self._fail(exc, HTTPStatus.NOT_FOUND if 'no route' in str(exc) or 'no such job' in str(exc) else 400)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc, 500)
+
+    do_GET = lambda self: self._dispatch('GET')      # noqa: E731
+    do_POST = lambda self: self._dispatch('POST')    # noqa: E731
+
+
+def serve(robot: OwlRobot, *, host: str, port: int, token: str = '', teleop_cfg: Optional[Dict[str, Any]] = None) -> ThreadingHTTPServer:
+    Handler.svc = Service(robot, token, teleop_cfg)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.request_queue_size = 32
+    print(json.dumps({'listening': [host, port], 'health': robot.health()}, default=_json_default), flush=True)
+    return srv
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--config', required=True)
+    ap.add_argument('--port', type=int)
+    ap.add_argument('--insecure', action='store_true', help='allow an empty token (bench only)')
+    args = ap.parse_args()
+    cfg = json.loads(Path(args.config).read_text(encoding='utf-8'))
+    srv_cfg = cfg.get('server', {})
+    token = srv_cfg.get('token', '')
+    if token.startswith('env:'):
+        token = os.environ.get(token[4:], '')
+    if not token and not (args.insecure or srv_cfg.get('allow_insecure')):
+        raise SystemExit('refusing to start: server.token is empty (flight control over HTTP). Set OWL_TOKEN or pass --insecure on the bench.')
+    port = args.port or srv_cfg.get('port', 8801)
+    host = srv_cfg.get('host', '0.0.0.0')
+    robot = OwlRobot(drone_id=int(cfg.get('drone_id', 0)), camera=cfg.get('camera', 'gimbal'),
+                     hover_height_m=float(cfg.get('hover_height_m', 1.0)),
+                     min_takeoff_battery=float(cfg.get('min_takeoff_battery', 0.3)),
+                     min_flight_battery=float(cfg.get('min_flight_battery', 0.2)),
+                     ros_node_name=cfg.get('ros_node_name'),
+                     max_position_m=cfg.get('max_position_m'),
+                     backend=cfg.get('backend', 'native'), stop_vendors=bool(cfg.get('stop_vendors', False)),
+                     max_vel_mps=float(cfg.get('max_vel_mps', 1.0)), yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0))).start()
+    srv = serve(robot, host=host, port=port, token=token, teleop_cfg=cfg.get('teleop') or {})
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        robot.close()
+
+
+if __name__ == '__main__':
+    main()
