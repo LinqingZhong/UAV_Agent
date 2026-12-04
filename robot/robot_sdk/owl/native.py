@@ -318,6 +318,8 @@ class NativeControl:
                 else:
                     self.tick_errors.append('yaw runaway: %s -> AUTO.LAND' % self.yaw_runaway)
                 return
+        if self._navigation_tick(s, now):
+            return
         if hold is None:
             # Nothing armed yet: still stream the current pose so PX4 will accept OFFBOARD (warm-up).
             if not s['odom_fresh'] or s['armed']:
@@ -370,12 +372,20 @@ class NativeControl:
         if goal is None and not landing and not self._takeoff_climb and s['armed'] and s['mode'] == 'OFFBOARD' \
                 and s['odom_fresh'] and hold is not None:
             dt = min(0.1, max(0.0, now - self._last_out)) if self._last_out else 0.05
-            self._z_trim = max(-ALT_TRIM_MAX_M, min(ALT_TRIM_MAX_M, self._z_trim - ALT_TRIM_K * (s['position'][2] - hold['z']) * dt))
-            hold = dict(hold, z=hold['z'] + self._z_trim)
+            hold = dict(hold, z=self._trim_altitude(hold['z'], s['position'][2], dt))
         self._publish(hold, s=s)
         self._last_out = now
         if self._stream_since is None:
             self._stream_since = now
+
+    def _navigation_tick(self, s: Dict[str, Any], now: float) -> bool:
+        return False
+
+    def _trim_altitude(self, reference_z: float, measured_z: float, dt: float,
+                       limit: float = ALT_TRIM_MAX_M) -> float:
+        error = reference_z - measured_z
+        self._z_trim = max(-limit, min(limit, self._z_trim + ALT_TRIM_K * error * dt))
+        return reference_z + self._z_trim
 
     def _publish_hold(self, s: Dict[str, Any], yaw_rate: float = 0.0) -> None:
         self._publish(dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading']), yaw_rate=yaw_rate, s=s)
@@ -390,13 +400,13 @@ class NativeControl:
         return math.remainder(s['yaw'] - s['heading'], 2 * math.pi) if s.get('vision_fresh') else 0.0
 
     def _publish(self, hold: Dict[str, float], velocity: Optional[tuple] = None, yaw_rate: float = 0.0,
-                 s: Optional[Dict[str, Any]] = None) -> None:
+                 s: Optional[Dict[str, Any]] = None, *, acceleration: Optional[tuple] = None) -> None:
         m = self._PositionTarget()
         m.header.stamp = self._ros.Time.now()
         m.header.frame_id = 'map'
         m.coordinate_frame = self._PositionTarget.FRAME_LOCAL_NED
         PT = self._PositionTarget
-        if velocity is None:
+        if velocity is None or acceleration is not None:
             m.type_mask = PT.IGNORE_YAW_RATE
         else:
             m.type_mask = PT.IGNORE_PX | PT.IGNORE_PY | PT.IGNORE_PZ | PT.IGNORE_AFX | PT.IGNORE_AFY | PT.IGNORE_AFZ
@@ -408,7 +418,8 @@ class NativeControl:
         else:
             vx, vy, vz = world_to_map(*velocity)
             m.velocity.x, m.velocity.y, m.velocity.z = vx, vy, vz
-        m.acceleration_or_force.x = m.acceleration_or_force.y = m.acceleration_or_force.z = 0.0
+        ax, ay, az = world_to_map(*acceleration) if acceleration is not None else (0.0, 0.0, 0.0)
+        m.acceleration_or_force.x, m.acceleration_or_force.y, m.acceleration_or_force.z = ax, ay, az
         m.yaw = yaw_to_map(hold['yaw'] + (self._ekf_yaw_offset(s) if s else 0.0))
         if velocity is not None:
             m.yaw_rate = yaw_rate                                # both CCW positive; mavros negates it for the FCU

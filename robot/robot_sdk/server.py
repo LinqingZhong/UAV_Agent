@@ -14,7 +14,7 @@ Endpoints (JSON unless noted):
          wait=false (default) returns a job (202); wait=true blocks until done (HTTP 409 on error, 408 if still running)
     GET  /jobs/<id>?wait=s       -> job status/result
     POST /teleop {"keys": ["w", "d", ...]}  -> keyboard teleop (see teleop.py); [] = hold. 0.5 s deadman.
-    POST /goal {"x","y","z","yaw"}  -> one goal handed to Captain's setpoint task (non-blocking)
+    POST /goal {"x","y","z","yaw"}  -> set/replace a non-blocking goal on the selected backend
     POST /goal/stop                -> hold where it is (STOP_TASK); use command land to land
 
 Only one blocking motion runs at a time (hover/land always allowed: they interrupt).
@@ -238,7 +238,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(j)
                 return self._json(job.to_dict(), HTTPStatus.ACCEPTED)
             if method == 'POST' and path == '/goal':
-                goal = self.svc.robot.set_goal(float(body['x']), float(body['y']), _opt(body, 'z', float), _opt(body, 'yaw', float))
+                observation = {k: body[k] for k in ('frame', 'observation_stamp_s', 'odom_epoch') if k in body}
+                if getattr(self.svc.robot, 'backend', None) == 'ego_planner' and self.svc.teleop.active:
+                    self.svc.teleop.stop('planner goal')
+                goal = self.svc.robot.set_goal(float(body['x']), float(body['y']), _opt(body, 'z', float),
+                                               _opt(body, 'yaw', float), **observation)
                 return self._json({'ok': True, 'goal': goal}, HTTPStatus.ACCEPTED)
             if method == 'POST' and path == '/goal/stop':
                 return self._json(self.svc.robot.hover())
@@ -292,6 +296,7 @@ def main() -> None:
                      ros_node_name=cfg.get('ros_node_name'),
                      max_position_m=cfg.get('max_position_m'),
                      backend=cfg.get('backend', 'native'), stop_vendors=bool(cfg.get('stop_vendors', False)),
+                     ego=cfg.get('ego'),
                      max_vel_mps=float(cfg.get('max_vel_mps', 1.0)), yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0))).start()
     srv = serve(robot, host=host, port=port, token=token, teleop_cfg=cfg.get('teleop') or {})
     try:

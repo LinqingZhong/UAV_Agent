@@ -8,8 +8,8 @@ that can reach the drone's Wi-Fi.
     owl.takeoff(1.2); owl.goto(3, 2); owl.land()     # blocking; raise RobotClientError on failure
 
 Every motion returns the job dict (``status='done'``). ``command(op, wait=0)`` is the async form.
-``goal()`` hands one goal to Captain's setpoint task without waiting; ``stop_goal()`` holds the drone
-where it is (STOP_TASK). ``land()`` is the only way down.
+``goal()`` submits or replaces a goal on the selected backend without waiting.
+``stop_goal()`` holds the drone and ``land()`` lands it.
 """
 from __future__ import annotations
 
@@ -96,8 +96,13 @@ class RobotClient:
     def wait_job(self, job_id: str, timeout_s: float) -> Dict[str, Any]:
         return self._json('GET', f'/jobs/{job_id}?wait={float(timeout_s)}', timeout_s=timeout_s + self.timeout_s)
 
-    def goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None) -> Dict[str, Any]:
-        return self._json('POST', '/goal', {'x': x, 'y': y, 'z': z, 'yaw': yaw})
+    def goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None, *,
+             frame: str = 'world', observation_stamp_s: Optional[float] = None,
+             odom_epoch: Optional[int] = None) -> Dict[str, Any]:
+        body = {'x': x, 'y': y, 'z': z, 'yaw': yaw}
+        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
+            body.update(frame=frame, observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
+        return self._json('POST', '/goal', body)
 
     def stop_goal(self) -> Dict[str, Any]:
         """Hold where it is (ends the running task; mavros_controller keeps the last target)."""

@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from typing import Any, Dict, Optional
 
 from . import topics
@@ -32,10 +33,12 @@ class Telemetry:
                  max_position_m: float = topics.MAX_POSITION_M, max_jump_m: float = topics.MAX_JUMP_M,
                  max_speed_mps: float = topics.MAX_SPEED_MPS, max_yaw_jump_rad: float = topics.MAX_YAW_JUMP_RAD,
                  jump_settle_s: float = topics.JUMP_SETTLE_S, ext_stale_s: float = topics.EXTENDED_STATE_STALE_S,
-                 vision_required: bool = True):
+                 vision_required: bool = True, track_observations: bool = False):
         self._lock = threading.Lock()
         self._odom: Optional[Dict[str, Any]] = None
         self._odom_t = 0.0
+        self._odom_history = deque(maxlen=4096) if track_observations else None
+        self._odom_epoch = 0
         self._vision_yaw: Optional[float] = None        # FAST-LIO heading (same world frame as odom)
         self._vision_t = 0.0
         self._mode, self._armed = 'UNKNOWN', False
@@ -109,6 +112,9 @@ class Telemetry:
         with self._lock:
             prev, prev_t = self._odom, self._odom_t
             frame = msg.header.frame_id
+            stamp = getattr(msg.header, 'stamp', None)
+            stamp_s = stamp.to_sec() if stamp is not None else None
+            jump = False
             if prev is not None and prev.get('frame') == frame and 0.0 <= now - prev_t <= self._stale_s:
                 dt = now - prev_t
                 jumped = math.dist([p.x, p.y, p.z], prev['position']) > self._max_jump_m + self._max_speed_mps * dt
@@ -119,7 +125,13 @@ class Telemetry:
                 if jumped or turned:
                     self._jumps += 1
                     self._last_jump_t = now
-            self._odom = dict(position=[p.x, p.y, p.z], velocity=[v.x, v.y, v.z], yaw=yaw, frame=frame)
+                    jump = True
+            if self._odom_history is not None and prev is not None and (jump or prev['frame'] != frame or now - prev_t > self._stale_s
+                    or (stamp_s is not None and prev['stamp_s'] is not None and stamp_s < prev['stamp_s'])):
+                self._odom_epoch += 1
+                self._odom_history.clear()
+            self._odom = dict(position=[p.x, p.y, p.z], velocity=[v.x, v.y, v.z], yaw=yaw, frame=frame,
+                              stamp_s=stamp_s, epoch=self._odom_epoch)
             self._odom_t = now
             # Floor reference = first *sane* odom z. A diverged estimate (the -1e6 clamp seen after FAST-LIO
             # died) must not become the floor for the lifetime of the process.
@@ -160,6 +172,16 @@ class Telemetry:
             self._rc_channels = tuple(msg.channels)
 
     # ------------------------------------------------------------------ read
+    def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
+        """Recover the pose exposed by snapshot for a specific sensor observation."""
+        with self._lock:
+            if self._odom_history is None or epoch != self._odom_epoch:
+                return None
+            for pose in reversed(self._odom_history):
+                if pose['stamp_s'] == stamp_s:
+                    return dict(pose)
+        return None
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             odom, odom_t = self._odom, self._odom_t
@@ -169,6 +191,16 @@ class Telemetry:
             rc_age = time.time() - self._rc_t if self._rc_t else None
             home_z = self._home_z
             landed, landed_t, jumps, last_jump = self._landed, self._landed_t, self._jumps, self._last_jump_t
+            observations = {}
+            if self._odom_history is not None:
+                observations = dict(odom_stamp_s=odom['stamp_s'] if odom else None,
+                                    odom_epoch=odom['epoch'] if odom else None,
+                                    odom_frame=odom['frame'] if odom else None)
+            if self._odom_history is not None and odom and odom['stamp_s'] and 0 <= time.time() - odom_t < self._stale_s:
+                if not self._odom_history or self._odom_history[-1]['stamp_s'] != odom['stamp_s']:
+                    heading_at_sample = vision_yaw if vision_yaw is not None and abs(vision_t - odom_t) < self._stale_s else odom['yaw']
+                    self._odom_history.append(dict(stamp_s=odom['stamp_s'], position=tuple(odom['position']),
+                                                   heading=heading_at_sample, frame=odom['frame'], epoch=odom['epoch']))
         now = time.time()
         age = now - odom_t if odom_t else float('inf')
         odom_fresh = odom is not None and age < self._stale_s
@@ -192,6 +224,7 @@ class Telemetry:
             airborne = odom is not None and ((pos[2] - (home_z if home_z is not None else pos[2])) > 0.3 or armed)
         return {
             't': odom_t,
+            **observations,
             'position': pos,
             'velocity': vel,
             'yaw': yaw,

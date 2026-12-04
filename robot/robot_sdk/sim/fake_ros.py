@@ -36,6 +36,9 @@ class _Publisher:
             return 1
         return 1 if self._spy.captain_running else 0
 
+    def unregister(self):
+        pass
+
 
 class _Subscriber:
     def __init__(self, topic, cb):
@@ -48,7 +51,8 @@ class _Subscriber:
 class _Time:
     @staticmethod
     def now():
-        return _Msg(to_sec=lambda: time.time())
+        stamp = time.time()
+        return _Msg(to_sec=lambda: stamp)
 
 
 class _Rate:
@@ -98,7 +102,7 @@ class Spy:
         ey = yaw + ekf_yaw_offset
         q = (0.0, 0.0, math.sin(ey / 2), math.cos(ey / 2))
         self.subs['/mavros/local_position/odom'](_Msg(
-            header=_Msg(frame_id=frame), pose=_Msg(pose=_Msg(position=_Msg(x=x, y=y, z=z), orientation=_Msg(x=q[0], y=q[1], z=q[2], w=q[3]))),
+            header=_Msg(frame_id=frame, stamp=_Time.now()), pose=_Msg(pose=_Msg(position=_Msg(x=x, y=y, z=z), orientation=_Msg(x=q[0], y=q[1], z=q[2], w=q[3]))),
             twist=_Msg(twist=_Msg(linear=_Msg(x=vx, y=vy, z=vz)))))
         if self.vision_enabled and '/mavros/vision_pose/pose' in self.subs:
             self.vision_pose(x, y, z, yaw)      # the real stack: FAST-LIO pose in the same world frame
@@ -163,6 +167,7 @@ def install(spy: Spy) -> None:
         return _Subscriber(topic, cb)
     rospy.Subscriber = _subscriber
     rospy.init_node = lambda name, disable_signals=False: None
+    rospy.get_name = lambda: '/robot_sdk_owl_sim'
     rospy.ROSException = type('ROSException', (Exception,), {})
     rospy.wait_for_service = lambda *a, **k: None
     def _service_proxy(name, type_):
@@ -212,11 +217,12 @@ def install(spy: Spy) -> None:
         def __init__(self, data=0.0):
             self.data = data
 
-    mod('controller_msgs'); mod('controller_msgs.msg', Control=Control)
-    mod('std_msgs'); mod('std_msgs.msg', Float32=Float32)
+    mod('controller_msgs'); mod('controller_msgs.msg', Control=Control, cmd=_Msg)
+    mod('std_msgs'); mod('std_msgs.msg', Float32=Float32, Empty=_Msg)
     mod('geometry_msgs'); mod('geometry_msgs.msg', PoseStamped=PoseStamped)
     mod('nav_msgs'); mod('nav_msgs.msg', Odometry=_Msg)
-    mod('sensor_msgs'); mod('sensor_msgs.msg', Image=_Msg, BatteryState=_Msg, Imu=_Msg)
+    mod('sensor_msgs'); mod('sensor_msgs.msg', Image=_Msg, BatteryState=_Msg, Imu=_Msg, PointCloud2=_Msg)
+    mod('traj_utils'); mod('traj_utils.msg', PolyTraj=_Msg)
     class PositionTarget(_Msg):
         FRAME_LOCAL_NED = 1
         # mavros_msgs/PositionTarget type_mask bits (same values as the real message)

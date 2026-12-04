@@ -35,18 +35,24 @@ class OwlRobot:
                  min_takeoff_battery: float = 0.3, min_flight_battery: float = 0.2,
                  ros_node_name: Optional[str] = None, max_position_m: Optional[float] = None,
                  backend: str = 'native', stop_vendors: bool = False, max_vel_mps: float = 1.0,
-                 yaw_rate_dps: float = 45.0):
-        self.tele = Telemetry(**({'max_position_m': max_position_m} if max_position_m is not None else {}))
+                 yaw_rate_dps: float = 45.0, ego: Optional[Dict[str, Any]] = None):
+        self.tele = Telemetry(track_observations=backend == 'ego_planner',
+                              **({'max_position_m': max_position_m} if max_position_m is not None else {}))
         self.cam = Camera(camera)
         if backend == 'native':
             self.ctrl = NativeControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
                                       min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
                                       max_vel_mps=max_vel_mps, yaw_rate_dps=yaw_rate_dps)
+        elif backend == 'ego_planner':
+            from .ego import EgoControl
+            self.ctrl = EgoControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
+                                   min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
+                                   max_vel_mps=max_vel_mps, yaw_rate_dps=yaw_rate_dps, ego=ego)
         elif backend == 'captain':
             self.ctrl = Control(self.tele, drone_id=drone_id, hover_height_m=hover_height_m, use_captain=use_captain,
                                 min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery)
         else:
-            raise ValueError("backend must be 'native' or 'captain'")
+            raise ValueError("backend must be 'native', 'ego_planner' or 'captain'")
         self.backend = backend
         self.namespace = namespace
         # ROS node names must be unique on the master: a second process registering the same name makes the
@@ -99,6 +105,9 @@ class OwlRobot:
         snap.update(kind=self.kind, captain=self.ctrl.captain_ok, goal=self.ctrl.current_goal(),
                     gimbal_pitch=self.ctrl._gimbal_pitch, ground_z=self.ground_z, backend=self.backend,
                     velocity=self.velocity_status())
+        if self.backend == 'ego_planner':
+            snap['navigation'] = self.ctrl.navigation_status()
+            snap['planner'] = self.ctrl.planner_status()
         return snap
 
     def health(self) -> Dict[str, Any]:
@@ -152,16 +161,22 @@ class OwlRobot:
         return self.ctrl.set_gimbal(pitch)
 
     def set_goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None,
-                 restart: Optional[bool] = None) -> Dict[str, Any]:
+                 restart: Optional[bool] = None, *, frame: str = 'world',
+                 observation_stamp_s: Optional[float] = None, odom_epoch: Optional[int] = None) -> Dict[str, Any]:
         """Non-blocking goal for reactive control loops (see Control.set_goal)."""
+        if self.backend == 'ego_planner':
+            return self.ctrl.set_goal(x, y, z, yaw, restart=restart, frame=frame,
+                                      observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
+        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
+            raise ControlError('stamped observation goals require the ego_planner backend')
         return self.ctrl.set_goal(x, y, z, yaw, restart=restart)
 
     def set_velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
                      timeout_s: Optional[float] = None) -> Dict[str, Any]:
-        """Velocity control (native backend only): fly at (vx, vy, vz) until stop_velocity()/hover() or timeout_s.
+        """Fly at (vx, vy, vz) until stop_velocity()/hover() or timeout_s.
         body: vx forward, vy left; world: vendor 'world' frame. |v| clamped to max_vel_mps."""
         if not hasattr(self.ctrl, 'set_velocity'):
-            raise ControlError('velocity control needs backend="native"')
+            raise ControlError('velocity control needs the native or ego_planner backend')
         return self.ctrl.set_velocity(vx, vy, vz, yaw_rate=yaw_rate, frame=frame, timeout_s=timeout_s)
 
     def stop_velocity(self) -> Dict[str, Any]:

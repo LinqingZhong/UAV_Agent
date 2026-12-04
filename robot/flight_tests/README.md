@@ -19,6 +19,7 @@
   按 Enter 需要真终端：`ssh -t`；非交互会话按不了，就等于拒绝。
 - 自动化/调试：`FLIGHT_CONFIRM=YES` 等价于"已按 Enter"（`FLIGHT_CONFIRM=YES bash ~/uav_agent/tests/flight_test.sh takeoff`，
   或从本机经 `owl.ps1` 非交互地跑），但人仍必须在飞机旁边。
+- 试飞脚本跟随机上 HTTP 服务选择的后端。`ego_planner` 同样接受 `FLIGHT_CONFIRM=YES`，并额外检查 EGO 心跳、点云和飞控的地面状态。该变量只在当前试飞脚本进程中生效，PX4 仍按自己的条件决定是否解锁。
 - `--dry-run`：飞行步骤只走门禁 + 倒数，**不发任何运动指令**，用来非交互地验证整条路径。
 - `ssh -t` 断链（本机切走 Wi-Fi）时远端脚本不会被 SIGHUP 杀掉：它忽略 SIGHUP、输出写不进去也不崩，
   继续把计划飞完并 `land_smooth`；所以断链不会让飞机悬停在空中等人。

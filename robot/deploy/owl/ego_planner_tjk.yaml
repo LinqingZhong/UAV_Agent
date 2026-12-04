@@ -1,0 +1,12 @@
+# Load into the EGO planner node's private ROS namespace before starting it.
+fsm:
+  planning_horizon: 5.0
+grid_map:
+  resolution: 0.1
+  obstacles_inflation: 0.3
+manager:
+  planning_horizon: 5.0
+  max_vel: 0.5
+optimization:
+  obstacle_clearance: 0.3
+  max_vel: 0.5

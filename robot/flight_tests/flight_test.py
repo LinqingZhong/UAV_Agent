@@ -195,16 +195,23 @@ def gate(robot: OwlRobot, *, flying: bool) -> bool:
     s = robot.state()
     batt = s['battery_fraction']
     need = robot.ctrl.min_takeoff_battery
+    backend = s.get('backend', 'captain')
+    control_ready = robot.ctrl.captain_ok
     rows: List[Tuple[str, bool, str]] = [
-        ('Captain 订阅 /control', robot.ctrl.captain_ok, '' if robot.ctrl.captain_ok else '厂商栈没起（~/visquad.sh）'),
+        ('控制后端在线 (%s)' % backend, control_ready, '' if control_ready else '控制后端未就绪'),
         ('定位可用（新鲜 / 未发散 / 未跳变）', s['localisation_ok'],
          ('odom age %.2f s, pos %s' % (s['odom_age_s'] or 0.0, [round(c, 2) for c in s['position']])) if s['localisation_ok']
          else Telemetry.why_not_localised(s)),
         ('电量 >= %.0f%%（起飞门槛）' % (100 * need), batt is not None and batt >= need,
          ('%.1f V' % (s['battery_voltage'] or 0.0)) if batt is not None else '没收到 /mavros/battery'),
     ]
+    if backend == 'ego_planner':
+        planner = s.get('planner') or {}
+        rows.append(('EGO 心跳及点云就绪', planner.get('ready') is True,
+                     'cloud_age_s=%s, heartbeat_age_s=%s' % (planner.get('cloud_age_s'), planner.get('heartbeat_age_s'))))
     if flying:
-        rows.append(('在地面、未解锁', not s['armed'], '' if not s['armed'] else '已经在空中：先 land_smooth 或用遥控器接管'))
+        grounded = not s['armed'] and (backend != 'ego_planner' or s.get('landed_state') == 1)
+        rows.append(('在地面、未解锁', grounded, '' if grounded else '飞控未确认在地面且未解锁'))
     ok = True
     for name, passed, detail in rows:
         ok = ok and passed

@@ -1,7 +1,7 @@
 # robot/ — 机器人 SDK（基于厂商接口，部署在机器人上）
 
 每种机器人一套 SDK，**每个机器人实例一个进程**；同款多台 = 同一程序多份配置。
-第一套：猫头鹰 OWL mini3L 无人机，全部通过厂商 Captain ROS 接口，不碰 mavros setpoint。
+第一套是猫头鹰 OWL mini3L 无人机，提供 `native`、`ego_planner` 和 `captain` 三种控制后端。
 
 ```
 robot_sdk/
@@ -27,6 +27,27 @@ $env:PYTHONPATH='D:\UAV_agent\robot'
 python -m robot_sdk.sim.run_sim --port 8801 --token sim
 # 浏览器打开 http://127.0.0.1:8801/#token=sim
 ```
+
+## OWL 航点规划后端
+
+在单机 `deploy/owl/robot.json` 选择 `"backend": "ego_planner"` 来使用 EGO 航点规划；默认配置使用 `native`。`ego_planner` 订阅厂商的 `PolyTraj`、FAST-LIO 点云和心跳，复用 SDK 的 MAVROS 发布器。它需要独占 EGO 的目标入口和 MAVROS 的设定点输出，保留原厂 EGO、MAVROS 和 FAST-LIO。`ego.topics` 可覆盖 `goal`、`command`、`trajectory`、`heartbeat` 和 `cloud`。键盘和 `/velocity` 沿用直接速度控制；避障规划覆盖航点模式。
+
+[TJK 规划参数](deploy/owl/ego_planner_tjk.yaml) 可作为 EGO 节点的启动配置。在 `roslaunch` 的 EGO `<node>` 内，在原有设置后用 `<rosparam command="load" file="…/ego_planner_tjk.yaml"/>` 加载。EGO 初始化时读取这些 ROS 参数，配置在节点重启后生效。速度上限同时传给轨迹管理器和优化器。PX4 仍执行位置、速度和姿态闭环。
+
+用 `POST /goal` 提交或替换航点。`frame: "world"` 使用绝对 XYZ；`observation_body` 使用观测时的机体相对 XYZ；`observation_world` 使用相对于观测位置的世界轴偏移。传给模型的观测需带上 `GET /state` 中 `state.odom_stamp_s` 和 `state.odom_epoch`。例如把模型的“在当时机头方向前方半米”发回 SDK：
+
+```json
+{
+  "frame": "observation_body",
+  "x": 0.5,
+  "y": 0.0,
+  "z": 0.0,
+  "observation_stamp_s": 1796390952.239,
+  "odom_epoch": 0
+}
+```
+
+SDK 先用观测位姿恢复世界目标，再读取当前位姿计算剩余位移。示例里的时间戳和 epoch 换成同一帧的实际值。响应中的 `delta_from_current_world` 是接单时的实际剩余位移。`state.navigation` 显示执行状态，`state.planner` 显示点云和规划器心跳是否就绪。新轨迹通过衔接检查后，执行器按 ROS 时间切换；3 cm 的到达判定使用停稳后的实测位置。厂商 `PolyTraj` 没有任务 ID，换航点时还会重置 `traj_id`。SDK 用 ROS 开始时间排序，并结合终点和衔接检查过滤旧轨迹。
 
 ## 无人集群控制台
 

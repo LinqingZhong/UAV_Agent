@@ -164,6 +164,11 @@ class Teleop:
         norm = math.hypot(fx, fy)
         if norm > 1.0:
             fx, fy = fx / norm, fy / norm
+        if getattr(self.robot, 'backend', None) == 'ego_planner':
+            self.robot.set_velocity(fx * self.speed_mps, fy * self.speed_mps, fz * self.speed_mps,
+                                    yaw_rate=dyaw, timeout_s=self.deadman_s)
+            self.ticks += 1
+            return
         yaw = s['heading']                                  # world heading; the backend maps it into the FCU frame
         c, sn = math.cos(s['heading']), math.sin(s['heading'])   # body->world: vision heading (EKF yaw may be 180 deg off)
         px, py, pz = s['position']
