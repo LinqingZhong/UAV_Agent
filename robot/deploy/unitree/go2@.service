@@ -1,0 +1,12 @@
+[Unit]
+Description=Unitree Go2 SDK (%i)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash %h/uav_agent/go2-current/robot_sdk/unitree/run.sh %i
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

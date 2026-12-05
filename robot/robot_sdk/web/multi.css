@@ -16,6 +16,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+.device-status { overflow-wrap: anywhere; }
 body { margin: 0; }
 h1, h2, h3, p, figure { margin: 0; }
 h1 { font-size: 1.19rem; letter-spacing: .035em; }
@@ -146,3 +147,22 @@ select { margin-left: 3px; max-width: 104px; }
   .controls { grid-template-columns: 1fr; }
   .waypoint { border-left: 0; border-top: 1px solid var(--line); }
 }
+.go2-route { padding: 12px; display: grid; gap: 8px; }
+.go2-route h3 { margin: 0; }
+.go2-route label { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.go2-route textarea { width: 100%; resize: vertical; font: inherit; }
+.go2-offset { display: grid; gap: 10px; }
+.go2-offset label { display: grid; grid-template-columns: 52px minmax(50px, 1fr) 4ch; gap: 10px; font-size: .8rem; }
+.go2-offset input { width: 100%; margin: 0; accent-color: var(--accent); }
+.go2-offset output { text-align: right; font-variant-numeric: tabular-nums; }
+.go2-route select, .go2-route textarea, .go2-execution select { padding: 5px; border: 1px solid var(--line); border-radius: 4px; }
+.route-modes { display: flex; gap: 12px; padding: 4px 0; margin: 0; border: 0; }
+.route-modes legend { font-size: .8rem; color: var(--muted); }
+.route-modes input { accent-color: var(--accent); }
+.go2-plan-map { margin: 0 12px 12px; min-width: 0; }
+.go2-plan-map .map-heading { flex-wrap: wrap; gap: 4px 12px; }
+.go2-plan-map canvas { display: block; width: 100%; height: clamp(190px, 24vw, 320px); background: #faf7ed; border: 1px solid var(--line); border-radius: 7px; }
+.plan-legend { display: flex; flex-wrap: wrap; gap: 3px 14px; margin-top: 5px; font-size: .78rem; color: var(--muted); }
+.plan-legend span:first-child { color: #78449c; }
+.plan-legend span:nth-child(2) { color: #2359a1; }
+.plan-legend span:nth-child(3) { color: #a94b0b; }

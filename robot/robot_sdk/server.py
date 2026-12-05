@@ -292,6 +292,9 @@ def main() -> None:
         raise SystemExit('refusing to start: server.token is empty (flight control over HTTP). Set OWL_TOKEN or pass --insecure on the bench.')
     port = args.port or srv_cfg.get('port', 8801)
     host = srv_cfg.get('host', '0.0.0.0')
+    if cfg.get('kind') == 'unitree':
+        from .unitree.gateway import run
+        return run(cfg, host, port, token)
     robot = OwlRobot(drone_id=int(cfg.get('drone_id', 0)), camera=cfg.get('camera', 'gimbal'),
                      hover_height_m=float(cfg.get('hover_height_m', 1.0)),
                      min_takeoff_battery=float(cfg.get('min_takeoff_battery', 0.3)),

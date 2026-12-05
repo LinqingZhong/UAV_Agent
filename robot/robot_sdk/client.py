@@ -153,3 +153,17 @@ class RobotClient:
 
     def return_home(self, wait: float = 120.0) -> Dict[str, Any]:
         return self.command('return_home', wait=wait, timeout_s=wait)
+
+
+class UnitreeClient(RobotClient):
+    def follow_waypoints(self, points, *, frame, task_id=None, wait=0.0, execution="preview"):
+        params = {'points': list(points), 'frame': frame}
+        if execution != 'preview':
+            params['execution'] = execution
+        if task_id is not None:
+            params['task_id'] = task_id
+        return self.command('follow_waypoints', wait=wait, **params)
+
+    def cancel_job(self, job_id):
+        from urllib.parse import quote
+        return self._json('POST', '/jobs/' + quote(job_id, safe='') + '/cancel', {})

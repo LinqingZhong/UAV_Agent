@@ -116,8 +116,58 @@
         <label><span>Y <small>左右</small></span><input type="range" aria-label="Y 左右位移" min="-1" max="1" step=".05" value="0"><output>0.00</output></label>
         <label><span>Z <small>升降</small></span><input type="range" aria-label="Z 升降位移" min="-.5" max=".5" step=".05" value="0"><output>0.00</output></label>
         <button type="submit" class="button primary" disabled>执行航点</button>
+        <label class="go2-execution" hidden>Go2 执行
+          <select><option value="live">实机行走</option><option value="preview">规划预览</option></select>
+        </label>
       </form>
     </div>
+  </template>
+
+<datalist id="go2-meter-ticks">
+    <option value="-5"></option>
+    <option value="-4"></option>
+    <option value="-3"></option>
+    <option value="-2"></option>
+    <option value="-1"></option>
+    <option value="0"></option>
+    <option value="1"></option>
+    <option value="2"></option>
+    <option value="3"></option>
+    <option value="4"></option>
+    <option value="5"></option>
+  </datalist>
+
+  <template id="go2-route-template">
+    <form class="go2-route" autocomplete="off">
+      <h3>Go2 航点路线</h3>
+      <div><button type="button" class="button go2-keys" aria-pressed="false" disabled>启用单机键盘</button></div>
+      <small class="muted go2-keys-help" hidden>W/S 前后，A/D 左右，Q/E 转向，空格停车。向前或斜前移动时，估算机头净距 &lt; 0.20 m 会触发停车；无有效回波时此保护不触发。松键后重新按键可再试。侧方与后方请自行确认。</small>
+      <label>航点输入 <select name="entry"><option value="offset">机体系滑条</option><option value="route">多航点 / 地图坐标</option></select></label>
+      <div class="go2-offset">
+        <label><span>X 前后</span><input type="range" name="dx" aria-label="Go2 前后位移（米）" min="-5" max="5" step="0.25" list="go2-meter-ticks" value="0"><output>0.00</output></label>
+        <label><span>Y 左右</span><input type="range" name="dy" aria-label="Go2 左右位移（米）" min="-5" max="5" step="0.25" list="go2-meter-ticks" value="0"><output>0.00</output></label>
+        <label><span>Z 升降</span><input type="range" aria-label="平地高度差固定为零" min="-.5" max=".5" value="0" disabled><output>0.00</output></label>
+      </div>
+      <label class="route-frame" hidden>坐标系 <select name="frame"><option value="base_link">起点机体系</option><option value="map">机器狗地图</option></select></label>
+      <fieldset class="route-modes"><legend>执行方式</legend>
+        <label><input type="radio" name="execution" value="live" checked>实机行走</label>
+        <label><input type="radio" name="execution" value="preview">规划预览</label>
+      </fieldset>
+      <label class="route-points" hidden>航点（米，每行一个 x, y, z）<textarea name="points" rows="3" placeholder="1, 0, 0" disabled required></textarea></label>
+      <small class="muted route-help"></small>
+      <div class="header-actions">
+        <button type="submit" class="button primary">提交实机航点</button>
+        <button type="button" class="button stop cancel-route">取消当前任务</button>
+      </div>
+    </form>
+  </template>
+
+  <template id="go2-map-template">
+    <section class="go2-plan-map">
+      <div class="map-heading"><h3>航点规划地图</h3><small class="muted plan-state"></small></div>
+      <canvas width="800" height="330" aria-label="Go2 雷达俯视图、规划路线和当前航点"></canvas>
+      <div class="plan-legend"><span>■ 雷达障碍物</span><span>蓝线 全局规划</span><span>橙线 局部路径</span><span>◎ 当前航点</span><span>▲ 机器狗</span><span>绿虚线 实走轨迹</span></div>
+    </section>
   </template>
 
   <template id="individual-template">
