@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+import numpy as np
+
+from .free_space import FreeSpace
+from .frontier import FrontierMap
+from .mission import InstructionMission, MissionFrame, Waypoint, point3
+from .robot import SkillError, segment_distance
+
+
+@dataclass(frozen=True)
+class CandidateView:
+    waypoint: Waypoint
+    distance_m: float
+    clearance_m: float | None
+    cell: tuple[int, int]
+    orientation: int | None = None
+    transit: bool = False
+    new_visible_cells: int = 0
+    priority: float = 0.0
+    frontier_unknown_cells: int | None = None
+    frontier_distance_m: float | None = None
+    map_candidate_count: int | None = None
+
+    def context(self) -> dict:
+        result = {'id': self.waypoint.id, 'offset_m': self.waypoint.offset, 'yaw_deg': self.waypoint.yaw_deg,
+                  'distance_m': round(self.distance_m, 2), 'clearance_m': self.clearance_m, 'transit': self.transit,
+                  'new_visible_cells': self.new_visible_cells, 'priority': round(self.priority, 2)}
+        if self.frontier_distance_m is not None:
+            result.update(frontier_unknown_cells=self.frontier_unknown_cells,
+                          frontier_distance_m=round(self.frontier_distance_m, 2),
+                          map_candidate_count=self.map_candidate_count)
+        return result
+
+
+@dataclass
+class ExplorationMap:
+    """Generate new viewing poses inside the mission volume from measured pose and occupied voxels."""
+
+    mission: InstructionMission
+    camera_horizontal_fov_deg: float = 72.0
+    visited: set[tuple[int, int]] = field(default_factory=set)
+    looked: set[tuple[tuple[int, int], int]] = field(default_factory=set)
+    failed_looks: set[tuple[tuple[int, int], int]] = field(default_factory=set)
+    unreachable: set[tuple[int, int]] = field(default_factory=set)
+    retry_after: dict[tuple[int, int], float] = field(default_factory=dict)
+    seen: set[tuple[int, int]] = field(default_factory=set)
+    scanned_sectors: set[tuple[int, int]] = field(default_factory=set)
+    observed_neighbors: dict[tuple[int, int], tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    frontier: FrontierMap = field(default_factory=FrontierMap)
+
+    def cell(self, position: tuple[float, float, float]) -> tuple[int, int]:
+        return tuple(round(pos / self.mission.spacing_m) for pos in position[:2])
+
+    @staticmethod
+    def sector(cell: tuple[int, int]) -> tuple[int, int]:
+        return cell[0] // 2, cell[1] // 2
+
+    def mark_observed(self, position: tuple[float, float, float], heading_deg: float,
+                      frame: MissionFrame | None = None, local_map: dict | None = None) -> None:
+        cell = self.cell(position)
+        self.visited.add(cell)
+        self.looked.add((cell, round(heading_deg / 90) % 4))
+        self.seen.add(tuple(round(value / (self.mission.spacing_m/2)) for value in position[:2]))
+        if frame and local_map and local_map.get('status') == 'ready':
+            obstacles = self._obstacles(frame, local_map)
+            self.seen.update(self._camera_footprint(position, heading_deg, obstacles))
+
+    def subject_view(self, frame: MissionFrame, state: dict, local_map: dict, bearing_deg: float, *,
+                     retreat: bool, waypoint_id: str, height_m: float, max_distance_m: float = 0.65) -> CandidateView | None:
+        """Find a short approach to a visible subject at its reference observation height."""
+        if local_map.get('status') != 'ready' or (state.get('odom_frame')
+                                                 and local_map.get('frame_id') != state['odom_frame']):
+            return None
+        start = point3(state['position'], 'position')
+        local = frame.to_local(start)
+        occupied = [point3(value, 'occupied voxel') for value in local_map.get('occupied', [])]
+        try:
+            free_space = FreeSpace(local_map) if self.mission.require_observed_free else None
+        except ValueError:
+            return None
+        direction = bearing_deg + (180 if retreat else 0)
+        horizontal = math.sqrt(max(0.0, self.mission.max_leg_m**2 - (height_m - local[2])**2))
+        if horizontal < 0.25:
+            return None
+        reach = min(max_distance_m, horizontal)
+        shorter = min(0.38, reach)
+        offsets = dict.fromkeys((reach, min(0.65, reach), shorter))
+        candidates = [(distance, direction) for distance in offsets]
+        candidates.extend(((shorter, direction - 22), (shorter, direction + 22)))
+        for distance, angle in candidates:
+            yaw = math.radians(angle)
+            offset = local[0] + distance*math.cos(yaw), local[1] + distance*math.sin(yaw), height_m
+            if not self.mission.contains(offset):
+                continue
+            end = frame.to_world(offset)
+            if free_space and not free_space.supports_leg(start, end, clearance_m=self.mission.clearance_m):
+                continue
+            clearance = min((segment_distance(voxel, start, end) for voxel in occupied), default=None)
+            if clearance is None or clearance >= self.mission.clearance_m:
+                return CandidateView(Waypoint(waypoint_id, offset, bearing_deg), math.dist(local, offset), clearance,
+                                     self.cell(offset))
+        return None
+
+    @staticmethod
+    def _obstacles(frame: MissionFrame, local_map: dict) -> np.ndarray:
+        return np.array([frame.to_local(point3(value, 'occupied voxel'))
+                         for value in local_map.get('occupied', [])], dtype=float).reshape(-1, 3)
+
+    def _camera_footprint(self, origin: tuple[float, float, float], yaw: float,
+                          obstacles: np.ndarray) -> set[tuple[int, int]]:
+        step = self.mission.spacing_m/2
+        cell = tuple(round(value / step) for value in origin[:2])
+        steps = math.ceil(1.45 / step)
+        nearby = obstacles[np.abs(obstacles[:, 2] - origin[2]) < 0.28, :2] - np.array(origin[:2])
+        seen = set()
+        for x in range(cell[0]-steps, cell[0]+steps+1):
+            for y in range(cell[1]-steps, cell[1]+steps+1):
+                point = x*step, y*step, origin[2]
+                if not self.mission.contains(point):
+                    continue
+                ray = np.array(point[:2]) - origin[:2]
+                length = math.hypot(*ray)
+                angle = math.degrees(math.atan2(ray[1], ray[0]))
+                if not 0.25 <= length <= 1.45 or abs(math.remainder(angle-yaw, 360)) > self.camera_horizontal_fov_deg/2:
+                    continue
+                progress = np.sum(nearby * ray, axis=1) / (length*length)
+                gap = np.linalg.norm(nearby - progress[:, None]*ray, axis=1)
+                if not np.any((progress >= 0.0) & (progress <= 1.0) & (gap < 0.18)):
+                    seen.add((x, y))
+        return seen
+
+    def candidates(self, frame: MissionFrame, state: dict, local_map: dict,
+                   search_height: float | None = None, *, trace: dict | None = None,
+                   subject_bearing_deg: float | None = None, retreat_from_subject: bool = False) -> list[CandidateView]:
+        if local_map.get('status') != 'ready':
+            raise SkillError('a fresh occupancy map is required for autonomous exploration')
+        if state.get('odom_frame') and local_map.get('frame_id') != state['odom_frame']:
+            raise SkillError('the occupancy map and odometry frames differ')
+        try:
+            free_space = FreeSpace(local_map) if self.mission.require_observed_free else None
+        except ValueError as exc:
+            raise SkillError(str(exc)) from exc
+        current = frame.to_local(point3(state['position'], 'position'))
+        now = time.monotonic()
+        if not self.mission.contains(current):
+            raise SkillError('robot position is outside the instruction volume')
+        step = self.mission.spacing_m
+        cell = self.cell(current)
+        height = round(current[2] if search_height is None else search_height, 3)
+        obstacles = self._obstacles(frame, local_map)
+        search_radius = math.ceil(self.mission.max_leg_m / step) + 1
+        grid_trace = [] if trace is not None else None
+        score_trace = {}
+
+        def position(grid: tuple[int, int]) -> tuple[float, float, float]:
+            return round(grid[0]*step, 4), round(grid[1]*step, 4), height
+
+        @lru_cache(maxsize=None)
+        def clear(grid: tuple[int, int]) -> tuple[bool, float | None]:
+            endpoint = position(grid)
+            if grid in self.unreachable or not self.mission.contains(endpoint):
+                return False, None
+            if not len(obstacles):
+                return True, None
+            clearance = float(np.linalg.norm(obstacles - endpoint, axis=1).min())
+            return clearance >= self.mission.clearance_m, round(clearance, 2)
+
+        def neighbors(origin: tuple[float, float, float], diagnostics: list | None = None):
+            start = self.cell(origin)
+            world_origin = frame.to_world(origin)
+            for x in range(start[0] - search_radius, start[0] + search_radius + 1):
+                for y in range(start[1] - search_radius, start[1] + search_radius + 1):
+                    grid = x, y
+                    endpoint = position(grid)
+                    distance = math.dist(endpoint, origin)
+                    if grid == start:
+                        reason = 'current'
+                    elif not self.mission.contains(endpoint):
+                        reason = 'bounds'
+                    elif not 0.25 <= distance <= self.mission.max_leg_m:
+                        reason = 'range'
+                    elif grid in self.unreachable:
+                        reason = 'unreachable'
+                    elif self.retry_after.get(grid, 0) > now:
+                        reason = 'awaiting_rescan'
+                    elif not clear(grid)[0]:
+                        reason = 'occupied'
+                    elif free_space and not free_space.supports_leg(world_origin, frame.to_world(endpoint),
+                                                                   clearance_m=self.mission.clearance_m):
+                        reason = 'unconfirmed'
+                    else:
+                        reason = 'visited' if grid in self.visited else 'eligible'
+                    if diagnostics is not None:
+                        diagnostics.append([*endpoint[:2], reason])
+                    if reason in ('visited', 'eligible'):
+                        yield grid
+
+        heading = math.degrees(state['heading'] - frame.heading)
+
+        def view(grid: tuple[int, int], *, transit: bool = False) -> CandidateView:
+            endpoint = position(grid)
+            direction = round(math.atan2(endpoint[1] - current[1], endpoint[0] - current[0]) / (math.pi/2)) % 4
+            yaw = math.remainder(direction * 90, 360)
+            gain = 0
+            if not transit:
+                gains = {option: len(self._camera_footprint(endpoint, option, obstacles) - self.seen)
+                         for option in (0.0, 90.0, 180.0, -90.0)}
+                yaw = max(gains, key=lambda option: (gains[option], -abs(math.remainder(option-yaw, 360))))
+                gain = gains[yaw]
+            distance = math.dist(endpoint, current)
+            approach = 0.0
+            if subject_bearing_deg is not None and not transit:
+                travel = math.degrees(math.atan2(endpoint[1]-current[1], endpoint[0]-current[0]))
+                travel_bearing = subject_bearing_deg + (180 if retreat_from_subject else 0)
+                angle = abs(math.remainder(travel-travel_bearing, 360))
+                if angle <= 55:
+                    yaw = subject_bearing_deg
+                    approach = 4.0 * math.cos(math.radians(angle))
+            spread = min((math.dist(grid, checked) for checked in self.visited), default=1.0)
+            outward = math.hypot(*endpoint[:2])
+            turn = abs(math.remainder(yaw-heading, 360))
+            priority = 0.32*gain + 1.4*min(spread, 2.1) + 0.4*outward - 0.38*distance - 0.002*turn + approach
+            prefix = 'transit' if transit else 'view'
+            id_ = f'{prefix}_{grid[0]}_{grid[1]}'
+            if trace is not None:
+                score_trace[id_] = {'gain': round(0.32*gain, 2), 'separation': round(1.4*min(spread, 2.1), 2),
+                                    'outward': round(0.4*outward, 2), 'distance': round(-0.38*distance, 2),
+                                    'turn': round(-0.002*turn, 2), 'subject_alignment': round(approach, 2)}
+            return CandidateView(Waypoint(id_, endpoint, yaw),
+                                 distance, clear(grid)[1], grid, transit=transit,
+                                 new_visible_cells=gain, priority=priority)
+
+        near = list(neighbors(current, grid_trace))
+        if free_space:
+            self.observed_neighbors[cell] = tuple(near)
+        ranked = None
+
+        def finish(views: list[CandidateView], branch: str) -> list[CandidateView]:
+            if trace is not None:
+                coverage_step = step / 2
+                shortlist = []
+                for view in views:
+                    footprint = self._camera_footprint(view.waypoint.offset, view.waypoint.yaw_deg, obstacles)
+                    shortlist.append({**view.context(), 'score_terms': score_trace.get(view.waypoint.id),
+                                      'new_area': [[round(x*coverage_step, 4), round(y*coverage_step, 4)]
+                                                   for x, y in sorted(footprint - self.seen)]})
+                slice_points = obstacles[np.abs(obstacles[:, 2] - height) < 0.32, :2]
+                trace.update(pose=current, heading_deg=heading, search_height_m=height, spacing_m=step,
+                             max_leg_m=self.mission.max_leg_m, grid=grid_trace,
+                             occupied_xy=np.unique(np.round(slice_points, 2), axis=0).tolist(),
+                             viewed_xy=[[round(x*coverage_step, 4), round(y*coverage_step, 4)]
+                                        for x, y in sorted(self.seen)],
+                             visited_xy=[list(position(grid)[:2]) for grid in sorted(self.visited)],
+                             viewed_headings=[[*position(grid)[:2], direction*90]
+                                              for grid, direction in sorted(self.looked)],
+                             ranked=ranked, shortlist=shortlist, branch=branch)
+            return views
+
+        exploring_frontiers = self.mission.exploration_strategy == 'frontier' and subject_bearing_deg is None
+        if self.mission.exploration_strategy == 'frontier' and free_space is not None:
+            world_z = frame.to_world((0, 0, height))[2]
+            self.frontier.integrate(free_space, world_z, (local_map['frame_id'], frame.epoch, local_map.get('epoch')))
+            if exploring_frontiers:
+                groups = self.frontier.boundaries(
+                    lambda edge: self.mission.contains(frame.to_local((*self.frontier.center(edge), world_z))))
+                frame_heading = math.degrees(frame.heading)
+                frontier_views = []
+                unvisited = [grid for grid in near if grid not in self.visited]
+                for grid in unvisited:
+                    endpoint = position(grid)
+                    distance = math.dist(endpoint, current)
+                    options = self.frontier.observations(frame.to_world(endpoint), heading+frame_heading,
+                                                         self.camera_horizontal_fov_deg, groups)
+                    if not options:
+                        continue
+
+                    @lru_cache(maxsize=None)
+                    def camera_gain(angle: float) -> int:
+                        fine = step/2
+                        footprint = self._camera_footprint(endpoint, angle, obstacles) - self.seen
+                        return sum(self.frontier.cell(frame.to_world((x*fine, y*fine, height))) in self.frontier.free
+                                   for x, y in footprint)
+
+                    for observation in options:
+                        boundary_yaw = math.remainder(observation.yaw_deg-frame_heading, 360)
+
+                        def look_value(angle: float) -> float:
+                            alignment = abs(math.remainder(angle-boundary_yaw, 360))
+                            new_boundary = 0.25*observation.unknown_cells if alignment <= self.camera_horizontal_fov_deg/2 else 0
+                            return camera_gain(angle) + new_boundary - 0.008*abs(math.remainder(angle-heading, 360))
+
+                        yaw = max((boundary_yaw, heading, 0.0, 90.0, 180.0, -90.0), key=look_value)
+                        gain = camera_gain(yaw)
+                        turn = abs(math.remainder(yaw-heading, 360))
+                        cost = 1 + 0.30*distance + 0.65*observation.distance_m + 0.006*turn
+                        frontier_views.append(CandidateView(Waypoint(f'frontier_{grid[0]}_{grid[1]}', endpoint, yaw),
+                                                           distance, clear(grid)[1], grid,
+                                                           new_visible_cells=gain,
+                                                           priority=(gain + 0.65*observation.unknown_cells)/cost,
+                                                           frontier_unknown_cells=observation.unknown_cells,
+                                                           frontier_distance_m=observation.distance_m,
+                                                           map_candidate_count=len(unvisited)))
+                frontier_views.sort(key=lambda item: (-item.priority, item.distance_m, item.cell))
+                unique_cells = {}
+                for candidate in frontier_views:
+                    unique_cells.setdefault(candidate.cell, candidate)
+                if trace is not None:
+                    trace['frontier_groups'] = len(groups)
+                    trace['frontier_xy'] = [frame.to_local((*self.frontier.center(edge), world_z))[:2]
+                                            for group in groups for edge in group]
+                    ranked = [candidate.context() for candidate in unique_cells.values()]
+                if unique_cells:
+                    shortlist = []
+                    best_score = frontier_views[0].priority
+                    for candidate in unique_cells.values():
+                        if candidate.priority < 0.70*best_score:
+                            break
+                        if any(math.dist(candidate.waypoint.offset, item.waypoint.offset) < 1.5*step
+                               and abs(math.remainder(candidate.waypoint.yaw_deg-item.waypoint.yaw_deg, 360)) < 45
+                               for item in shortlist):
+                            continue
+                        shortlist.append(candidate)
+                        if len(shortlist) == 3:
+                            break
+                    return finish(shortlist, 'occupancy_frontier')
+                if groups:
+                    distances = self.frontier.distances(groups)
+                    origin = self.frontier.cell(frame.to_world(current))
+                    remaining = distances.get(origin, math.inf)
+                    advances = [(distances.get(self.frontier.cell(frame.to_world(position(grid))), math.inf), grid)
+                                for grid in near]
+                    if advances:
+                        best, grid = min(advances)
+                        if best < remaining:
+                            return finish([view(grid, transit=True)], 'frontier_transit')
+
+        candidates = [view(grid) for grid in near if grid not in self.visited]
+        if exploring_frontiers:
+            candidates = [candidate for candidate in candidates if candidate.new_visible_cells > 0]
+        candidates.sort(key=lambda view: -view.priority)
+        ranked = [candidate.context() for candidate in candidates] if trace is not None else None
+
+        def unobserved_bearings(grid: tuple[int, int]) -> list[tuple[int, int]]:
+            origin = current if grid == cell else position(grid)
+            options = []
+            for direction in range(4):
+                yaw = direction * 90.0
+                if (grid, direction) not in self.looked and (grid, direction) not in self.failed_looks:
+                    gain = len(self._camera_footprint(origin, yaw, obstacles) - self.seen)
+                    options.append((gain, direction))
+            return sorted(options, reverse=True)
+
+        def look_view(gain: int, direction: int) -> CandidateView:
+            yaw = math.remainder(direction*90, 360)
+            return CandidateView(Waypoint(f'look_{cell[0]}_{cell[1]}_{direction}', current, yaw),
+                                 0.0, None, cell, direction, new_visible_cells=gain)
+
+        # Budget one extra bearing per new spatial sector beyond the takeoff area.
+        if (subject_bearing_deg is None and math.hypot(*current[:2]) >= 2*step
+                and self.sector(cell) not in self.scanned_sectors):
+            options = unobserved_bearings(cell)
+            if self.mission.lower is not None and self.mission.upper is not None:
+                extent = max(abs(value) for value in (*self.mission.lower[:2], *self.mission.upper[:2]))
+                if math.hypot(*current[:2]) >= 0.72*extent:
+                    outward = round(math.atan2(current[1], current[0]) / (math.pi/2)) % 4
+                    boundary = next((option for option in options if option[1] == outward), None)
+                    if boundary is not None:
+                        return finish([look_view(*boundary)], 'boundary_look')
+            if options and options[0][0] >= 3:
+                return finish([look_view(*options[0])], 'sector_look')
+
+        if candidates:
+            best = candidates[0].priority
+            shortlist = [candidate for candidate in candidates if candidate.priority >= best-0.85]
+            if free_space is not None and subject_bearing_deg is None:
+                best_coverage = max(candidate.new_visible_cells for candidate in shortlist)
+                minimum_coverage = best_coverage - max(2, math.ceil(0.15*best_coverage))
+                longer = [candidate for candidate in shortlist
+                          if candidate.distance_m >= max(1.5, 0.65*self.mission.max_leg_m)
+                          and candidate.new_visible_cells >= minimum_coverage]
+                if longer:
+                    longer.sort(key=lambda candidate: (-candidate.distance_m, -candidate.priority))
+                    leading_distance = longer[0].distance_m
+                    return finish([candidate for candidate in longer if candidate.distance_m >= leading_distance-0.30][:4],
+                                  'long_frontier')
+            return finish(shortlist[:4], 'new_view')
+
+        # Follow previously visited cells back to the closest branch with new candidates.
+        pending = deque((grid, grid) for grid in near if grid in self.visited)
+        seen = {cell, *(grid for grid, _ in pending)}
+        visited_with_route = [(cell, None)]
+        while pending:
+            grid, first_hop = pending.popleft()
+            visited_with_route.append((grid, first_hop))
+            adjacent = self.observed_neighbors.get(grid, ()) if free_space else neighbors(position(grid))
+            for neighbor in adjacent:
+                if neighbor in self.unreachable:
+                    continue
+                if neighbor not in self.visited:
+                    return finish([view(first_hop, transit=True)], 'transit_to_frontier')
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    pending.append((neighbor, first_hop))
+
+        # Once the spatial frontier is exhausted, revisit positions only for new bearings.
+        for grid, first_hop in visited_with_route:
+            options = unobserved_bearings(grid)
+            if not options:
+                continue
+            if first_hop is not None:
+                return finish([view(first_hop, transit=True)], 'transit_to_bearing')
+            for gain, direction in options:
+                yaw = math.remainder(direction*90, 360)
+                if abs(math.remainder(yaw - heading, 360)) >= 20:
+                    candidates.append(look_view(gain, direction))
+            if candidates:
+                return finish(candidates, 'unseen_bearing')
+        return finish([], 'exhausted')

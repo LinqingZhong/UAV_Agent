@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uav-agent-harness"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "Pillow"]
+
+[project.optional-dependencies]
+vision = ["transformers>=4.57,<5", "accelerate", "torch>=2.7", "torchvision"]
+simulation = ["opencv-python"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+uav_agent = ["simulation_viewer.html"]

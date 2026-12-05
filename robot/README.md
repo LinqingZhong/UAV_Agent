@@ -30,7 +30,9 @@ python -m robot_sdk.sim.run_sim --port 8801 --token sim
 
 ## OWL 航点规划后端
 
-在单机 `deploy/owl/robot.json` 选择 `"backend": "ego_planner"` 来使用 EGO 航点规划；默认配置使用 `native`。`ego_planner` 订阅厂商的 `PolyTraj`、FAST-LIO 点云和心跳，复用 SDK 的 MAVROS 发布器。它需要独占 EGO 的目标入口和 MAVROS 的设定点输出，保留原厂 EGO、MAVROS 和 FAST-LIO。`ego.topics` 可覆盖 `goal`、`command`、`trajectory`、`heartbeat` 和 `cloud`。键盘和 `/velocity` 沿用直接速度控制；避障规划覆盖航点模式。
+在单机 `deploy/owl/robot.json` 选择 `"backend": "ego_planner"` 来使用 EGO 航点规划；默认配置使用 `native`。`ego_planner` 订阅厂商的 `PolyTraj`、FAST-LIO 点云和心跳，复用 SDK 的 MAVROS 发布器。它需要独占 EGO 的目标入口和 MAVROS 的设定点输出，保留原厂 EGO、MAVROS 和 FAST-LIO。`ego.topics` 可覆盖 `goal`、`command`、`trajectory`、`heartbeat`、`cloud` 和 `occupancy`。键盘和 `/velocity` 沿用直接速度控制；避障规划覆盖航点模式。
+
+EGO 航点执行每次发送设定点前都会检查未来 1.5 秒轨迹扫过的空间。障碍点来自最近 1 秒的世界坐标雷达点云和占据图。`ego.trajectory_clearance_m` 为水平半径，默认 0.40 米。`ego.trajectory_half_height_m` 为垂直半高，默认 0.22 米。原地转向额外留出 0.12 米水平余量；转向期间水平漂移超过 0.12 米或检测到净空不足时，航点执行会停止并保持当前位置。
 
 [TJK 规划参数](deploy/owl/ego_planner_tjk.yaml) 可作为 EGO 节点的启动配置。在 `roslaunch` 的 EGO `<node>` 内，在原有设置后用 `<rosparam command="load" file="…/ego_planner_tjk.yaml"/>` 加载。EGO 初始化时读取这些 ROS 参数，配置在节点重启后生效。速度上限同时传给轨迹管理器和优化器。PX4 仍执行位置、速度和姿态闭环。
 
@@ -98,6 +100,8 @@ python -m robot_sdk.fleet --demo --port 8771
 右栏上方显示全局占据体素和已对齐的在线设备位置，下方显示每台设备当前的局部占据图。拖动旋转，滚轮缩放，双击复位。本机控制台运行期间按设备时间顺序持续采样，即使网页未打开也会积累已经观测到的区域。`fleet.json` 可用 `"mapping": {"voxel_m": 0.15, "max_voxels": 180000, "max_view_voxels": 16000}` 调节全局分辨率、体素池容量和网页绘制预算。
 
 OWL SDK 通过 `GET /map3d` 导出未膨胀的 EGO 局部占据图，设备配置的 `mapping.topic` 可改数据源。厂商的占据图消息没有有效源时间时，SDK 使用机上接收时刻。其他机器人在 `capabilities` 中声明 `map3d`，并通过同一接口提供 `format: "occupancy3d-v1"`、`frame_id`、`epoch`、`stamp_s`、`voxel_m` 和 `occupied`。`occupied` 是设备固定地图系下以米为单位的 XYZ 占据体素中心点，可附带同坐标系的 `position` 和弧度 `heading`。`epoch` 在局部地图坐标重置时更新。接口支持可选的 `free` 字段，用于清理同一设备先前的占据记录。OWL 的当前接口只提供已占据体素，局部滚动窗口里消失的体素会保留在全局图中。
+
+Harness 可显式请求 `GET /map3d?free=1`。OWL 根据近期配准点云、同坐标系的里程计和雷达外参计算 `free`，每个点表示边长为 `free_voxel_m` 的空闲体素中心。`free_status` 为 `ready` 时，`free_stamp_s` 提供对应的点云时间。普通 `GET /map3d` 仍供集群建图使用。
 
 例如在清单中添加一台使用兼容 HTTP SDK 的机器狗。
 

@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>无人集群 · 自主搜索仿真</title>
+<style>
+:root{color-scheme:light;--text:#292925;--muted:#67645a;--paper:#fffdf8;--line:#e6ddcf;--accent:#b2832e;--blue:#176d9c}
+*{box-sizing:border-box}
+body{margin:0;background:#f7f2e9;color:var(--text);font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1510px;margin:0 auto;padding:24px clamp(14px,3vw,42px) 36px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:17px}
+h1,h2,p{margin:0} h1{font-size:clamp(22px,3vw,32px);line-height:1.2;letter-spacing:-.025em} h2{font-size:16px}
+.branding{display:flex;align-items:center;gap:14px}.logo{width:40px;height:40px;display:grid;place-items:center;border-radius:13px;background:#f3dcac;color:#72551d;font-size:23px}
+.sub,.note{color:var(--muted);font-size:12px}.sub{margin-top:5px}
+button{background:#f2d5a0;border:1px solid #d6b373;border-radius:9px;padding:8px 15px;color:#3f321d;font:inherit;font-weight:650;cursor:pointer;white-space:nowrap}
+button:disabled{opacity:.52;cursor:default}
+.mission{display:flex;align-items:center;justify-content:space-between;gap:16px;border:1px solid var(--line);border-radius:12px;padding:12px 16px;background:#fdf8ee;margin-bottom:15px}
+.mission p{font-weight:600}.state{white-space:nowrap;background:#efe5d0;color:#6a5324;border-radius:99px;padding:4px 11px;font-size:12px;font-weight:700}
+.state[data-phase="finished"]{background:#e1ece2;color:#2d6242}
+.panels{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:15px}
+section{min-width:0;background:var(--paper);border:1px solid var(--line);border-radius:13px;overflow:hidden}
+.heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 15px;border-bottom:1px solid var(--line)}
+.maparea{position:relative;aspect-ratio:1.51;background:#fffdf8}canvas{display:block;width:100%;height:100%}
+.camera{width:100%;aspect-ratio:3/2;display:block;object-fit:contain;background:#ebe3d5}
+.legend{display:flex;gap:13px;flex-wrap:wrap;padding:9px 14px 12px;color:var(--muted);font-size:12px}
+.key{display:inline-block;width:9px;height:9px;border-radius:99px;margin-right:5px;background:var(--key)}
+.status-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:12px 14px;text-align:center}
+.status-row strong{display:block;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:16px}
+.caption{padding:9px 14px;color:var(--muted);font-size:12px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.logs{margin-top:15px}.events{margin:0;padding:0;list-style:none;height:202px;overflow:auto}
+.events li{display:grid;grid-template-columns:47px minmax(110px,150px) minmax(0,1fr);gap:10px;padding:7px 15px;border-bottom:1px solid #f0eadf;font-size:13px}
+.events li span:first-child{color:#817760;font-variant-numeric:tabular-nums}.events li span:last-child{overflow-wrap:anywhere}
+.map-switch,.trace-controls,.trace-steps{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.map-switch button,.trace-controls button,.trace-steps button,.candidates button{font-size:12px;padding:4px 8px;background:#faf5eb;border:1px solid #e3d7c3;border-radius:7px;font-weight:600}
+.map-switch button[aria-pressed="true"],.trace-controls button[aria-pressed="true"],.trace-steps button[aria-pressed="true"]{background:#f0dbad;border-color:#d3b676}
+.trace-controls,.trace-steps{padding:7px 12px;border-bottom:1px solid var(--line)}
+.trace-controls span{font-size:12px;color:var(--muted);min-width:99px;text-align:center;font-variant-numeric:tabular-nums}
+.trace-steps{padding-top:5px}.trace-note{padding:7px 13px;color:var(--muted);font-size:12px;min-height:33px}
+.candidates{padding:0 12px 10px;display:grid;gap:4px}.candidates button{text-align:left;white-space:normal;color:var(--text);overflow-wrap:anywhere}.candidates button[aria-pressed="true"]{border-color:#5b9c82;background:#e4f2eb}
+[hidden]{display:none!important}
+@media(max-width:780px){.panels{grid-template-columns:1fr}.maparea{aspect-ratio:1.45}.mission{align-items:flex-start}.state{font-size:11px}}
+</style>
+</head>
+<body><main>
+<header>
+  <div class="branding"><div class="logo" aria-hidden="true">⌖</div><div><h1>无人集群 · 自主搜索仿真</h1><p class="sub">密集室内场景 · 本机 InternVL 1B · SIM-01</p></div></div>
+  <button id="start" disabled>开始仿真</button>
+</header>
+<div class="mission"><p id="instruction">正在读取任务</p><span id="phase" class="state">连接中</span></div>
+<div class="panels">
+  <section aria-label="场景与候选生成"><div class="heading"><div class="map-switch" aria-label="地图视图"><button id="mapMode" type="button">全局航迹</button><button id="planningMode" type="button">候选生成</button></div><span class="note" id="sceneInfo"></span></div>
+    <div id="traceToolbar" hidden>
+      <div class="trace-controls"><button id="tracePrev" type="button" aria-label="上一次决策">← 上次</button><span id="traceIndex">等待生成</span><button id="traceNext" type="button" aria-label="下一次决策">下次 →</button><button id="traceLive" type="button">跟随实时</button></div>
+      <div class="trace-steps" aria-label="航点生成步骤"><button data-stage="0" type="button">1 局部地图</button><button data-stage="1" type="button">2 生成与筛选</button><button data-stage="2" type="button">3 排序与候选</button><button data-stage="3" type="button">4 1B 选点</button></div>
+    </div>
+    <div class="maparea"><canvas id="map" role="img" aria-label="室内障碍、航迹和无人机朝向"></canvas></div>
+    <div class="legend" id="sceneLegend"><span><i class="key" style="--key:#c0a08a"></i>障碍</span><span><i class="key" style="--key:#176d9c"></i>航迹与机头</span><span><i class="key" style="--key:#159568"></i>当前航点</span><span><i class="key" style="--key:#d4a12b"></i>目标真值，仅观察者可见</span></div>
+    <div id="traceExplain" hidden><div class="trace-note" id="traceNote"></div><div class="candidates" id="traceCandidates"></div><div class="trace-note" id="traceScore"></div></div>
+  </section>
+  <section aria-label="相机与状态"><div class="heading"><h2>机载相机</h2><span class="note" id="pose">等待数据</span></div>
+    <img id="camera" class="camera" alt="模拟相机的当前画面">
+    <div class="status-row"><div><strong id="height">—</strong><span class="note">离地</span></div><div><strong id="actions">—</strong><span class="note">探索动作</span></div><div><strong id="covered">—</strong><span class="note">已检查视点</span></div><div><strong id="found">—</strong><span class="note">目标确认</span></div></div>
+    <div id="result" class="caption">等待开始</div>
+  </section>
+</div>
+<section class="logs"><div class="heading"><h2>执行日志</h2><span class="note">最新事件在上</span></div><ul class="events" id="events"></ul></section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const phases = {loading:'连接中',ready:'待开始',starting:'正在启动',running:'执行中',finished:'已结束'};
+const labels = {instruction_planned:'指令拆解',takeoff_started:'起飞',takeoff_completed:'起飞完成',view_selected:'选择新视点',waypoint_submitted:'下发航点',waypoint_arrived:'到达航点',observation:'相机识别',view_checked:'视点已检查',target_found:'确认目标',instruction_step:'技能完成',skill_failed:'技能失败',mission_finished:'任务结束',mission_blocked:'任务中止'};
+const skills = {find:'搜索目标',return_home:'返航',land:'降落',survey:'巡检',move:'移动',inspect:'观察'};
+const descriptions = {found:'已确认目标',completed:'完成',inconclusive:'未确认',not_found:'未找到',blocked:'中止',grounded:'已落地锁桨',holding:'保持',unverified:'状态待核实'};
+let current;
+let lastEvent = '';
+let camUpdated = 0;
+let mapMode = new URLSearchParams(location.search).get('view') === 'planning' ? 'planning' : 'scene';
+let traceStage = 0;
+let traceIndex = 0;
+let trace = null;
+let traceFollow = true;
+let traceKey = '';
+let focusedCandidate = '';
+const coord = p => p?.map(n => Number(n).toFixed(2)).join(', ') || '—';
+const why = {bounds:'越过任务边界',range:'超出单段范围',occupied:'净距不足',unconfirmed:'通道空闲尚未确认',visited:'去过',unreachable:'本轮到达失败'};
+const branches = {new_view:'探索新位置',boundary_look:'边缘区域补看',sector_look:'新区域补看',
+                  occupancy_frontier:'已知与未知的边界',frontier_transit:'沿已知通道接近边界',
+                  transit_to_frontier:'经已访问位置去新区域',transit_to_bearing:'经已访问位置去看新朝向',
+                  unseen_bearing:'原地看没检查的朝向',exhausted:'当前无可用视点'};
+
+function draw(data){
+  if (!data?.bounds || !data.robot) return;
+  const cv = el('map'), r = cv.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
+  const w = r.width, h = r.height;
+  if (!w || !h) return;
+  if (cv.width !== Math.round(w*ratio) || cv.height !== Math.round(h*ratio)){cv.width=Math.round(w*ratio);cv.height=Math.round(h*ratio);}
+  const ctx = cv.getContext('2d'); ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+  const [lo,hi] = data.bounds, s=Math.min((w-74)/(hi[0]-lo[0]),(h-55)/(hi[1]-lo[1]));
+  const lm=(w-(hi[0]-lo[0])*s)/2, tm=(h-(hi[1]-lo[1])*s)/2;
+  const to = p => [lm+(p[0]-lo[0])*s,tm+(hi[1]-p[1])*s];
+  function line(a,b,color,width=1){ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(...to(a));ctx.lineTo(...to(b));ctx.stroke();}
+  function rect(x0,y0,x1,y1,fill,stroke){const [x,y]=to([x0,y1]),width=(x1-x0)*s,height=(y1-y0)*s;ctx.fillStyle=fill;ctx.fillRect(x,y,width,height);if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.strokeRect(x,y,width,height);}}
+  function dot(p,size,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.arc(...to(p),size,0,Math.PI*2);ctx.fill();}
+  rect(lo[0],lo[1],hi[0],hi[1],'#fcfaf4','#dcd2c3');ctx.font='11px system-ui';ctx.textAlign='center';
+  for(let x=Math.ceil(lo[0]);x<=hi[0];x++){line([x,lo[1]],[x,hi[1]],'#e9e1d3');const [a,b]=to([x,lo[1]]);ctx.fillStyle='#777064';ctx.fillText(String(x),a,b+15);}
+  ctx.textAlign='right';
+  for(let y=Math.ceil(lo[1]);y<=hi[1];y++){line([lo[0],y],[hi[0],y],'#e9e1d3');const [a,b]=to([lo[0],y]);ctx.fillStyle='#777064';ctx.fillText(String(y),a-6,b+4);}
+  ctx.textAlign='center';ctx.fillText('起点前方 / m',w/2,h-3);
+  if(mapMode==='planning'){
+    if(trace)drawPlanning(ctx,to,s,rect,dot,line,data);
+    return;
+  }
+  for(const o of data.obstacles){rect(o.x0-.28,o.y0-.28,o.x1+.28,o.y1+.28,'#eadbd0');rect(o.x0,o.y0,o.x1,o.y1,'#c0a08a','#94705a');}
+  dot([0,0],5,'#514837');
+  if(data.path.length>1){ctx.lineWidth=2;ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#3894be';ctx.beginPath();ctx.moveTo(...to(data.path[0]));for(const p of data.path.slice(1))ctx.lineTo(...to(p));ctx.stroke();}
+  if(data.target){dot(data.target,7,'#d4a12b');ctx.fillStyle='#573e09';ctx.textAlign='left';const [x,y]=to(data.target);ctx.fillText('水瓶',x+10,y-7);}
+  if(data.current_goal){const [x,y]=to(data.current_goal.position);ctx.strokeStyle='#159568';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.stroke();}
+  const p=data.robot.position, yaw=data.robot.heading;
+  dot(p,7,'#176d9c');dot(p,3.3,'#eff9fc');line(p,[p[0]+.28*Math.cos(yaw),p[1]+.28*Math.sin(yaw)],'#176d9c',3.3);
+}
+
+function focusedView(){return trace?.shortlist.find(view=>view.id===focusedCandidate)
+  || trace?.shortlist.find(view=>view.id===trace.selected) || trace?.shortlist[0];}
+
+function drawPlanning(ctx,to,s,rect,dot,line,data){
+  const p=trace.pose;
+  function ring(radius,color){if(!radius)return;ctx.setLineDash([5,4]);ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();ctx.arc(...to(p),radius*s,0,Math.PI*2);ctx.stroke();ctx.setLineDash([]);}
+  function arrow(point,yaw,color,length=.34){const a=yaw*Math.PI/180;line(point,[point[0]+length*Math.cos(a),point[1]+length*Math.sin(a)],color,2);}
+  ctx.save();const [left,top]=to([data.bounds[0][0],data.bounds[1][1]]);
+  ctx.beginPath(); ctx.rect(left,top,(data.bounds[1][0]-data.bounds[0][0])*s,(data.bounds[1][1]-data.bounds[0][1])*s);ctx.clip();
+  ring(data.map_radius_m,'#a88e5b');
+  if(traceStage>=1)ring(trace.max_leg_m,'#4285a7');
+  for(const [x,y] of trace.viewed_xy){rect(x-.105,y-.105,x+.105,y+.105,'#e4edf1');}
+  for(const [x,y] of trace.occupied_xy){rect(x-.051,y-.051,x+.051,y+.051,'#b99b84');}
+  for(const v of trace.visited_xy)dot(v,2.8,'#668ca0');
+  if(traceStage===0)for(const [x,y,yaw] of trace.viewed_headings)arrow([x,y],yaw,'#668ca0',.18);
+  if(traceStage>=1){
+    const colors={bounds:'#d3cdc3',range:'#d3cdc3',occupied:'#b85843',unconfirmed:'#a79abe',visited:'#758e9b',unreachable:'#a36545',eligible:'#368972'};
+    for(const [x,y,reason] of trace.grid)if(colors[reason])dot([x,y],reason==='eligible'?4:2.7,colors[reason]);
+  }
+  if(traceStage>=2){
+    for(const point of trace.frontier_xy||[])dot(point,2.2,'#a46724');
+    const focus=focusedView();
+    if(focus)for(const [x,y] of focus.new_area)rect(x-.105,y-.105,x+.105,y+.105,'#c8e8d9');
+    for(const [index,view] of trace.shortlist.entries()){
+      const chosen=traceStage===3&&trace.selected===view.id;
+      const color=chosen?'#125d9a':view.id===focus?.id?'#1b7d65':'#75a999';
+      if(chosen){ctx.setLineDash([5,4]);line(p,view.offset_m,'#176d9c',2);ctx.setLineDash([]);}
+      dot(view.offset_m,chosen?8:6,color);arrow(view.offset_m,view.yaw_deg,color);
+      const [x,y]=to(view.offset_m);ctx.fillStyle='#254a40';ctx.font='bold 11px system-ui';ctx.textAlign='left';ctx.fillText(String(index+1),x+9,y-8);
+    }
+  }
+  if(!trace.shortlist.some(view=>traceStage>=2&&Math.hypot(view.offset_m[0]-p[0],view.offset_m[1]-p[1])<.04))dot(p,7,'#176d9c');
+  arrow(p,trace.heading_deg,'#176d9c',.22);
+  ctx.restore();
+}
+
+function renderTrace(){
+  const visible=mapMode==='planning';
+  el('mapMode').setAttribute('aria-pressed',String(!visible));el('planningMode').setAttribute('aria-pressed',String(visible));
+  el('traceToolbar').hidden=!visible;el('traceExplain').hidden=!visible;el('sceneLegend').hidden=visible;
+  if(!visible)return;
+  const count=current?.trace_count||0;
+  el('traceIndex').textContent=count?`决策 ${traceIndex||count} / ${count}`:'等待生成';
+  el('tracePrev').disabled=traceIndex<=1;el('traceNext').disabled=traceIndex>=count;
+  el('traceLive').setAttribute('aria-pressed',String(traceFollow));
+  document.querySelectorAll('[data-stage]').forEach(button=>button.setAttribute('aria-pressed',String(+button.dataset.stage===traceStage)));
+  const list=el('traceCandidates');list.replaceChildren();el('traceScore').textContent='';
+  if(!trace){el('traceNote').textContent='无人机完成第一处观察后，这里会显示候选生成过程。';return;}
+  const focus=focusedView();
+  if(traceStage===0)el('traceNote').textContent=`当前位置 ${coord(trace.pose)} m。棕色是本次局部占据图的飞行高度切片，淡蓝是根据先前朝向估计的已观察区域。${current.map_radius_m?`棕色虚线是 ${current.map_radius_m} 米的模拟地图范围。`:''}`;
+  if(traceStage===1){const counts={};for(const g of trace.grid)counts[g[2]]=(counts[g[2]]||0)+1;
+    const rejected=Object.keys(why).filter(key=>counts[key]).map(key=>`${why[key]} ${counts[key]}`).join(' · ');
+    el('traceNote').textContent=`间距 ${trace.spacing_m} 米，单段最长 ${trace.max_leg_m} 米。绿色可用 ${counts.eligible||0} 个${rejected?' · '+rejected:''}。障碍净距门槛为 0.32 米。`;
+  }
+  if(traceStage>=2){
+    const frontier=trace.branch==='occupancy_frontier';
+    const count=trace.shortlist[0]?.map_candidate_count;
+    el('traceNote').textContent=traceStage===2?(frontier
+      ?`橙色点是已知空闲空间的边界。通道检查后有 ${count} 个候选，边界筛选保留 ${trace.shortlist.length} 个。`
+      :`${branches[trace.branch]||trace.branch}。程序按预计新视野和移动成本保留 ${trace.shortlist.length} 个候选。`)
+      :trace.selected?`${trace.selected_source==='edge_model'?'1B 选中':'程序回退到'} ${trace.selected}。图上虚线标记本次选点，路径由底层规划器生成。`
+        :trace.superseded?'这次选点已被更新的任务取代。':trace.shortlist.length?'正在等待 1B 选点。':'本轮没有可用候选。';
+    trace.shortlist.forEach((view,index)=>{const row=document.createElement('button');row.type='button';row.setAttribute('aria-pressed',String(focus?.id===view.id));
+      row.textContent=`${index+1} · ${view.id} · 距离 ${view.distance_m.toFixed(2)} m · 朝向 ${view.yaw_deg}° · 预计新增 ${view.new_visible_cells} 格${view.score_terms?' · '+view.priority.toFixed(2)+' 分':''}`;
+      row.onclick=()=>{focusedCandidate=view.id;renderTrace();draw(current);};list.append(row);});
+    if(focus?.score_terms){const t=focus.score_terms;el('traceScore').textContent=`评分分解　新视野 ${t.gain} ＋ 位置分散 ${t.separation} ＋ 向外覆盖 ${t.outward}，再计入移动 ${t.distance} 和转向 ${t.turn}。淡绿格显示该候选预计新增的可见区。`;}
+    if(frontier&&focus)el('traceScore').textContent=`到边界 ${focus.frontier_distance_m} 米，边界相邻未知格 ${focus.frontier_unknown_cells} 个。`;
+  }
+}
+
+async function refreshTrace(){
+  if(mapMode!=='planning')return;
+  const count=current?.trace_count||0;
+  if(traceFollow)traceIndex=count;
+  if(!count){trace=null;traceIndex=0;traceKey='';renderTrace();return;}
+  traceIndex=Math.min(count,Math.max(1,traceIndex));
+  const key=`${current.memory}/${traceIndex}/${traceIndex===count?(current.trace_selected||'pending'):'saved'}`;
+  if(key===traceKey)return;
+  traceKey=key;focusedCandidate='';
+  try{const r=await fetch(`/api/trace?decision=${traceIndex}`);if(!r.ok)throw Error('trace unavailable');
+    const response=await r.json();if(traceKey!==key)return;trace=response;renderTrace();draw(current);
+  }catch{if(traceKey===key)traceKey='';}
+}
+
+function summary(item){
+ const d=item.data;
+ switch(item.event){
+  case 'instruction_planned':return d.steps.map(step=>skills[step.skill] || step.skill).join(' → ');
+  case 'view_selected':return `${d.id} · ${coord(d.offset_m)} m · 转向 ${d.yaw_deg}°`;
+  case 'waypoint_submitted':return `${d.waypoint} · ${coord(d.position)} m`;
+  case 'waypoint_arrived':case 'view_checked':return d.waypoint;
+  case 'observation':return `${d.waypoint} · ${d.confirmed?'本帧确认':d.uncertain?'证据待复核':'本帧未确认'}`;
+  case 'target_found':return `${d.target} · ${d.evidence.length} 帧确认`;
+  case 'skill_failed':case 'mission_blocked':return d.error || '';
+  case 'instruction_step':return `${skills[d.skill]||d.skill} · ${descriptions[d.status]||d.status}`;
+  case 'mission_finished':return [descriptions[d.status],descriptions[d.cleanup]].filter(Boolean).join(' · ');
+  default:return '';
+ }
+}
+
+function render(data){
+ current=data;
+ el('phase').textContent=phases[data.phase]||data.phase;el('phase').dataset.phase=data.phase;
+ el('start').disabled=!['ready','finished'].includes(data.phase);el('start').textContent=data.phase==='finished'?'重新运行':'开始仿真';
+ if(!data.robot)return;
+ el('instruction').textContent=data.instruction;
+ el('sceneInfo').textContent=`${data.obstacles.length} 个障碍 · ${data.scene}`;
+ el('pose').textContent=`${coord(data.robot.position)} m`;
+ el('height').textContent=`${data.robot.position[2].toFixed(2)} m`;
+ el('actions').textContent=`${data.actions} / ${data.max_actions}`;el('covered').textContent=String(data.covered);
+ el('found').textContent=data.found?'已确认':'待确认';
+ if(data.result){const m=data.metrics;el('result').textContent=`${descriptions[data.result.status]||data.result.status} · ${descriptions[data.result.cleanup]||'结束'} · 绕行 ${m.detours} 次 · 净距违规 ${m.clearance_violations} 次`;}
+ else el('result').textContent=data.phase==='ready'?'等待开始':data.robot.airborne?'模拟飞行中':'地面准备或收尾';
+ if(data.phase==='running' || !camUpdated){if(Date.now()-camUpdated>=330){camUpdated=Date.now();el('camera').src='/camera.jpg?t='+camUpdated;}}
+ let eventKey=(data.memory||'')+(data.events.at(-1)?.seq||'');
+ if(eventKey!==lastEvent){lastEvent=eventKey;const list=el('events');list.replaceChildren();for(const item of [...data.events].reverse()){
+    const li=document.createElement('li');for(const value of [String(item.seq).padStart(2,'0'),labels[item.event]||item.event,summary(item)]){const span=document.createElement('span');span.textContent=value;li.append(span);}list.append(li);
+ }}
+ if(mapMode==='planning')void refreshTrace();
+ draw(data);
+}
+function setMode(mode){mapMode=mode;renderTrace();void refreshTrace();draw(current);}
+el('mapMode').onclick=()=>setMode('scene');
+el('planningMode').onclick=()=>setMode('planning');
+el('tracePrev').onclick=()=>{traceFollow=false;traceIndex--;void refreshTrace();};
+el('traceNext').onclick=()=>{traceFollow=false;traceIndex++;void refreshTrace();};
+el('traceLive').onclick=()=>{traceFollow=true;traceIndex=current?.trace_count||0;renderTrace();void refreshTrace();};
+document.querySelectorAll('[data-stage]').forEach(button=>button.onclick=()=>{traceStage=+button.dataset.stage;renderTrace();draw(current);});
+renderTrace();
+el('start').addEventListener('click',async()=>{el('start').disabled=true;await fetch('/api/start',{method:'POST'});});
+new ResizeObserver(()=>draw(current)).observe(el('map').parentElement);
+async function poll(){try{const r=await fetch('/api/state');if(r.ok)render(await r.json());}catch{el('phase').textContent='连接中断';}setTimeout(poll,200);}
+poll();
+</script></body></html>

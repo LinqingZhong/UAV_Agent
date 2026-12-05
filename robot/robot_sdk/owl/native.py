@@ -96,6 +96,10 @@ class NativeControl:
         self._thread: Optional[threading.Thread] = None
         self._gimbal_pitch = topics.GIMBAL_INIT_PITCH_RAD
         self._pub_gimbal = None
+        self._pub_gimbal_angle = self._gimbal_imu_sub = None
+        self._gimbal_feedback = None
+        self._gimbal_condition = threading.Condition()
+        self._gimbal_command_lock = threading.Lock()
         self._ground_z: Optional[float] = None
         self._landing = False
         self._vel: Optional[Dict[str, Any]] = None   # active velocity command: vx, vy, vz (world), yaw_rate, deadline
@@ -125,6 +129,16 @@ class NativeControl:
             self._status_sub = None
             self.tick_errors.append(f'statustext unavailable: {exc!r}')
         self._pub_gimbal = rospy.Publisher(namespace + topics.t('gimbal_pitch'), Float32, queue_size=1)
+        try:
+            from gimbal_controller.msg import angle
+        except ImportError:
+            pass  # Older OWL images expose only the relative pitch topic.
+        else:
+            from sensor_msgs.msg import Imu
+            self._GimbalAngle = angle
+            self._pub_gimbal_angle = rospy.Publisher(namespace + topics.t('gimbal_angle'), angle, queue_size=1)
+            self._gimbal_imu_sub = rospy.Subscriber(namespace + topics.t('gimbal_imu'), Imu,
+                                                    self._on_gimbal_imu, queue_size=5)
         rospy.wait_for_service(namespace + topics.t('srv_set_mode'), timeout=5.0)
         rospy.wait_for_service(namespace + topics.t('srv_arming'), timeout=5.0)
         self._srv_mode = rospy.ServiceProxy(namespace + topics.t('srv_set_mode'), SetMode)
@@ -144,6 +158,26 @@ class NativeControl:
             self._rx_sub.unregister()
         if getattr(self, '_status_sub', None) is not None:
             self._status_sub.unregister()
+        for handle in (self._gimbal_imu_sub, self._pub_gimbal_angle, self._pub_gimbal):
+            if handle is not None:
+                handle.unregister()
+
+    def _on_gimbal_imu(self, message) -> None:
+        q = message.orientation
+        length = math.hypot(q.x, q.y, q.z, q.w)
+        if not 0.9 <= length <= 1.1:
+            return
+        sine = 2*(q.w*q.y - q.x*q.z) / (length*length)
+        pitch = math.asin(max(-1.0, min(1.0, sine)))
+        with self._gimbal_condition:
+            self._gimbal_feedback = time.monotonic(), pitch
+            self._gimbal_condition.notify_all()
+
+    @property
+    def gimbal_pitch(self) -> float:
+        with self._gimbal_condition:
+            sample = self._gimbal_feedback
+        return sample[1] if sample and time.monotonic() - sample[0] < 0.5 else self._gimbal_pitch
 
     def _on_rx(self, _msg) -> None:
         self._rx_count += 1
@@ -674,6 +708,23 @@ class NativeControl:
         pitch = float(pitch)
         if not topics.GIMBAL_MIN_PITCH_RAD <= pitch <= topics.GIMBAL_MAX_PITCH_RAD:
             raise ControlError(f'gimbal pitch {math.degrees(pitch):.0f} deg outside range')
-        self._pub_gimbal.publish(self._Float32(data=pitch - self._gimbal_pitch))
-        self._gimbal_pitch = pitch
+        with self._gimbal_command_lock:
+            if self._pub_gimbal_angle is not None and self._pub_gimbal_angle.get_num_connections():
+                sent = time.monotonic()
+                self._pub_gimbal_angle.publish(self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch)))
+                deadline = sent + 2.0
+                with self._gimbal_condition:
+                    while True:
+                        feedback = self._gimbal_feedback
+                        if feedback and feedback[0] >= sent and abs(feedback[1] - pitch) <= math.radians(2):
+                            measured = feedback[1]
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ControlError('gimbal did not reach the requested pitch')
+                        self._gimbal_condition.wait(remaining)
+                self._gimbal_pitch = pitch
+                return {'ok': True, 'pitch': pitch, 'pitch_deg': round(math.degrees(pitch), 1), 'measured_pitch': measured}
+            self._pub_gimbal.publish(self._Float32(data=pitch - self._gimbal_pitch))
+            self._gimbal_pitch = pitch
         return {'ok': True, 'pitch': pitch, 'pitch_deg': round(math.degrees(pitch), 1)}

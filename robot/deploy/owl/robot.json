@@ -2,7 +2,7 @@
   "drone_id": 0,
   "camera": "gimbal",
   "hover_height_m": 1.0,
-  "min_takeoff_battery": 0.3,
+  "min_takeoff_battery": 0.2,
   "min_flight_battery": 0.2,
   "max_position_m": 30.0,
   "backend": "native",

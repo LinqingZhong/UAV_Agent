@@ -1,0 +1,65 @@
+{
+  "mission": {
+    "instruction": "飞到一颗绿色的树旁边并拍下清晰照片，再飞到一颗红色的树旁边并拍下清晰照片，再找到一个写着我在国新院很想你的牌子并拍下能看清文字的照片，最后返回起点",
+    "takeoff_height_m": 0.95,
+    "photo_max_distance_m": 3.0,
+    "photo_range_source": "visual_estimate",
+    "timeout_s": 360,
+    "return_time_reserve_s": 0,
+    "exploration": {
+      "strategy": "frontier",
+      "spacing_m": 0.65,
+      "max_leg_m": 3.0,
+      "max_actions": 1000,
+      "clearance_m": 0.32
+    }
+  },
+  "robots": [
+    {
+      "id": "OWL-02",
+      "host": "192.168.2.20",
+      "port": 8801,
+      "token_env": "OWL_TOKEN",
+      "capabilities": ["camera", "gimbal", "map3d", "waypoint", "flight"],
+      "allowed_backends": ["ego_planner"],
+      "require_planner": true,
+      "min_battery": 0.20,
+      "return_battery_threshold": 0.20
+    }
+  ],
+  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "_comments": {
+    "mission": "自然语言任务配置。",
+    "mission.instruction": "必填，最多 1600 字符。按执行顺序写明目标、拍摄要求和返航要求。",
+    "mission.takeoff_height_m": "相对于起飞点的起飞高度，单位米。可省略，默认 0.95，范围 0.4–2.5。",
+    "mission.photo_max_distance_m": "接近拍摄时允许的最远距离，单位米。可省略，默认 3.0，须大于 0。视觉估距的区间上限须在该距离内。",
+    "mission.photo_range_source": "距离来源可选 visual_estimate（用位移和画面尺度估距）或 aligned_depth（用与相机帧对齐的深度，须有 SDK 支持）。默认 visual_estimate；指定 photo_distance_m 且省略本字段时，默认 aligned_depth。",
+    "mission.photo_distance_m": "可选，用 [最小距离, 最大距离] 覆盖接近拍摄的距离范围，单位米。两个值均须为正，且最小值小于最大值。",
+    "mission.timeout_s": "任务总时限，单位秒。可省略，默认 180，范围 20–900。",
+    "mission.return_time_reserve_s": "提前结束探索并执行后续返航步骤的剩余秒数。可省略，默认 0，表示关闭按剩余时间提前返航。正值须小于 timeout_s。任务时限和电量保护仍生效。",
+    "mission.bounds": "可选，用 min_m 和 max_m 各填一个相对起点的 [x, y, z] 来限制探索航点，单位米，每轴跨度最多 25 米。省略时根据已观测的空闲区域探索。",
+    "mission.exploration": "探索航点生成和筛选参数。可省略，使用各字段默认值。",
+    "mission.exploration.strategy": "可选 heuristic（按覆盖和已访问视点排序，默认）或 frontier（优先选择能观察空闲区与未知区交界的视点）。",
+    "mission.exploration.spacing_m": "候选航点网格间距，单位米。可省略，默认 0.65，范围 0.35–1.5。",
+    "mission.exploration.max_leg_m": "单段探索航点最大距离，单位米。可省略，默认 1.5，范围为 spacing_m 到 3.0。实际选点取决于地图和排序。",
+    "mission.exploration.max_actions": "整条指令共享的探索动作预算。可省略，默认 24，范围为整数 1–1000。",
+    "mission.exploration.clearance_m": "检查探索航点通道时使用的障碍净距，单位米。可省略，默认 0.32，范围 0.28–0.9。",
+    "mission.exploration.require_observed_free": "可选 true 或 false，表示是否要求地图提供通道空闲证据。frontier 必须为 true；省略时，frontier 或未设 bounds 的任务默认 true。",
+    "robots": "机器人配置数组。当前自然语言任务只使用一台。",
+    "robots[].id": "必填，机器人在任务和日志中的标识，最多 48 字符。",
+    "robots[].host": "必填，机器人 SDK 的 IP 地址或主机名。",
+    "robots[].port": "机器人 SDK 的 HTTP 端口。可省略，默认 8801。",
+    "robots[].token_env": "必填，保存机器人 SDK token 的环境变量名。填写变量名，例如 OWL_TOKEN。",
+    "robots[].capabilities": "必填，按机器人实际能力填写。可选 waypoint、camera、gimbal、map3d、flight、velocity、teleop。搜索需要 waypoint 和 camera，地图探索也需要 map3d。",
+    "robots[].allowed_backends": "允许 SDK 上报的控制后端列表。OWL 可用 ego_planner 或 native；示例要求 ego_planner。可省略，默认 [ego_planner]。",
+    "robots[].require_planner": "是否要求规划器就绪。可选 true 或 false，默认 true。",
+    "robots[].min_battery": "Harness 允许移动的最低电量比例。可省略，默认 0.20。须大于 0，且不高于返航阈值。",
+    "robots[].return_battery_threshold": "触发停止探索并返航的电量比例，与时间预留独立。可省略，默认 0.20 或更高的 min_battery，最大为 1。",
+    "robots[].waypoint_timeout_s": "可选，单个航点的等待时限，单位秒。默认 25，范围 1–120。",
+    "robots[].camera_horizontal_fov_deg": "可选，相机水平视场角，单位度。默认 72，范围为 1 到小于 180。",
+    "edge": "本机视觉语言模型配置。",
+    "edge.model_path": "必填，已下载到本机的 InternVL 模型目录。",
+    "edge.device": "模型运行设备。可省略，默认 cuda:0。也可指定其他 CUDA 设备，例如 cuda:1，或使用 cpu。",
+    "open_vocabulary": "可选的 OWLv2 检测配置，省略时由本机模型处理视觉识别。启用时填入 model_path，可另设 device（默认 cuda:0）、threshold（默认 0.18）和 queries（目标名称到检测词列表的映射）。"
+  }
+}

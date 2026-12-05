@@ -37,10 +37,10 @@ class OwlRobot:
                  ros_node_name: Optional[str] = None, max_position_m: Optional[float] = None,
                  backend: str = 'native', stop_vendors: bool = False, max_vel_mps: float = 1.0,
                  yaw_rate_dps: float = 45.0, ego: Optional[Dict[str, Any]] = None,
-                 mapping: Optional[Dict[str, Any]] = None):
+                 mapping: Optional[Dict[str, Any]] = None, aligned_range: bool = False):
         self.tele = Telemetry(track_observations=backend == 'ego_planner',
                               **({'max_position_m': max_position_m} if max_position_m is not None else {}))
-        self.cam = Camera(camera)
+        self.cam = Camera(camera, aligned_range=aligned_range)
         self.map_feed = MapFeed(self.tele, mapping)
         if backend == 'native':
             self.ctrl = NativeControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
@@ -106,8 +106,9 @@ class OwlRobot:
         snap = self.tele.snapshot()
         snap['airborne'] = self.ctrl.airborne(snap)
         snap.update(kind=self.kind, captain=self.ctrl.captain_ok, goal=self.ctrl.current_goal(),
-                    gimbal_pitch=self.ctrl._gimbal_pitch, ground_z=self.ground_z, backend=self.backend,
-                    velocity=self.velocity_status())
+                    gimbal_pitch=getattr(self.ctrl, 'gimbal_pitch', self.ctrl._gimbal_pitch),
+                    ground_z=self.ground_z, backend=self.backend,
+                    linear_velocity=snap['velocity'], velocity=self.velocity_status())
         if self.backend == 'ego_planner':
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
@@ -122,11 +123,17 @@ class OwlRobot:
                 'battery_voltage': s['battery_voltage'], 'camera': self.cam.topic, 'ground_z': self.ground_z,
                 'backend': self.backend}
 
-    def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
-        return self.cam.grab(depth=with_depth)
+    def camera(self, with_depth: bool = False, *, include_range: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
+        rgb, depth, meta = self.cam.grab(depth=with_depth, include_range=include_range)
+        if self.backend == 'ego_planner' and 'stamp_s' in meta:
+            epoch = self.tele.localization_frame()[1]
+            pose = self.tele.observation_pose(meta['stamp_s'], epoch)
+            if pose is not None:
+                meta['capture_pose'] = {key: pose[key] for key in ('position', 'heading', 'frame', 'epoch')}
+        return rgb, depth, meta
 
-    def local_map(self) -> Dict[str, Any]:
-        return self.map_feed.read(self.namespace)
+    def local_map(self, *, include_free: bool = False) -> Dict[str, Any]:
+        return self.map_feed.read_free(self.namespace) if include_free else self.map_feed.read(self.namespace)
 
     # ------------------------------------------------------------------ motion (delegates)
     def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:
@@ -168,14 +175,23 @@ class OwlRobot:
 
     def set_goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None,
                  restart: Optional[bool] = None, *, frame: str = 'world',
-                 observation_stamp_s: Optional[float] = None, odom_epoch: Optional[int] = None) -> Dict[str, Any]:
+                 observation_stamp_s: Optional[float] = None, odom_epoch: Optional[int] = None,
+                 turn_only: bool = False, expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
         """Non-blocking goal for reactive control loops (see Control.set_goal)."""
         if self.backend == 'ego_planner':
             return self.ctrl.set_goal(x, y, z, yaw, restart=restart, frame=frame,
-                                      observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
-        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
+                                      observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch,
+                                      turn_only=turn_only, expected_goal_id=expected_goal_id)
+        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None or expected_goal_id is not None:
             raise ControlError('stamped observation goals require the ego_planner backend')
+        if turn_only:
+            x, y, z = self.tele.snapshot()['position']
         return self.ctrl.set_goal(x, y, z, yaw, restart=restart)
+
+    def stop_navigation(self, expected_goal_id: str) -> dict:
+        if self.backend != 'ego_planner':
+            raise ControlError('conditional stop requires the ego_planner backend')
+        return self.ctrl.stop_navigation(expected_goal_id)
 
     def set_velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
                      timeout_s: Optional[float] = None) -> Dict[str, Any]:

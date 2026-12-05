@@ -33,6 +33,33 @@ def cloud_xyz(message, max_samples=65536):
     return points[np.isfinite(points).all(axis=1)]
 
 
+FREE_VOXEL_M = 0.20
+
+
+def observed_free_voxels(origin, returns, *, voxel_m=FREE_VOXEL_M, max_range_m=3.0, max_voxels=16000):
+    """Carve only the measured segment before each LiDAR return, with a margin at the hit."""
+    origin = np.asarray(origin, dtype=float)
+    returns = np.asarray(returns, dtype=float).reshape(-1, 3)
+    rays = returns - origin
+    distance = np.linalg.norm(rays, axis=1)
+    hits = returns[np.isfinite(distance) & (distance <= max_range_m + voxel_m)]
+    usable = np.isfinite(distance) & (distance > 2 * voxel_m)
+    rays, distance = rays[usable], distance[usable]
+    if not len(rays):
+        return []
+    unit = rays / distance[:, None]
+    stop = np.minimum(distance - 1.5*voxel_m, max_range_m)
+    along = np.arange(voxel_m/2, max_range_m, voxel_m/2)
+    indices, depth_indices = np.where(along[None, :] <= stop[:, None])
+    points = origin + unit[indices] * along[depth_indices, None]
+    cells = np.unique(np.floor(points / voxel_m).astype(np.int32), axis=0)
+    occupied = {tuple(cell) for cell in np.floor(hits / voxel_m).astype(np.int32)}
+    free = [cell for cell in cells if tuple(cell) not in occupied]
+    if len(free) > max_voxels:
+        free.sort(key=lambda cell: np.linalg.norm((cell + 0.5)*voxel_m - origin))
+    return np.round((np.asarray(free[:max_voxels]) + 0.5)*voxel_m, 4).tolist()
+
+
 class MapFeed:
     """Capture a map snapshot only while the console requests one."""
 
@@ -40,6 +67,11 @@ class MapFeed:
         config = config or {}
         self.tele = telemetry
         self.topic = config.get('topic', '/ego_planner_node/grid_map/occupancy')
+        self.free_cloud_topic = config.get('free_cloud_topic', '/ego_planner_node/grid_map/cloud')
+        # Default translation from OWL's FAST-LIO MID360 configuration, expressed in the odometry body axes.
+        self.lidar_offset_m = np.asarray(config.get('lidar_offset_m', (0.000814, 0.028230, 0.103396)), dtype=float)
+        if self.lidar_offset_m.shape != (3,) or not np.isfinite(self.lidar_offset_m).all():
+            raise ValueError('mapping.lidar_offset_m must contain three finite coordinates')
         self.voxel_m = float(config.get('voxel_m', 0.10))
         self.max_points = int(config.get('max_points', 12000))
         if not 0.02 <= self.voxel_m <= 1.0 or not 1 <= self.max_points <= 25000:
@@ -48,6 +80,52 @@ class MapFeed:
         self._lock = threading.Lock()
         self._snapshot = None
         self._received = -math.inf
+
+    def read_free(self, namespace=''):
+        """Add free-space evidence from a fresh registered scan, never from the occupied map."""
+        import rospy
+        from sensor_msgs.msg import PointCloud2
+
+        base = self.read(namespace)
+        if base.get('status') != 'ready':
+            return base
+        try:
+            cloud = rospy.wait_for_message(namespace + self.free_cloud_topic, PointCloud2, timeout=0.45)
+        except rospy.ROSException:
+            return {**base, 'free_status': 'waiting'}
+        pose = self.tele.latest_stamped_pose()
+        stamp = cloud.header.stamp.to_sec()
+        now = rospy.Time.now().to_sec()
+        if (pose is None or not stamp or not -0.03 <= now - stamp <= 0.45
+                or not -0.05 <= now - base['stamp_s'] <= 1.0):
+            return {**base, 'free_status': 'stale'}
+        pose_stamp, position, velocity, rotation, frame, epoch = pose
+        recover_pose = getattr(self.tele, 'observation_pose', None)
+        matched = recover_pose(stamp, epoch) if recover_pose else None
+        if matched is not None:
+            pose_stamp, position, velocity, rotation, frame = (matched[key] for key in
+                ('stamp_s', 'position', 'velocity', 'quaternion', 'frame'))
+        max_mapping_speed = 0.65 if matched is not None else 0.35
+        if (not math.isfinite(pose_stamp) or abs(pose_stamp - stamp) > 0.12 or not math.hypot(*velocity) <= max_mapping_speed
+                or cloud.header.frame_id.lstrip('/') != frame.lstrip('/')
+                or base['frame_id'] != frame.lstrip('/') or base['epoch'] != f'{self._session}:{epoch}'
+                or not self.tele.snapshot()['localisation_ok']):
+            return {**base, 'free_status': 'stale'}
+        points = cloud_xyz(cloud, max_samples=4096)
+        if not len(points):
+            return {**base, 'free_status': 'waiting'}
+        rotation = np.asarray(rotation)
+        norm = np.linalg.norm(rotation)
+        if not 0.9 <= norm <= 1.1:
+            return {**base, 'free_status': 'stale'}
+        xyz, w = rotation[:3]/norm, rotation[3]/norm
+        offset = self.lidar_offset_m
+        rotated_offset = offset + 2*np.cross(xyz, np.cross(xyz, offset) + w*offset)
+        origin = position + rotated_offset
+        free = observed_free_voxels(origin, points)
+        if self.tele.localization_frame() != (frame, epoch):
+            return {**base, 'free_status': 'stale'}
+        return {**base, 'free': free, 'free_status': 'ready', 'free_voxel_m': FREE_VOXEL_M, 'free_stamp_s': stamp}
 
     def read(self, namespace=''):
         import rospy

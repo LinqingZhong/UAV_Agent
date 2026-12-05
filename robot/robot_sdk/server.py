@@ -199,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'state': self.svc.robot.state(), 'teleop': self.svc.teleop.status(),
                                    'velocity': self.svc.robot.velocity_status()})
             if method == 'GET' and path == '/map3d':
+                if query.get('free', ['0'])[0] == '1':
+                    return self._json(self.svc.robot.local_map(include_free=True))
                 return self._json(self.svc.robot.local_map())
             if method == 'POST' and path == '/teleop':
                 keys = body.get('keys')
@@ -207,7 +209,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'teleop': self.svc.teleop.update(keys)})
             if method == 'GET' and path == '/camera':
                 depth = query.get('depth', ['0'])[0] in ('1', 'true')
-                rgb, dep, meta = self.svc.robot.camera(with_depth=depth)
+                aligned = query.get('range', ['0'])[0] == '1'
+                camera_options = {'include_range': True} if aligned else {}
+                rgb, dep, meta = self.svc.robot.camera(with_depth=depth, **camera_options)
                 import cv2
                 ok, buf = cv2.imencode('.jpg', rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
                 if not ok:
@@ -242,12 +246,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(job.to_dict(), HTTPStatus.ACCEPTED)
             if method == 'POST' and path == '/goal':
                 observation = {k: body[k] for k in ('frame', 'observation_stamp_s', 'odom_epoch') if k in body}
+                if 'expected_goal_id' in body:
+                    if not isinstance(body['expected_goal_id'], str) or not body['expected_goal_id']:
+                        raise ControlError('expected_goal_id must be a goal identifier')
+                    observation['expected_goal_id'] = body['expected_goal_id']
+                if 'turn_only' in body:
+                    if type(body['turn_only']) is not bool:
+                        raise ControlError('turn_only must be a boolean')
+                    observation['turn_only'] = body['turn_only']
                 if getattr(self.svc.robot, 'backend', None) == 'ego_planner' and self.svc.teleop.active:
                     self.svc.teleop.stop('planner goal')
                 goal = self.svc.robot.set_goal(float(body['x']), float(body['y']), _opt(body, 'z', float),
                                                _opt(body, 'yaw', float), **observation)
                 return self._json({'ok': True, 'goal': goal}, HTTPStatus.ACCEPTED)
             if method == 'POST' and path == '/goal/stop':
+                if 'expected_goal_id' in body:
+                    if not isinstance(body['expected_goal_id'], str) or not body['expected_goal_id']:
+                        raise ControlError('expected_goal_id must be a goal identifier')
+                    return self._json(self.svc.robot.stop_navigation(body['expected_goal_id']))
                 return self._json(self.svc.robot.hover())
             if method == 'POST' and path == '/velocity':
                 # non-blocking: {"vx","vy","vz","yaw_rate","frame","timeout_s"}; stop with POST /goal/stop
@@ -301,6 +317,7 @@ def main() -> None:
                      backend=cfg.get('backend', 'native'), stop_vendors=bool(cfg.get('stop_vendors', False)),
                      ego=cfg.get('ego'),
                      mapping=cfg.get('mapping'),
+                     aligned_range=bool(cfg.get('aligned_range', False)),
                      max_vel_mps=float(cfg.get('max_vel_mps', 1.0)), yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0))).start()
     srv = serve(robot, host=host, port=port, token=token, teleop_cfg=cfg.get('teleop') or {})
     try:
