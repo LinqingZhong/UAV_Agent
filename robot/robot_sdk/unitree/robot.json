@@ -1,0 +1,18 @@
+{
+  "kind": "unitree",
+  "robot_id": "go2_01",
+  "namespace": "/go2_nav_preview",
+  "odom_topic": "/utlidar/robot_odom",
+  "mapping": {"topic": "/utlidar/cloud_deskewed", "frame": "odom", "voxel_m": 0.15},
+  "chassis": {
+    "bridge_namespace": "/go2_sdk_drive",
+    "sport_topic": "/api/sport/request",
+    "low_state_topic": "/lf/lowstate"
+  },
+  "monitor": {
+    "low_state_topic": "/lf/lowstate",
+    "sport_state_topic": "/lf/sportmodestate",
+    "video_service": "/api/videohub"
+  },
+  "server": {"host": "127.0.0.1", "port": 8810, "token": "env:UNITREE_SDK_TOKEN"}
+}

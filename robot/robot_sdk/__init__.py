@@ -9,7 +9,10 @@
 
 Importing ``robot_sdk.owl`` does not import rospy; that happens in ``OwlRobot.start()``.
 """
-from . import client
-from .client import RobotClient, RobotClientError
+from . import client, unitree
+from .client import RobotClient, RobotClientError, UnitreeClient
 
-__all__ = ['client', 'RobotClient', 'RobotClientError']
+# Retain the original client import path in a full workstation SDK.
+unitree.UnitreeClient = UnitreeClient
+
+__all__ = ['client', 'RobotClient', 'RobotClientError', 'UnitreeClient']
