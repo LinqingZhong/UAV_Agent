@@ -445,6 +445,10 @@ def main() -> None:
         )
     port = args.port or srv_cfg.get('port', 8801)
     host = srv_cfg.get('host', '0.0.0.0')
+    if cfg.get('kind') == 'unitree':
+        from .unitree.gateway import run
+        return run(cfg, host, port, token)
+
     robot = OwlRobot(
         drone_id=int(cfg.get('drone_id', 0)),
         camera=cfg.get('camera', 'gimbal'),

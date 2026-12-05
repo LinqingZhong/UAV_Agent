@@ -1,0 +1,24 @@
+diff --git a/src/base_autonomy/local_planner/launch/local_planner.launch b/src/base_autonomy/local_planner/launch/local_planner.launch
+index 9276eed..db469a2 100644
+--- a/src/base_autonomy/local_planner/launch/local_planner.launch
++++ b/src/base_autonomy/local_planner/launch/local_planner.launch
+@@ -9,6 +9,8 @@
+   <arg name="autonomySpeed" default="1.0"/>
+   <arg name="joyToSpeedDelay" default="2.0"/>
+   <arg name="goalCloseDis" default="0.4"/>
++  <arg name="stopDisThre" default="0.3"/>
++  <arg name="slowDwnDisThre" default="0.75"/>
+   <arg name="goalX" default="0.0"/>
+   <arg name="goalY" default="0.0"/>
+   <arg name="is_real_robot" default="true"/>
+@@ -70,8 +72,8 @@
+     <param name="dirDiffThre" value="0.4" />
+     <param name="omniDirDiffThre" value="1.5" />
+     <param name="noRotSpeed" value="10.0"/>
+-    <param name="stopDisThre" value="0.3" />
+-    <param name="slowDwnDisThre" value="0.75" />
++    <param name="stopDisThre" value="$(var stopDisThre)" />
++    <param name="slowDwnDisThre" value="$(var slowDwnDisThre)" />
+     <param name="useInclRateToSlow" value="false" />
+     <param name="inclRateThre" value="120.0" />
+     <param name="slowRate1" value="0.25" />
