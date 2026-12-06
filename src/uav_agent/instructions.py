@@ -93,6 +93,13 @@ def explicit_search_object(clause: str) -> str | None:
     return None
 
 
+def approach_subject(clause: str) -> str | None:
+    """Read the subject of a close-approach action, preserving contextual references."""
+    match = re.fullmatch(r'(?:please\s+)?(?:(?:find|locate|look for|search for)\s+and\s+)?'
+                         r'(?:approach|(?:fly|go|move|get)\s+clos(?:e|er)\s+to)\s+(.+)', clause, re.I)
+    return label(match[1].strip(' .'), 'approach subject') if match else None
+
+
 def object_text_requirement(phrase: str) -> tuple[str, str] | None:
     """Extract a requested inscription separately from the kind of object bearing it."""
     match = re.search(r'(?:写着|印有|标着)\s*(?:[「“"](.+?)[」”"]|(.+?))\s*的\s*(.+)$', phrase)

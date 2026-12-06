@@ -97,6 +97,7 @@ class InstructionMission:
     photo_range_source: str = 'visual_estimate'
     photo_max_distance_m: float = 3.0
     exploration_strategy: str = 'heuristic'
+    takeoff_clearance_m: float | None = None
 
     @classmethod
     def parse(cls, raw: dict) -> InstructionMission:
@@ -108,6 +109,11 @@ class InstructionMission:
         if strategy not in ('heuristic', 'frontier'):
             raise ValueError('exploration.strategy must be heuristic or frontier')
         reserve_time = number(raw.get('return_time_reserve_s', 0), 'return_time_reserve_s')
+        takeoff_clearance = raw.get('takeoff_clearance_m')
+        if takeoff_clearance is not None:
+            takeoff_clearance = number(takeoff_clearance, 'takeoff_clearance_m')
+            if takeoff_clearance <= 0:
+                raise ValueError('takeoff_clearance_m must be positive')
         photo_maximum = number(raw.get('photo_max_distance_m', 3.0), 'photo_max_distance_m')
         if photo_maximum <= 0:
             raise ValueError('photo_max_distance_m must be positive')
@@ -137,7 +143,8 @@ class InstructionMission:
         if limits[0] is not None and any(hi-lo > 25 for lo, hi in zip(limits[0], limits[1])):
             raise ValueError('instruction mission bounds span at most 25 m per axis')
         return cls(label(raw['instruction'], 'instruction', 1600), *limits, spacing, leg, actions, clearance,
-                   photo_distance, require_free, reserve_time, photo_source, photo_maximum, strategy)
+                   photo_distance, require_free, reserve_time, photo_source, photo_maximum, strategy,
+                   takeoff_clearance)
 
     @property
     def photo_range_m(self) -> tuple[float, float]:

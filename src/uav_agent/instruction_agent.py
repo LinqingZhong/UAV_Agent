@@ -150,7 +150,7 @@ class InstructionAgent(EdgeAgent):
         x1, y1, x2, y2 = view['box_1000']
         return max(x2 - x1, y2 - y1)
 
-    def _photo_is_ready(self, plan: Assignment, step: Step, index: int) -> bool:
+    def _subject_is_ready(self, plan: Assignment, step: Step, index: int) -> bool:
         current = self.evidence[-1]
         if current.get('box_1000'):
             self._remember_sighting(step, current)
@@ -189,7 +189,8 @@ class InstructionAgent(EdgeAgent):
         else:
             self._photo_ranges.pop(index, None)
         accepted = measured is not None and measured.within(limits)
-        self.record('photo_distance_checked', plan.revision, step=index+1, image=current['image'],
+        event = 'photo_distance_checked' if step.skill == 'photograph_object' else 'target_distance_checked'
+        self.record(event, plan.revision, step=index+1, image=current['image'],
                     estimate=asdict(measured) if measured else None, target_interval_m=limits, accepted=accepted,
                     range_reference_image=range_reference['image'] if range_reference else None)
         if reference is None and not accepted:
@@ -475,7 +476,7 @@ class InstructionAgent(EdgeAgent):
         sampling: Counter[str] = Counter()
         field_of_view = self.skills.profile.camera_horizontal_fov_deg
         leg_start = self.last_state.get('position')
-        can_redirect = (not subject_approach and step.skill == 'photograph_object' and step.approach
+        can_redirect = (not subject_approach and step.approach
                         and not step.required_text and view.orientation is None
                         and callable(getattr(self.skills.robot, 'replace_goal', None))
                         and self.last_state.get('backend') == 'ego_planner')
@@ -658,14 +659,19 @@ class InstructionAgent(EdgeAgent):
                         self._remember_view(look, id_, step.text)
                         if matched:
                             rear_view_pending = False
-                            if step.skill == 'photograph_object':
-                                if self._photo_is_ready(plan, step, index):
+                            if ((step.skill == 'find' and not step.approach)
+                                    or self._subject_is_ready(plan, step, index)):
+                                if step.skill == 'photograph_object':
                                     return self._save_photo(plan, step, index)
-                            else:
                                 for evidence in self.evidence:
                                     if evidence.get('box_1000'):
                                         self._remember_sighting(step, evidence)
                                 result = {'status': 'found', 'target': step.text, 'evidence': list(self.evidence)}
+                                if step.approach:
+                                    distance = self._photo_ranges[index]
+                                    result['subject_range_m'] = round(distance.estimate_m, 2)
+                                    result['subject_range_interval_m'] = [round(distance.lower_m, 2),
+                                                                         round(distance.upper_m, 2)]
                                 self.record('target_found', plan.revision, **result)
                                 return result
                     else:
@@ -989,7 +995,8 @@ class InstructionAgent(EdgeAgent):
                     await self._current(self.skills.verify_map(), plan)
                 result = await self._execute_step(plan, index, step)
                 self._assert_current(plan)
-                if self._failed_step is None and step.skill == 'photograph_object' and result['status'] == 'inconclusive':
+                if (self._failed_step is None and (step.skill == 'photograph_object' or step.approach)
+                        and result['status'] in ('inconclusive', 'not_found')):
                     self._failed_step = index + 1
                 self.results.append({'skill': step.skill, **result})
                 self.record('instruction_step', plan.revision, step=index+1, skill=step.skill, **result)

@@ -184,7 +184,11 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
                 await agent.compile()
                 if any(step.skill in MAP_SKILLS for step in agent.steps):
                     await agent.skills.verify_map()
-                reports.append({**agent.report(), 'status': 'ready', 'state': state})
+                clearance = await agent.skills.verify_takeoff_clearance(state)
+                report = {**agent.report(), 'status': 'ready', 'state': state}
+                if clearance is not None:
+                    report['takeoff_clearance'] = clearance
+                reports.append(report)
             else:
                 reports.append({'device': key, 'status': 'ready', 'state': state,
                                 'waypoints': [point.id for point in agent.mission.waypoints]})

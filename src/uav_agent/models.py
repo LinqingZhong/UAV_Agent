@@ -216,7 +216,7 @@ class InternVL:
         return await asyncio.to_thread(self._locate_in_flight, target, observation)
 
     def _compile_instruction(self, instruction: str) -> dict:
-        from .instructions import (VISUAL_TARGET_SKILLS, WAIT_SECONDS, WHOLE_SUBJECT, action_choices,
+        from .instructions import (VISUAL_TARGET_SKILLS, WAIT_SECONDS, WHOLE_SUBJECT, action_choices, approach_subject,
                                    explicit_search_object, instruction_clauses, motion_arguments,
                                    object_text_requirement, photography_subject, requested_takeoff_height,
                                    requests_photo_approach, survey_views)
@@ -241,6 +241,15 @@ class InternVL:
         with self._lock:
             for clause in instruction_clauses(instruction):
                 subject = photography_subject(clause)
+                nearby = approach_subject(clause) if subject is None else None
+                if nearby is not None:
+                    if nearby.lower() in ('it', 'that', 'the target', 'the object'):
+                        if not steps or steps[-1]['skill'] != 'find':
+                            raise ValueError('an approach needs a named target or a preceding find step')
+                        steps[-1]['approach'] = True
+                    else:
+                        steps.append({'skill': 'find', 'object': nearby, 'approach': True})
+                    continue
                 if subject is None:
                     previous_skill = steps[-1]['skill'] if steps else None
                     choices = action_choices(clause, previous_skill=previous_skill)

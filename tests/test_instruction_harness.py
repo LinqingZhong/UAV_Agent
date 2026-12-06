@@ -81,6 +81,20 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][1]['seconds'], 3)
         self.assertFalse(robot.airborne)
 
+    async def test_optional_takeoff_clearance_blocks_before_dispatch(self):
+        spec = replace(mission(), takeoff_clearance_m=0.30)
+        agent, robot = self.agent([{'skill': 'takeoff'}], spec)
+
+        async def local_map():
+            return {'status': 'ready', 'frame_id': 'world', 'voxel_m': 0.1,
+                    'occupied': [(0, 0, 0), (0.25, 0, 0.9)]}
+
+        robot.local_map = local_map
+        result = await asyncio.wait_for(agent.run(), 5)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('inside the 0.30 m clearance', result['error'])
+        self.assertFalse(robot.jobs)
+
     def test_observed_space_retires_an_old_frontier_and_epoch_resets_the_map(self):
         frontier = FrontierMap()
 
@@ -615,6 +629,31 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['captures'][0]['subject_depth_m'], 1.55)
         self.assertGreaterEqual(result['captures'][0]['observer_pose_m'][0], 0.55)
 
+    async def test_find_and_approach_resolves_target_before_hover_and_landing(self):
+        text = 'Find a red tree, then fly close to it, then hover for 0.1 seconds, and land.'
+        program = await InternVL('unused').compile_instruction(text)
+        self.assertEqual(program['steps'][0], {'skill': 'find', 'object': 'a red tree', 'approach': True})
+        spec = InstructionMission.parse({'instruction': text, 'photo_distance_m': [1, 2]})
+        scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent(program['steps'], spec=spec, scene=scene)
+        camera = robot.camera
+
+        async def camera_with_depth():
+            image, meta = await camera()
+            depth = 1550 if robot.position[0] >= 0.55 else 2800
+            return image, {**meta, 'aligned_depth_mm': [[depth]*36 for _ in range(32)]}
+
+        async def detect(target, observation):
+            return Detection(True, (400, 300, 600, 650), target)
+
+        robot.camera = camera_with_depth
+        agent.model.detect = detect
+        result = await asyncio.wait_for(agent.run(), 12)
+        self.assertEqual([step['status'] for step in result['results']], ['found', 'completed', 'completed'])
+        self.assertEqual(result['results'][0]['subject_range_m'], 1.55)
+        self.assertGreaterEqual(result['results'][1]['state']['position'][0], 0.55)
+        self.assertFalse(robot.airborne)
+
     def test_photo_range_rejects_a_larger_image_of_a_still_distant_tree(self):
         reference = {'observer_pose_m': (0, 0, 0.95), 'heading_rad': 0, 'odom_epoch': 1,
                      'box_1000': (466, 97, 534, 341)}
@@ -636,9 +675,9 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         later = {**tilted, 'observer_pose_m': (1.15, 0, 0.95), 'box_1000': (420, 200, 580, 610), 'image': 'later'}
         for frame in (base, tilted):
             agent.evidence = [frame]
-            self.assertFalse(agent._photo_is_ready(plan, step, 0))
+            self.assertFalse(agent._subject_is_ready(plan, step, 0))
         agent.evidence = [later]
-        self.assertTrue(agent._photo_is_ready(plan, step, 0))
+        self.assertTrue(agent._subject_is_ready(plan, step, 0))
         self.assertEqual(self.memory.context('SIM', 1)['recent'][0]['data']['range_reference_image'], 'tilted')
 
     async def test_photo_range_reestablishes_the_baseline_after_a_detour(self):
@@ -654,9 +693,9 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
                  'image': 'later', 'observed_at_s': 3}
         for frame in (first, detour):
             agent.evidence = [frame]
-            self.assertFalse(agent._photo_is_ready(plan, step, 0))
+            self.assertFalse(agent._subject_is_ready(plan, step, 0))
         agent.evidence = [later]
-        self.assertTrue(agent._photo_is_ready(plan, step, 0))
+        self.assertTrue(agent._subject_is_ready(plan, step, 0))
         self.assertEqual(agent._photo_references[0]['image'], 'first')
         self.assertEqual(self.memory.context('SIM', 1)['recent'][0]['data']['range_reference_image'], 'detour')
 
@@ -792,9 +831,9 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             await agent.skills.initialize()
             for sighting in (original, far):
                 agent.evidence = [sighting]
-                self.assertFalse(agent._photo_is_ready(agent.inbox.current, step, 0))
+                self.assertFalse(agent._subject_is_ready(agent.inbox.current, step, 0))
             agent.evidence = [near]
-            self.assertEqual(agent._photo_is_ready(agent.inbox.current, step, 0), accepted)
+            self.assertEqual(agent._subject_is_ready(agent.inbox.current, step, 0), accepted)
 
     async def test_failed_required_photo_skips_later_targets_but_still_returns(self):
         agent, robot = self.agent([{'skill': 'photograph_object', 'object': 'green tree'},

@@ -527,13 +527,36 @@ class RobotSkills:
             raise SkillError(str(job.get('error') or f'{op} did not complete'))
         return job.get('result') or {}
 
+    async def verify_takeoff_clearance(self, state: dict) -> dict | None:
+        if ('flight' not in self.profile.capabilities or not isinstance(self.mission, InstructionMission)
+                or self.mission.takeoff_clearance_m is None):
+            return None
+        required = self.mission.takeoff_clearance_m
+        local = await self.read_map()
+        if (local.get('status') != 'ready' or not isinstance(local.get('occupied'), list)
+                or (state.get('odom_frame') and local.get('frame_id') != state['odom_frame'])):
+            raise SkillError('takeoff clearance needs a current occupancy map in the odometry frame')
+        x, y, z = point3(state['position'], 'position')
+        half_voxel = number(local.get('voxel_m'), 'map voxel size') / 2
+        if half_voxel <= 0:
+            raise SkillError('takeoff clearance needs a positive map voxel size')
+        ceiling = z + self.mission.takeoff_height + half_voxel
+        occupied = (point3(point, 'occupied voxel') for point in local['occupied'])
+        nearest = min((math.hypot(px - x, py - y) for px, py, pz in occupied
+                       if z + half_voxel < pz <= ceiling), default=None)
+        if nearest is not None and nearest < required:
+            raise SkillError(f'takeoff obstacle {nearest:.2f} m from the climb axis is inside the {required:.2f} m clearance')
+        return {'required_m': required, 'nearest_occupied_m': nearest}
+
     async def takeoff(self) -> dict:
         self.require('flight')
         state = await self._localized(moving=True)
         if state.get('armed') is not False or state.get('grounded') is not True:
             raise SkillError('takeoff requires a disarmed aircraft on the ground')
+        clearance = await self.verify_takeoff_clearance(state)
         self.flight_owned = self.motion_attempted = True
-        return await self._job('takeoff', 30, height_m=self.mission.takeoff_height)
+        result = await self._job('takeoff', 30, height_m=self.mission.takeoff_height)
+        return {**result, 'takeoff_clearance': clearance} if clearance is not None else result
 
     async def check_hold(self) -> dict:
         state = await self._localized(moving=self.flight_owned)

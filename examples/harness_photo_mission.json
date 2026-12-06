@@ -2,6 +2,7 @@
   "mission": {
     "instruction": "飞到一颗绿色的树旁边并拍下清晰照片，再飞到一颗红色的树旁边并拍下清晰照片，再找到一个写着我在国新院很想你的牌子并拍下能看清文字的照片，最后返回起点",
     "takeoff_height_m": 0.95,
+    "takeoff_clearance_m": 0.30,
     "photo_max_distance_m": 3.0,
     "photo_range_source": "visual_estimate",
     "timeout_s": 360,
@@ -32,7 +33,8 @@
     "mission": "自然语言任务配置。",
     "mission.instruction": "必填，最多 1600 字符。按执行顺序写明目标、拍摄要求和返航要求。",
     "mission.takeoff_height_m": "相对于起飞点的起飞高度，单位米。可省略，默认 0.95，范围 0.4–2.5。",
-    "mission.photo_max_distance_m": "接近拍摄时允许的最远距离，单位米。可省略，默认 3.0，须大于 0。视觉估距的区间上限须在该距离内。",
+    "mission.takeoff_clearance_m": "可选正数，单位米。对照当前占据图检查起飞轴周围的水平净距。省略时沿用本体常规起飞检查。",
+    "mission.photo_max_distance_m": "靠近目标时允许的最远距离，适用于寻找后靠近及接近拍摄，单位米。可省略，默认 3.0，须大于 0。视觉估距的区间上限须在该距离内。",
     "mission.photo_range_source": "距离来源可选 visual_estimate（用位移和画面尺度估距）或 aligned_depth（用与相机帧对齐的深度，须有 SDK 支持）。默认 visual_estimate；指定 photo_distance_m 且省略本字段时，默认 aligned_depth。",
     "mission.photo_distance_m": "可选，用 [最小距离, 最大距离] 覆盖接近拍摄的距离范围，单位米。两个值均须为正，且最小值小于最大值。",
     "mission.timeout_s": "任务总时限，单位秒。可省略，默认 180，范围 20–900。",
