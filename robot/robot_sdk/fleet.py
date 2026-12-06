@@ -113,6 +113,7 @@ class Device:
                 "heading": state.get("heading", state.get("yaw")),
                 "mode": state.get("mode"), "armed": state.get("armed") is True,
                 "airborne": state.get("airborne") is True, "landed_state": state.get("landed_state"),
+                "backend": state.get("backend"),
                 "battery": state.get("battery_fraction"), "localised": state.get("localisation_ok") is True,
                 "min_takeoff_battery": self.link.min_takeoff_battery,
                 "job": ({k: self.job.get(k) for k in ("op", "status", "error")} if self.job else None),
@@ -466,19 +467,47 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("POST")
 
 
+def sdk_cli(fleet, device_id, *, start=None, require_backend=None):
+    device = fleet.devices[device_id]
+    result = fleet.batch({"action": "connect", "ids": [device_id], "on": True})[0]
+    if result["ok"] and start is not None:
+        if require_backend:
+            current = device.view()["backend"] if device.sdk else getattr(device.link, "configured_backend", None)
+            if current != require_backend:
+                return {"id": device_id, "ok": False,
+                        "error": f"需要 {require_backend} 后端，当前为 {current or '未知'}"}, device.view()
+        result = fleet.batch({"action": "sdk", "ids": [device_id], "on": start})[0]
+    state = device.view()
+    if result["ok"] and start is True and not state["online"]:
+        result = {"id": device_id, "ok": False, "error": "SDK 启动后未收到状态回读"}
+    elif result["ok"] and require_backend and state["backend"] != require_backend:
+        result = {"id": device_id, "ok": False, "error": f"SDK 未确认使用 {require_backend} 后端"}
+    return result, state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--demo", action="store_true", help="Two local simulators, no real SDK or SSH")
-    parser.add_argument("--probe", metavar="ID", help="Check one configured link and report SDK status")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--probe", metavar="ID", help="Check one configured link and report SDK status")
+    operation.add_argument("--start-sdk", metavar="ID", help="Start the deployed SDK on one device")
+    operation.add_argument("--stop-sdk", metavar="ID", help="Stop the SDK after ground and disarm checks")
+    parser.add_argument("--require-backend", choices=("ego_planner", "native"), help="Verify the backend with --start-sdk")
     args = parser.parse_args()
+    if args.require_backend and not args.start_sdk:
+        parser.error("--require-backend requires --start-sdk")
     config = {"devices": demo_inventory()} if args.demo else configuration(args.config)
     fleet = Fleet(config["devices"], config.get("protected_interfaces", ()), config.get("mapping"))
     try:
-        if args.probe:
-            result = fleet.batch({"action": "connect", "ids": [args.probe], "on": True})[0]
-            print(json.dumps({"result": result, "device": fleet.devices[args.probe].view()}, ensure_ascii=False))
+        device_id = args.probe or args.start_sdk or args.stop_sdk
+        if device_id:
+            if device_id not in fleet.devices:
+                parser.error(f"unknown device ID: {device_id}")
+            start = None if args.probe else bool(args.start_sdk)
+            result, device = sdk_cli(fleet, device_id, start=start, require_backend=args.require_backend)
+            print(json.dumps({"result": result, "device": device}, ensure_ascii=False))
             return 0 if result["ok"] else 1
         with ThreadingHTTPServer((LOOPBACK, args.port), Handler) as server:
             server.fleet = fleet

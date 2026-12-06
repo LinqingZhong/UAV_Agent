@@ -46,15 +46,18 @@ The cloud simulation uses two independent simulated robots and a shared list of 
 
 ## Single robot instruction
 
-Start the SDK on the robot with its normal manual procedure. For OWL use `backend: ego_planner` and check EGO has control ownership as described in [the robot SDK documentation](../../robot/README.md). Use the robot-specific token in its configured environment variable. Copy [the example](../../examples/harness_search.json), fill in the instruction and check the allowed flight volume before executing. Search and survey generate viewpoints during the mission.
+Start the deployed SDK from the operator's computer using the fleet CLI or the Multi console. For OWL use `backend: ego_planner` and check EGO has control ownership as described in [the robot SDK documentation](../../robot/README.md). Use the robot-specific token in its configured environment variable. Copy [the example](../../examples/harness_search.json), fill in the instruction and check the allowed flight volume before executing. Search and survey generate viewpoints during the mission.
 
 ```powershell
 conda activate uav_agent
 $env:PYTHONPATH = 'src;robot'
+python -m robot_sdk.fleet --start-sdk OWL-02 --require-backend ego_planner
 $env:OWL_TOKEN = '<token for the connected robot>'
 python -m uav_agent run --config examples/harness_search.json
 python -m uav_agent run --config examples/harness_search.json --instruction 'Find a water bottle, then return home and land.' --execute
 ```
+
+After landing and disarming, run `python -m robot_sdk.fleet --stop-sdk OWL-02` from the same computer.
 
 The preflight command reads SDK state and camera and prints the interpreted steps. `--execute` enables the selected skills. Use explicit relative distances and angles for instructions such as “move forward 0.25 meters, turn left 30 degrees, describe the view and return home.” Ground robots omit flight capability. The bounds and landing areas must fit the cleared space. EGO independently plans the intervening path, so the entire flight volume needs room for avoidance.
 

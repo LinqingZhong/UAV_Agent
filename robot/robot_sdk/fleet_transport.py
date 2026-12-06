@@ -334,6 +334,7 @@ class OwlLink(HttpLink):
         self.relay = self.tunnel = None
         self.ssh = []
         self.installed = False
+        self.configured_backend = None
         self.ssid = spec.get("ssid", "")
         self.capabilities |= {"flight", "map3d"}
         self.axes = frozenset(("x", "y", "z", "yaw"))
@@ -382,7 +383,8 @@ class OwlLink(HttpLink):
                 'hostname\nprintf "%s\\n" "$actual"\n'
                 'if [ -x "$root/uav.sh" ] && [ -s "$root/token" ]; then\n'
                 '    env -u OWL_TOKEN "$root/uav.sh" url\n'
-                '    python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\'min_takeoff_battery\', 0.3))"'
+                '    python3 -c "import json,sys; cfg=json.load(open(sys.argv[1])); '
+                'print(cfg.get(\'min_takeoff_battery\', 0.3)); print(cfg.get(\'backend\', \'native\'))"'
                 ' "$root/sdk/deploy/owl/robot.json"\nfi\n',
             ).splitlines()
             self.identity = inspect[1] or inspect[0]
@@ -391,6 +393,8 @@ class OwlLink(HttpLink):
             url = urlsplit(inspect[2])
             if len(inspect) > 3:
                 self.min_takeoff_battery = float(inspect[3])
+            if len(inspect) > 4:
+                self.configured_backend = inspect[4]
             self.token = parse_qs(url.fragment).get("token", [""])[0]
             if not self.token or not url.port:
                 raise FleetError("远端 SDK 未提供有效的控制凭据")
@@ -426,6 +430,7 @@ class OwlLink(HttpLink):
             self.relay.server_close()
             self.relay = None
         self.can_start = self.installed = False
+        self.configured_backend = None
         super().close()
 
 

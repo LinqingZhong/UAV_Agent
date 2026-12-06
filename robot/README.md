@@ -68,6 +68,18 @@ python -m robot_sdk.fleet --port 8770
 3. 需要操控时打开「解锁控制」，使用该设备自己的面板。试飞前确认定位和电量正常，并确认遥控器可以接管。`OWL-02` 联调时保持旧的 `owl-edge-agent.service` 停止，避免两套服务同时发飞控指令。
 4. 结束后确认飞机已落地锁桨，再依次关闭「解锁控制」「机上 SDK」「连接」。在本机 PowerShell 按 `Ctrl+C` 结束控制台。
 
+也可以在本机 PowerShell 用同一套设备清单和 SSH 流程启停机上 SDK。
+
+```powershell
+cd D:\UAV_agent
+$env:PYTHONPATH = 'src;robot'
+python -m robot_sdk.fleet --start-sdk OWL-02 --require-backend ego_planner
+python -m robot_sdk.fleet --probe OWL-02
+python -m robot_sdk.fleet --stop-sdk OWL-02
+```
+
+机器 ID 和绑定的网卡来自 `fleet.json`。用 `--config` 可指定另一份设备清单。启停命令只管理机上已部署的 SDK。启动时可要求特定后端，若当前配置或运行中的后端不匹配，命令会报错。OWL 在启停前都通过机上飞控确认已落地锁桨。
+
 ### 用模拟器检查页面
 
 在 `robot` 目录的 PowerShell 窗口中运行以下命令，再打开 [模拟控制台](http://127.0.0.1:8771/multi.html)。
