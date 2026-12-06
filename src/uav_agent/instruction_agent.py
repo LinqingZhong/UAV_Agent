@@ -5,7 +5,7 @@ import hashlib
 import math
 import time
 from collections import Counter, OrderedDict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 
 from .edge import EdgeAgent, PlanChanged
@@ -77,6 +77,14 @@ class InstructionAgent(EdgeAgent):
                 self.skills.require('flight')
             if step.skill == 'move' and math.hypot(*step.offset) > self.mission.max_leg_m:
                 raise SkillError('the requested move exceeds the configured maximum leg')
+        heights = {step.height_m for step in steps if step.skill == 'takeoff' and step.height_m is not None}
+        if len(heights) > 1:
+            raise SkillError('the instruction requests conflicting takeoff heights')
+        if heights:
+            height, = heights
+            if not self.mission.contains((0, 0, height)):
+                raise SkillError('the requested takeoff height is outside the mission bounds')
+            self.mission = self.skills.mission = replace(self.mission, takeoff_height=height)
         self.steps = steps
         return self.steps
 

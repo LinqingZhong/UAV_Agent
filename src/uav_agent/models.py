@@ -216,8 +216,9 @@ class InternVL:
         return await asyncio.to_thread(self._locate_in_flight, target, observation)
 
     def _compile_instruction(self, instruction: str) -> dict:
-        from .instructions import (VISUAL_TARGET_SKILLS, WHOLE_SUBJECT, action_choices, explicit_search_object, instruction_clauses,
-                                   motion_arguments, object_text_requirement, photography_subject,
+        from .instructions import (VISUAL_TARGET_SKILLS, WAIT_SECONDS, WHOLE_SUBJECT, action_choices,
+                                   explicit_search_object, instruction_clauses, motion_arguments,
+                                   object_text_requirement, photography_subject, requested_takeoff_height,
                                    requests_photo_approach, survey_views)
 
         skills = {'0': 'unsupported', '1': 'find', '2': 'survey', '3': 'inspect', '4': 'move',
@@ -241,7 +242,8 @@ class InternVL:
             for clause in instruction_clauses(instruction):
                 subject = photography_subject(clause)
                 if subject is None:
-                    choices = action_choices(clause)
+                    previous_skill = steps[-1]['skill'] if steps else None
+                    choices = action_choices(clause, previous_skill=previous_skill)
                     choice = choices if len(choices) == 1 else self._generate(
                         prompt + json.dumps(clause, ensure_ascii=False), 1, choices=choices)
                     skill = skills[choice]
@@ -269,8 +271,10 @@ class InternVL:
                         step['views'] = survey_views(clause)
                 elif skill == 'move':
                     step.update(motion_arguments(clause))
+                elif skill == 'takeoff':
+                    step['height_m'] = requested_takeoff_height(clause)
                 elif skill == 'wait':
-                    duration = re.search(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', clause, re.I)
+                    duration = WAIT_SECONDS.search(clause)
                     step['seconds'] = float(duration[1]) if duration else 2.0
                 steps.append(step)
         return {'steps': steps}

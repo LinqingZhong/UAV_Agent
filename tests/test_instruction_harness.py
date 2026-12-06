@@ -69,6 +69,18 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['results'][0]['state']['position'], [0.25, 0, 0.95])
         self.assertEqual(result['results'][1]['waypoint'], 'inspect_2')
 
+    async def test_takeoff_instruction_uses_requested_height_and_preserves_timed_hold(self):
+        instruction = 'take off to the height of 0.95 metre, then keep it for 3 seconds,finally land.'
+        spec = replace(mission(), instruction=instruction, takeoff_height=0.65)
+        agent, robot = self.agent([], spec)
+        agent.model = InternVL('unused')
+        result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual([(step['skill'], step['status']) for step in result['results']],
+                         [('takeoff', 'completed'), ('wait', 'completed'), ('land', 'completed')])
+        self.assertAlmostEqual(result['results'][0]['state']['position'][2], 0.95)
+        self.assertEqual(result['steps'][1]['seconds'], 3)
+        self.assertFalse(robot.airborne)
+
     def test_observed_space_retires_an_old_frontier_and_epoch_resets_the_map(self):
         frontier = FrontierMap()
 

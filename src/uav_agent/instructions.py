@@ -27,6 +27,7 @@ CURRENT_SCENE = re.compile(r'(?:(?:the|this|that)\s+)?(?:(?:current|surrounding)
 VISUAL_TARGET_SKILLS = frozenset({'find', 'photograph_object'})
 EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey'}
 MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
+WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
 
 
 def instruction_clauses(instruction: str) -> list[str]:
@@ -46,15 +47,19 @@ def instruction_clauses(instruction: str) -> list[str]:
     return clauses
 
 
-def action_choices(clause: str) -> str:
+def action_choices(clause: str, *, previous_skill: str | None = None) -> str:
     """Narrow unambiguous commands before the model classifies open-ended clauses."""
     if re.match(r"(?:do not|don't|never)\b|不要|别", clause, re.I):
         return '0'
+    if (previous_skill in ('takeoff', 'move', 'wait', 'return_home') and WAIT_SECONDS.search(clause)
+            and re.match(r'(?:keep|hold|maintain)\s+(?:it|that|this|there)\s+for\b', clause, re.I)):
+        return '5'
     recognized = (
         ('1', r'\b(?:find|search for|look for|locate|try to find)\b|寻找|搜索|搜寻|找'),
         ('2', r'\b(?:survey|explore|patrol)\b|巡检|巡视|探索'),
         ('4', r'\b(?:move|turn|rotate|translate|fly forward|fly left|fly right|ascend|descend)\b|移动|左转|右转|上升|下降|前进|后退|向[前后左右上下]'),
-        ('5', r'\b(?:wait|hover|hold still)\b|等待|悬停'),
+        ('5', r'\b(?:wait|hover|hold still|stay there)\b|\b(?:keep|hold|maintain)\s+'
+              r'(?:(?:the|this|that|same|current)\s+)*(?:altitude|height|position)\b|等待|悬停'),
         ('6', r'\b(?:take off|takeoff|lift off)\b|起飞'),
         ('7', r'\b(?:return|come back|go back)\b|返回|飞回|回到'),
         ('8', r'\b(?:land|touch down)\b|降落|落地'),
@@ -151,6 +156,17 @@ def motion_arguments(clause: str) -> dict:
     return {'offset_m': offset, 'yaw_deg': 0.0}
 
 
+def requested_takeoff_height(clause: str) -> float | None:
+    heights = re.findall(r'(?<![\d.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*'
+                         r'(centimeters?\b|centimetres?\b|cm\b|厘米|meters?\b|metres?\b|m\b|米)', clause, re.I)
+    if not heights:
+        return None
+    if len(heights) != 1:
+        raise ValueError('takeoff requires one explicit height when a distance is given')
+    value, unit = heights[0]
+    return float(value) / (100 if unit.lower().startswith(('c', '厘')) else 1)
+
+
 @dataclass(frozen=True)
 class Step:
     skill: str
@@ -162,6 +178,7 @@ class Step:
     required_text: str = ''
     approach: bool = False
     require_full_outline: bool = True
+    height_m: float | None = None
 
     @classmethod
     def parse(cls, raw: dict) -> Step:
@@ -192,7 +209,14 @@ class Step:
             if not 0.1 <= seconds <= 30:
                 raise ValueError('wait must be between 0.1 and 30 seconds')
             return cls(skill, seconds=seconds)
-        if skill in ('takeoff', 'return_home', 'land', 'status'):
+        if skill == 'takeoff':
+            height = raw.get('height_m')
+            if height is not None:
+                height = number(height, 'takeoff height')
+                if not 0.4 <= height <= 2.5:
+                    raise ValueError('takeoff height must be between 0.4 and 2.5 m')
+            return cls(skill, height_m=height)
+        if skill in ('return_home', 'land', 'status'):
             return cls(skill)
         raise ValueError(f'unsupported instruction skill {skill!r}')
 
