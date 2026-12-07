@@ -26,6 +26,7 @@
   <main class="layout">
     <aside class="device-column" aria-labelledby="inventory-heading">
       <div class="section-title"><h2 id="inventory-heading">设备</h2><span id="device-count" class="count">0</span></div>
+      <p id="config-changed" class="device-note" role="status" hidden>设备清单有变动。重启本机控制台服务后刷新此页。</p>
       <div id="devices" class="device-list"></div>
     </aside>
 
@@ -88,6 +89,17 @@
         <button type="button" class="toggle" role="switch" aria-checked="false" data-switch="connect"><span>连接</span><i></i></button>
         <button type="button" class="toggle" role="switch" aria-checked="false" data-switch="sdk"><span>机上 SDK</span><i></i></button>
         <button type="button" class="toggle" role="switch" aria-checked="false" data-switch="control"><span>解锁控制</span><i></i></button>
+      </div>
+      <div class="device-backend" hidden>
+        <label>飞控后端
+          <select class="backend-choice">
+            <option value="native">Native</option>
+            <option value="ego_planner">EGO Planner</option>
+            <option value="captain">Captain</option>
+          </select>
+        </label>
+        <button type="button" class="button backend-apply">应用</button>
+        <p class="backend-status muted" role="status"></p>
       </div>
       <div class="device-status muted"></div>
       <p class="device-note" hidden></p>

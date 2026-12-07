@@ -46,13 +46,14 @@ The cloud simulation uses two independent simulated robots and a shared list of 
 
 ## Single robot instruction
 
-Start the deployed SDK from the operator's computer using the fleet CLI or the Multi console. For OWL use `backend: ego_planner` and check EGO has control ownership as described in [the robot SDK documentation](../../robot/README.md). Use the robot-specific token in its configured environment variable. Copy [the example](../../examples/harness_search.json), fill in the instruction and check the allowed flight volume before executing. Search and survey generate viewpoints during the mission.
+Connect the target OWL and start its deployed SDK using the fleet CLI or the [fleet console](http://127.0.0.1:8770/multi.html). The example profiles require `backend: ego_planner`. Check EGO control ownership as described in [the robot SDK documentation](../../robot/README.md). Copy [the example](../../examples/harness_search.json), set `robots[].id` to the target in [fleet.json](../../robot/fleet.json), fill in the instruction and check the allowed flight volume before executing. Search and survey generate viewpoints during the mission.
+
+For robots without `host` in the mission file, the harness uses the same inventory as the console. It verifies the configured hotspot and opens its own SSH tunnel through the assigned adapter, reading the SDK credentials from that robot. Use `--fleet-config <path>` if the console was started with a custom inventory. Direct SDK profiles can still supply `host`, optional `port` and `token_env`.
 
 ```powershell
 conda activate uav_agent
 $env:PYTHONPATH = 'src;robot'
 python -m robot_sdk.fleet --start-sdk OWL-02 --require-backend ego_planner
-$env:OWL_TOKEN = '<token for the connected robot>'
 python -m uav_agent run --config examples/harness_search.json
 python -m uav_agent run --config examples/harness_search.json --instruction 'Find a water bottle, then return home and land.' --execute
 ```

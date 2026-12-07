@@ -9,9 +9,6 @@
   "robots": [
     {
       "id": "OWL-02",
-      "host": "192.168.2.20",
-      "port": 8801,
-      "token_env": "OWL_TOKEN",
       "capabilities": ["camera", "map3d", "waypoint", "flight", "velocity", "teleop"],
       "allowed_backends": ["ego_planner"],
       "require_planner": true,

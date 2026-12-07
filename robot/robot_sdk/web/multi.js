@@ -8,12 +8,15 @@ const individualCards = new Map();
 const mapCards = new Map();
 const cameras = new Map();
 const maps = new Map();
-const globalMapView = new VoxelView($("#fleet-map"));
+// An unavailable map asset must not prevent device discovery and reconnection.
+const globalMapView = createGlobalMapView();
 const mapPalette = [[141, 187, 221], [232, 171, 148], [185, 169, 225], [144, 201, 182], [220, 198, 136], [225, 168, 196]];
 let mapSnapshot = null;
 let mapBusy = false;
 let mapDevicesKey = "";
 const pending = new Set();
+const uncertainBackends = new Set();
+const backendNames = { native: "Native", ego_planner: "EGO Planner", captain: "Captain" };
 const axes = [
   { key: "x", label: "前后", negative: "后退", positive: "前进" },
   { key: "y", label: "平移", negative: "左移", positive: "右移", sign: -1 },
@@ -250,6 +253,9 @@ async function perform(action, ids, fields = {}) {
   try {
     await send(action, ids, fields);
   } catch (error) {
+    if (action === "set_backend" && (error instanceof TypeError || error.name === "AbortError")) {
+      for (const id of ids) uncertainBackends.add(id);
+    }
     notify(error.message, true);
   } finally {
     for (const id of ids) pending.delete(id);
@@ -274,31 +280,67 @@ function deviceTile(device) {
       perform(action, [device.id], { on: button.getAttribute("aria-checked") !== "true" });
     });
   }
+  const choice = $(".backend-choice", node);
+  const apply = $(".backend-apply", node);
+  choice.addEventListener("change", () => {
+    const current = getDevice(device.id);
+    if (current) updateDevice(current);
+  });
+  apply.addEventListener("click", () => {
+    const current = getDevice(device.id);
+    if (!current || apply.disabled) return;
+    if (current.sdk && !window.confirm(`切换 ${device.id} 到 ${backendNames[choice.value]} 会重启机上 SDK。继续？`)) return;
+    clearInputs();
+    perform("set_backend", [device.id], { backend: choice.value, running: current.sdk });
+  });
   $("#devices").append(node);
-  return { node, switches };
+  return { node, switches, choice, apply };
 }
 
 function updateDevice(device) {
   if (!deviceCards.has(device.id)) deviceCards.set(device.id, deviceTile(device));
-  const { node, switches } = deviceCards.get(device.id);
+  const card = deviceCards.get(device.id);
+  const { node, switches, choice, apply } = card;
   const busy = pending.has(device.id);
+  const backendPending = device.backend_pending || uncertainBackends.has(device.id);
   const states = { connect: device.linked, sdk: device.sdk, control: device.enabled };
   const disabled = {
     connect: (device.can_start && device.sdk) || device.enabled,
-    sdk: !device.linked || !device.can_start || (device.sdk && device.online && (device.landed_state !== 1 || device.armed)),
-    control: !device.controllable || (!device.enabled && (!device.online || !device.localised)),
+    sdk: backendPending || !device.linked || !device.can_start
+      || (device.sdk && device.online && (device.landed_state !== 1 || device.armed)),
+    control: backendPending || !device.controllable || (!device.enabled && (!device.online || !device.localised)),
   };
   for (const [action, button] of switches) {
     button.setAttribute("aria-checked", states[action]);
     button.disabled = busy || disabled[action];
   }
+  const options = device.backend_options || [];
+  $(".device-backend", node).hidden = !options.length && !backendPending;
+  for (const option of choice.options) option.disabled = !options.includes(option.value);
+  if (card.configuredBackend !== device.configured_backend) {
+    card.configuredBackend = device.configured_backend;
+    choice.value = options.includes(device.configured_backend) ? device.configured_backend : "";
+  }
+  const canSwitch = options.length > 0 && device.linked && !busy && !backendPending && !device.enabled
+    && device.job?.status !== "running" && (!device.sdk || (device.online && device.landed_state === 1 && !device.armed));
+  choice.disabled = !canSwitch;
+  apply.disabled = !canSwitch || !options.includes(choice.value) || choice.value === device.configured_backend;
+  const runningBackend = backendNames[device.backend] || (device.sdk ? "待确认" : "SDK 已停止");
+  const savedBackend = backendNames[device.configured_backend] || "待确认";
+  const planner = device.backend === "ego_planner"
+    ? (device.planner_ready ? " · EGO 规划器就绪" : " · EGO 规划器未就绪") : "";
+  const upgrade = options.length && !options.includes("ego_planner") ? " · 机上 SDK 版本不支持 EGO Planner" : "";
+  $(".backend-status", node).textContent = backendPending
+    ? "切换结果待确认" : `运行 ${runningBackend} · 保存 ${savedBackend}${planner}${upgrade}`;
   $(".device-state", node).textContent = device.kind === "drone" ? "无人机" : device.kind === "dog" ? "机器狗" : device.kind;
   const battery = Number.isFinite(device.battery) ? `${Math.round(device.battery * 100)}%` : "";
   $(".device-status", node).textContent = busy ? "处理中…" : device.online
     ? [device.mode, battery, device.localised ? "" : "定位异常", device.armed ? "飞控已解锁" : ""].filter(Boolean).join(" · ")
     : device.linked ? (device.sdk ? "等待 SDK 遥测" : "已连接 · SDK 未运行") : "未连接";
-  $(".device-note", node).textContent = device.note;
-  $(".device-note", node).hidden = !device.note;
+  // Older services retain transport errors even after telemetry has recovered.
+  const note = device.online && device.note?.startsWith("SDK 无响应") ? "" : device.note;
+  $(".device-note", node).textContent = note;
+  $(".device-note", node).hidden = !note;
 }
 
 function makeCamera(device) {
@@ -381,7 +423,29 @@ function mixMapColors(ids, colors) {
   return `rgb(${sums.map(sum => Math.round(255 - (255 - sum / count) * density)).join(", ")})`;
 }
 
+function createGlobalMapView() {
+  try {
+    return typeof VoxelView === "function" ? new VoxelView($("#fleet-map")) : null;
+  } catch (error) {
+    console.warn("三维地图初始化失败", error);
+    return null;
+  }
+}
+
 function renderMaps() {
+  if (!globalMapView) {
+    $("#map-frame").textContent = "地图组件加载失败，设备仍可连接；请重启本地控制台服务后刷新";
+    return;
+  }
+  try {
+    renderMapData();
+  } catch (error) {
+    $("#map-frame").textContent = "三维地图绘制失败，设备连接不受影响";
+    console.warn("三维地图绘制失败", error);
+  }
+}
+
+function renderMapData() {
   const global = mapSnapshot?.global_map;
   const local = mapSnapshot?.local_maps || {};
   const colors = new Map(devices.map((device, index) => [device.id, mapPalette[index % mapPalette.length]]));
@@ -456,7 +520,7 @@ function renderMaps() {
 }
 
 async function pollMaps() {
-  if (mapBusy || document.hidden) return;
+  if (!globalMapView || mapBusy || document.hidden) return;
   mapBusy = true;
   try {
     mapSnapshot = await request("/api/maps", { signal: AbortSignal.timeout(2500) });
@@ -502,10 +566,14 @@ function render() {
   const select = $("#keyboard-target");
   const selected = select.value;
   const selectable = controlled.filter(device => device.capabilities.includes("velocity")).map(device => device.id);
+  const groupVelocity = controlled.length > 0 && controlled.length === selectable.length;
+  select.options[1].disabled = !groupVelocity;
   if (selectable.join() !== [...select.options].slice(2).map(option => option.value).join()) {
     while (select.options.length > 2) select.remove(2);
     for (const id of selectable) select.add(new Option(id, id));
-    select.value = selectable.includes(selected) || selected === "group" ? selected : "";
+    select.value = selectable.includes(selected) || (selected === "group" && groupVelocity) ? selected : "";
+  } else if (selected === "group" && !groupVelocity) {
+    select.value = "";
   }
   groupControls.refresh();
 }
@@ -516,6 +584,10 @@ async function poll() {
   try {
     const result = await request("/api/fleet");
     devices = result.devices;
+    for (const device of devices) {
+      if (device.linked && !pending.has(device.id) && device.configured_backend) uncertainBackends.delete(device.id);
+    }
+    $("#config-changed").hidden = result.config_changed !== true;
     if (movement && movement.ids.some(id => !getDevice(id)?.enabled || !getDevice(id)?.motion_ready)) clearInputs();
     render();
   } catch (error) {

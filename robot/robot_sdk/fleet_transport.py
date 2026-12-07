@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import locale
 import math
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ class FleetError(RuntimeError):
 
 
 LOOPBACK = "127.0.0.1"
+OWL_BACKENDS = ("native", "ego_planner", "captain")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -99,8 +101,10 @@ def run_process(args, *, script=None, timeout=10):
     try:
         payload = script.encode("utf-8") if script is not None else None
         result = subprocess.run(args, input=payload, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
-        return subprocess.CompletedProcess(args, result.returncode, result.stdout.decode("utf-8", "replace"),
-                                           result.stderr.decode("utf-8", "replace"))
+        # netsh uses the Windows locale, whereas SSH sends the drone's UTF-8.
+        encoding = locale.getpreferredencoding(False) if os.name == "nt" and args[0] == "netsh" else "utf-8"
+        return subprocess.CompletedProcess(args, result.returncode, result.stdout.decode(encoding, "replace"),
+                                           result.stderr.decode(encoding, "replace"))
     except FileNotFoundError as exc:
         raise FleetError(f"本机缺少命令 · {args[0]}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -111,6 +115,8 @@ def wifi_status():
     if os.name != "nt":
         return {}
     result = run_process(["netsh", "wlan", "show", "interfaces"], timeout=4)
+    if result.returncode:
+        raise FleetError("读取 Windows 无线网卡失败 · " + (result.stderr.strip() or result.stdout.strip()))
     interfaces = {}
     current = None
     for line in result.stdout.splitlines():
@@ -233,6 +239,35 @@ class RelayHandler(socketserver.BaseRequestHandler):
             return
 
 
+OWL_CONFIG = r"""
+cfg="$root/sdk/deploy/owl/robot.json"
+lock_sdk() {
+    exec 9>>"$root/.fleet-sdk.lock" || return
+    flock -n "$1" 9 || { echo '机上 SDK 正在处理另一项操作' >&2; return 24; }
+}
+read_backend() {
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("backend", "native"))' "$cfg"
+}
+supports_ego() {
+    [ -r "$root/sdk/robot_sdk/owl/ego.py" ] && grep -q 'EgoControl' "$root/sdk/robot_sdk/owl/robot.py"
+}
+backend_options() {
+    if supports_ego; then echo 'native ego_planner captain'; else echo 'native captain'; fi
+}
+require_backend_support() {
+    if [ "$1" = ego_planner ] && ! supports_ego; then
+        echo '当前机上 SDK 不支持 EGO Planner，请先安装兼容版本' >&2
+        return 28
+    fi
+}
+sdk_running() { pgrep -f 'robot_sdk[.]server' >/dev/null; }
+sdk_status() {
+    read_backend || return
+    if sdk_running; then echo running; else echo stopped; fi
+    backend_options
+}
+"""
+
 OWL_ROS = r"""
 source /opt/ros/noetic/setup.bash
 source "$HOME/ros_ws/devel/setup.bash"
@@ -244,52 +279,266 @@ grounded() {
     ext="$(timeout 5 rostopic echo -n1 /mavros/extended_state)" || return
     grep -qx 'connected: True' <<<"$state" && grep -qx 'armed: False' <<<"$state" && grep -qx 'landed_state: 1' <<<"$ext"
 }
-restore_vendor() {
-    if [ -f "$root/.fleet-vendor-paused" ]; then
-        if ! rosnode list | grep -qx /mavros_controller; then
-            sudo -n systemd-run --quiet --unit="owl-fleet-restore-$(date +%s%N)" \
-              --property="WorkingDirectory=$HOME" --setenv="ROS_IP=$ROS_IP" \
-              --setenv="ROS_MASTER_URI=$ROS_MASTER_URI" /bin/bash -c \
-              'source /opt/ros/noetic/setup.bash && source /home/visbot/ros_ws/devel/setup.bash &&
-               exec roslaunch mavros_controller captain.launch'
+require_grounded() {
+    grounded || { echo '飞控尚未确认在地面且未解锁' >&2; return 20; }
+}
+restore_vendor_node() {
+    local node="$1" marker="$2" n nodes
+    [ -f "$marker" ] || return 0
+    require_grounded || return
+    nodes="$(timeout 5 rosnode list)" || return
+    if ! grep -Fxq "/$node" <<<"$nodes"; then
+        sudo -n systemd-run --quiet --unit="owl-fleet-restore-$node-$(date +%s%N)" \
+          --property="WorkingDirectory=$HOME" --setenv="ROS_IP=$ROS_IP" \
+          --setenv="ROS_MASTER_URI=$ROS_MASTER_URI" /bin/bash -c \
+          'source /opt/ros/noetic/setup.bash && source "$1" &&
+           exec roslaunch "$2" captain.launch' _ "$HOME/ros_ws/devel/setup.bash" "$node" || return
+    fi
+    for n in $(seq 1 12); do
+        if timeout 3 rosnode list | grep -Fxq "/$node"; then
+            rm -f -- "$marker"
+            return $?
         fi
-        for n in $(seq 1 12); do
-            if rosnode list | grep -qx /mavros_controller; then
-                rm -f -- "$root/.fleet-vendor-paused"
-                return
-            fi
-            sleep .3
-        done
-        echo 'SDK 已停止，但原厂控制节点未恢复' >&2
-        return 1
+        sleep .3
+    done
+    echo "原厂控制节点 /$node 未恢复" >&2
+    return 1
+}
+restore_vendor() {
+    local status=0
+    restore_vendor_node captain "$root/.fleet-captain-paused" || status=$?
+    if [ "${1:-}" != captain ]; then
+        restore_vendor_node mavros_controller "$root/.fleet-vendor-paused" || status=$?
+    fi
+    return "$status"
+}
+"""
+
+OWL_SDK = r"""
+cleanup_stale_sdk_nodes() {
+    python3 - <<'PY'
+import os
+import re
+import socket
+from urllib.parse import urlsplit
+
+import rosgraph
+import rosnode
+from rosgraph.masterapi import Error
+
+master = rosgraph.Master('/owl_fleet_sdk_cleanup')
+publishers = master.getSystemState()[0]
+local_hosts = {'127.0.0.1', 'localhost', os.environ.get('ROS_IP', '')}
+stale = []
+for node in sorted({node for _, nodes in publishers for node in nodes}):
+    match = re.fullmatch(r'/robot_sdk_owl_\d+_(\d+)', node)
+    if not match or os.path.exists('/proc/' + match[1]):
+        continue
+    try:
+        address = urlsplit(master.lookupNode(node))
+    except Error:
+        continue
+    if address.hostname not in local_hosts or not address.port:
+        continue
+    try:
+        with socket.create_connection((address.hostname, address.port), timeout=0.3):
+            pass
+    except ConnectionRefusedError:
+        stale.append(node)
+    except OSError:
+        continue
+if stale:
+    rosnode.cleanup_master_blacklist(master, stale)
+PY
+}
+pause_vendor_node() {
+    local node="$1" marker="$2" nodes n
+    nodes="$(timeout 5 rosnode list)" || return
+    if ! grep -Fxq "/$node" <<<"$nodes"; then return 0; fi
+    require_grounded || return
+    sudo -n systemd-run --quiet --wait --collect --unit="owl-fleet-check-$(date +%s%N)" /bin/true ||
+        { echo 'SSH 账号需要运行 systemd-run 的权限以恢复原厂控制节点' >&2; return 21; }
+    touch "$marker" || return
+    timeout 8 rosnode kill "/$node" >/dev/null || return 22
+    for n in $(seq 1 10); do
+        nodes="$(timeout 3 rosnode list)" || return
+        if ! grep -Fxq "/$node" <<<"$nodes"; then return 0; fi
+        sleep .2
+    done
+    echo "原厂控制节点 /$node 仍在线" >&2
+    return 22
+}
+prepare_vendor() {
+    local nodes subscribers
+    if [ "$1" = captain ]; then
+        restore_vendor || return
+        nodes="$(timeout 5 rosnode list)" || return
+        subscribers="$(timeout 5 rostopic info /control)" || return
+        if ! grep -qx /mavros_controller <<<"$nodes" ||
+           ! awk '/^Subscribers:/ { subscribers=1; next } subscribers && $2 == "/captain" { found=1 } END { exit !found }' <<<"$subscribers"; then
+            echo 'Captain 需要原厂 mavros_controller 和订阅 /control 的 Captain 节点' >&2
+            return 25
+        fi
+        return 0
+    fi
+    if [ "$1" = native ]; then
+        restore_vendor captain || return
+    else
+        pause_vendor_node captain "$root/.fleet-captain-paused" || return
+    fi
+    pause_vendor_node mavros_controller "$root/.fleet-vendor-paused"
+}
+start_sdk() {
+    case "$1" in native|ego_planner|captain) ;; *) echo '机上配置中的后端无效' >&2; return 28 ;; esac
+    if sdk_running; then return 0; fi
+    require_backend_support "$1" && require_grounded && cleanup_stale_sdk_nodes || return
+    local prepare_status=0
+    prepare_vendor "$1" || prepare_status=$?
+    if [ "$prepare_status" -ne 0 ]; then
+        restore_vendor
+        return "$prepare_status"
+    fi
+    require_grounded || return
+    if ! env -u OWL_TOKEN "$root/uav.sh" start 9>&- | sed '/#token=/d'; then
+        "$root/uav.sh" stop
+        restore_vendor
+        echo '机上 SDK 启动失败' >&2
+        return 23
     fi
 }
-grounded || { echo '飞控尚未确认在地面且未解锁' >&2; exit 20; }
+stop_sdk() {
+    require_grounded && "$root/uav.sh" stop || return
+    if [ "${1:-}" != transition ]; then restore_vendor; fi
+}
+remote_state() {
+    python3 - "$cfg" "$root/token" "${1:-}" <<'PY'
+import json
+import sys
+import urllib.request
+
+with open(sys.argv[1]) as source:
+    port = json.load(source)['server']['port']
+with open(sys.argv[2]) as source:
+    token = source.read().strip()
+request = urllib.request.Request('http://127.0.0.1:{}/state'.format(port),
+                                 headers={'Authorization': 'Bearer ' + token})
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=2) as response:
+        state = json.load(response)['state']
+    navigation = state.get('navigation') or {}
+    if navigation.get('state') in ('planning', 'tracking', 'executing'):
+        sys.exit(2)
+    if sys.argv[3] == 'ready':
+        if (state.get('armed') is not False or state.get('landed_state') != 1
+                or (state.get('planner') or {}).get('ready') is not True):
+            sys.exit(3)
+    print(state['backend'])
+except (OSError, ValueError, KeyError):
+    sys.exit(1)
+PY
+}
+verify_sdk() {
+    local actual deadline mode='' needed=1 consecutive=0
+    deadline=$((SECONDS + 4))
+    if [ "$1" = ego_planner ]; then
+        deadline=$((SECONDS + 20))
+        mode=ready
+        needed=2
+    fi
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if actual="$(remote_state "$mode")" && [ "$actual" = "$1" ] && [ "$SECONDS" -le "$deadline" ]; then
+            consecutive=$((consecutive + 1))
+            if [ "$consecutive" -ge "$needed" ]; then
+                if [ "$mode" = ready ]; then require_grounded; else return 0; fi
+                return $?
+            fi
+        else
+            consecutive=0
+        fi
+        sleep 1
+    done
+    if [ "$mode" = ready ]; then
+        echo 'EGO 规划器未在落地未解锁状态下连续两次回读就绪' >&2
+        return 26
+    fi
+    echo "未收到 $1 后端的有效遥测" >&2
+    return 26
+}
 """
 
-OWL_START = r"""
-command -v rosnode >/dev/null
-if ! pgrep -f 'robot_sdk[.]server' >/dev/null && rosnode list | grep -qx /mavros_controller; then
-    sudo -n systemd-run --quiet --wait --collect --unit="owl-fleet-check-$(date +%s%N)" /bin/true ||
-        { echo 'SSH 账号需要运行 systemd-run 的权限以恢复原厂控制节点' >&2; exit 21; }
-    touch "$root/.fleet-vendor-paused"
-    if ! timeout 8 rosnode kill /mavros_controller >/dev/null ||
-       rosnode list | grep -qx /mavros_controller; then
-        restore_vendor
-        echo '原厂设定点节点仍在线' >&2
-        exit 22
+OWL_SET_BACKEND = r"""
+lock_sdk -x
+if systemctl is-active --quiet uav_agent.service; then
+    echo '机上 SDK 由 systemd 管理，无法通过此控制台切换后端' >&2
+    exit 27
+fi
+case "$target" in native|ego_planner|captain) ;; *) exit 28 ;; esac
+require_backend_support "$target"
+original="$(read_backend)"
+case "$original" in native|ego_planner|captain) ;; *) echo '机上配置中的后端无效' >&2; exit 28 ;; esac
+was_running=0
+if sdk_running; then
+    was_running=1
+    if ! active="$(remote_state)"; then
+        echo '无法读取当前后端，或仍有航点任务在执行' >&2
+        exit 29
+    fi
+    if [ "$active" != "$original" ]; then
+        echo '运行和保存的后端不同，请先用设备卡片停止 SDK' >&2
+        exit 29
     fi
 fi
-if ! env -u OWL_TOKEN "$root/uav.sh" start | sed '/#token=/d'; then
-    "$root/uav.sh" stop
-    restore_vendor
-    exit 23
+if [ "$was_running" != "$expected_running" ]; then
+    echo '机上 SDK 运行状态已变化，请确认后重试' >&2
+    exit 29
 fi
-"""
+require_grounded
+if [ "$original" = "$target" ]; then exit 0; fi
 
-OWL_STOP = r"""
-"$root/uav.sh" stop
-restore_vendor
+backup="$(mktemp "$cfg.backup.XXXXXX")"
+staged=""
+touched=0
+finish_switch() {
+    local code=$?
+    trap - EXIT HUP INT TERM
+    if [ "$code" -ne 0 ] && [ "$touched" -eq 1 ]; then
+        if ! require_grounded || { sdk_running && ! stop_sdk; } || ! mv -f -- "$backup" "$cfg"; then
+            echo '切换及回退失败，原配置备份保留在机上' >&2
+        elif [ "$was_running" -eq 1 ] && ! { start_sdk "$original" && verify_sdk "$original"; }; then
+            echo "已恢复 $original 配置，但 SDK 未恢复运行" >&2
+        else
+            echo "切换失败，已恢复 $original 后端及原 SDK 运行状态" >&2
+        fi
+    else
+        rm -f -- "$backup"
+    fi
+    if [ -n "$staged" ]; then rm -f -- "$staged"; fi
+    exit "$code"
+}
+trap finish_switch EXIT
+trap 'exit 130' HUP INT TERM
+cp -p -- "$cfg" "$backup"
+staged="$(mktemp "$cfg.new.XXXXXX")"
+cp -p -- "$backup" "$staged"
+python3 - "$staged" "$target" <<'PY'
+import json
+import sys
+
+path, target = sys.argv[1:]
+with open(path, encoding='utf-8') as source:
+    config = json.load(source)
+config['backend'] = target
+with open(path, 'w', encoding='utf-8') as output:
+    json.dump(config, output, ensure_ascii=False, indent=2)
+    output.write('\n')
+PY
+touched=1
+if [ "$was_running" -eq 1 ]; then stop_sdk transition; fi
+mv -f -- "$staged" "$cfg"
+if [ "$was_running" -eq 1 ]; then
+    start_sdk "$target"
+    verify_sdk "$target"
+fi
 """
 
 
@@ -332,17 +581,21 @@ class OwlLink(HttpLink):
         super().__init__(spec)
         self.host = LOOPBACK
         self.relay = self.tunnel = None
+        self.sdk_lease = None
         self.ssh = []
         self.installed = False
         self.configured_backend = None
+        self.backend_options = ()
         self.ssid = spec.get("ssid", "")
+        self.stage = "未连接"
+        self.remote_port = None
         self.capabilities |= {"flight", "map3d"}
         self.axes = frozenset(("x", "y", "z", "yaw"))
 
     def transport_lost(self):
         return self.tunnel is not None and self.tunnel.poll() is not None
 
-    def _remote(self, script, timeout=10):
+    def _remote_guard(self):
         guard = (
             "set -eo pipefail\n"
             "root=\"$HOME/uav_agent\"\n"
@@ -351,16 +604,34 @@ class OwlLink(HttpLink):
         if self.ssid:
             guard += ("test \"$actual\" = " + shlex.quote(self.ssid)
                       + " || { echo \"热点身份不匹配 · $actual\" >&2; exit 19; }\n")
-        result = run_process([*self.ssh, "bash -s"], script=guard + script, timeout=timeout)
+        return guard
+
+    def _remote(self, script, timeout=10):
+        result = run_process([*self.ssh, "bash -s"], script=self._remote_guard() + script, timeout=timeout)
         if result.returncode:
             raise FleetError(result.stderr.strip()[-500:] or result.stdout.strip()[-500:] or "SSH 指令失败")
         return result.stdout
 
-    def open(self):
+    def open(self, *, associate=True):
+        try:
+            self._open(associate=associate)
+        except (OSError, ValueError, FleetError, IndexError) as exc:
+            stage = self.stage
+            self.close()
+            raise FleetError(f"{stage}失败 · {exc}") from exc
+
+    def _open(self, *, associate):
         spec = self.spec
         interface = spec.get("interface")
+        self.stage = "网卡绑定"
         index = interface_index(interface, spec.get("interface_index"))
-        associate_wifi(interface, self.ssid, spec.get("profile", self.ssid))
+        self.stage = "Wi-Fi 连接"
+        if associate:
+            associate_wifi(interface, self.ssid, spec.get("profile", self.ssid))
+        elif interface:
+            current = wifi_status().get(interface, {}).get("ssid")
+            if current != self.ssid:
+                raise FleetError(f"{interface} 当前热点为 {current or '未连接/无法读取'}，预期 {self.ssid}")
         address = spec.get("host", "192.168.2.20")
         port = spec.get("ssh_port", 22)
         target = address
@@ -377,27 +648,34 @@ class OwlLink(HttpLink):
                     "-o", "ServerAliveInterval=4", "-o", "ServerAliveCountMax=2",
                     "-p", str(port), "-l", ssh_user, "--", target]
         try:
+            self.stage = "SSH TCP 连接"
             if self.relay:
                 self.relay.wait_for_peer()
+            self.stage = "SSH 登录与设备身份核验"
             inspect = self._remote(
-                'hostname\nprintf "%s\\n" "$actual"\n'
+                OWL_CONFIG + 'hostname\nprintf "%s\\n" "$actual"\n'
                 'if [ -x "$root/uav.sh" ] && [ -s "$root/token" ]; then\n'
                 '    env -u OWL_TOKEN "$root/uav.sh" url\n'
                 '    python3 -c "import json,sys; cfg=json.load(open(sys.argv[1])); '
                 'print(cfg.get(\'min_takeoff_battery\', 0.3)); print(cfg.get(\'backend\', \'native\'))"'
-                ' "$root/sdk/deploy/owl/robot.json"\nfi\n',
+                ' "$cfg"\n    backend_options\nfi\n',
             ).splitlines()
             self.identity = inspect[1] or inspect[0]
             if len(inspect) < 3:
                 return
+            self.stage = "机上 SDK 配置读取"
             url = urlsplit(inspect[2])
             if len(inspect) > 3:
                 self.min_takeoff_battery = float(inspect[3])
             if len(inspect) > 4:
                 self.configured_backend = inspect[4]
+            if len(inspect) > 5:
+                self.backend_options = tuple(backend for backend in OWL_BACKENDS if backend in inspect[5].split())
             self.token = parse_qs(url.fragment).get("token", [""])[0]
             if not self.token or not url.port:
                 raise FleetError("远端 SDK 未提供有效的控制凭据")
+            self.remote_port = url.port
+            self.stage = "SSH 端口转发"
             self.port = local_port()
             self.tunnel = subprocess.Popen(
                 [*self.ssh[:-2], "-N", "-o", "ExitOnForwardFailure=yes",
@@ -407,6 +685,7 @@ class OwlLink(HttpLink):
             )
             wait_for_port(self.port, self.tunnel)
             self.installed = self.can_start = True
+            self.stage = "已连接"
         except (OSError, ValueError, FleetError):
             self.close()
             raise
@@ -420,9 +699,59 @@ class OwlLink(HttpLink):
     def switch_sdk(self, on):
         if not self.installed:
             raise FleetError("这台 OWL 尚未安装 SDK 或缺少本机 token")
-        self._remote(OWL_ROS + (OWL_START if on else OWL_STOP), timeout=38)
+        action = r"""
+configured="$(read_backend)"
+start_sdk "$configured"
+if [ "$configured" = ego_planner ] && ! verify_sdk "$configured"; then
+    stop_sdk
+    exit 26
+fi
+""" if on else "stop_sdk"
+        output = self._remote(OWL_CONFIG + OWL_ROS + OWL_SDK + f"\nlock_sdk -x\n{action}\nsdk_status\n",
+                              timeout=75 if on else 45)
+        self._read_backend_status(output.splitlines()[-3:])
+
+    def backend_status(self):
+        output = self._remote(OWL_CONFIG + "\nlock_sdk -s\nsdk_status\n", timeout=6).splitlines()
+        return self._read_backend_status(output)
+
+    def _read_backend_status(self, output):
+        if len(output) != 3 or output[0] not in OWL_BACKENDS or output[1] not in ("running", "stopped"):
+            raise FleetError("无法确认机上 SDK 后端和运行状态")
+        self.configured_backend = output[0]
+        self.backend_options = tuple(backend for backend in OWL_BACKENDS if backend in output[2].split())
+        return output[1] == "running"
+
+    def set_backend(self, backend, *, running):
+        if not self.installed or backend not in OWL_BACKENDS:
+            raise FleetError("机上 SDK 或目标后端不可用")
+        arguments = f"\ntarget={shlex.quote(backend)}\nexpected_running={int(running)}\n"
+        self._remote(OWL_CONFIG + OWL_ROS + OWL_SDK + arguments + OWL_SET_BACKEND, timeout=125)
+        self.configured_backend = backend
+
+    def hold_sdk(self):
+        """Keep SDK lifecycle operations locked out for a live mission."""
+        if not self.installed or self.sdk_lease is not None:
+            raise FleetError("任务无法保留机上 SDK")
+        script = self._remote_guard() + OWL_CONFIG + "\nlock_sdk -s\necho ready\nread -r unused\n"
+        lease = subprocess.Popen(
+            [*self.ssh, "bash -c " + shlex.quote(script)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+        )
+        self.sdk_lease = lease
+        handshake = []
+        reader = threading.Thread(target=lambda: handshake.append(lease.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(timeout=8)
+        if handshake != [b"ready\n"] or lease.poll() is not None:
+            raise FleetError("无法保留机上 SDK，请确认未在启停或切换后端")
 
     def close(self):
+        if self.sdk_lease:
+            self.sdk_lease.stdin.close()
+            finish_process(self.sdk_lease)
+            self.sdk_lease.stdout.close()
+            self.sdk_lease = None
         finish_process(self.tunnel)
         self.tunnel = None
         if self.relay:
@@ -431,6 +760,7 @@ class OwlLink(HttpLink):
             self.relay = None
         self.can_start = self.installed = False
         self.configured_backend = None
+        self.backend_options = ()
         super().close()
 
 

@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -70,6 +71,49 @@ def _directory(path: Path) -> Path:
 def _cloud(config: dict) -> CloudChat:
     token = require_env(config['token_env']) if config.get('token_env') else ''
     return CloudChat(config['base_url'], config['model'], token)
+
+
+def _fleet_specs(path: Path | None) -> dict:
+    from robot_sdk.fleet import DEFAULT_CONFIG, configuration, validated_specs
+
+    fleet = configuration(path or DEFAULT_CONFIG)
+    return validated_specs(fleet['devices'], fleet.get('protected_interfaces', ()))
+
+
+def _sdk_endpoint(raw: dict, fleet_specs: dict, connections: ExitStack, *,
+                  execute: bool = False) -> tuple[str, int, str]:
+    if 'host' in raw:
+        return raw['host'], int(raw.get('port', 8801)), require_env(raw['token_env'])
+
+    from robot_sdk.fleet_transport import FleetError, HttpLink, OwlLink
+
+    device = raw['id'].strip()
+    if 'port' in raw or 'token_env' in raw:
+        raise ValueError(f'{device}: port and token_env require a direct SDK host')
+    spec = fleet_specs.get(device)
+    if spec is None:
+        raise ValueError(f'{device}: device not found in the fleet inventory')
+    provider = spec.get('provider', 'owl')
+    if provider == 'owl':
+        link = OwlLink(spec)
+        connections.callback(link.close)
+        try:
+            link.open(associate=False)
+            if not link.installed:
+                raise FleetError('start the deployed SDK for this device in the fleet console first')
+            if execute:
+                link.hold_sdk()
+            if not link.is_running():
+                raise FleetError('start the deployed SDK for this device in the fleet console first')
+        except FleetError as exc:
+            raise FleetError(f'{device} · {exc}') from exc
+    elif provider == 'http':
+        link = HttpLink(spec)
+        connections.callback(link.close)
+        link.open()
+    else:
+        raise ValueError(f'{device}: unsupported fleet provider {provider}')
+    return link.host, link.port, link.token
 
 
 def _initial(agents: dict[str, EdgeAgent]) -> None:
@@ -135,6 +179,11 @@ async def _run_with_watch(agents: dict[str, EdgeAgent], coordinator: FleetCoordi
 
 
 async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]:
+    with ExitStack() as connections:
+        return await _run_mission(args, memory, connections)
+
+
+async def _run_mission(args: argparse.Namespace, memory: MissionMemory, connections: ExitStack) -> list[dict]:
     cfg = read_json(args.config)
     mission_config = cfg['mission'].copy()
     if args.instruction:
@@ -150,6 +199,7 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
         mission = replace(mission, target=label(args.target, 'target'))
     agents = {}
     models = {}
+    fleet_specs = _fleet_specs(args.fleet_config) if any('host' not in raw for raw in cfg['robots']) else {}
     for raw in cfg['robots']:
         profile = _profile(raw)
         if profile.id in agents:
@@ -162,7 +212,7 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
         if 'mission' in raw:
             objective = {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
             device_mission = parser.parse({**mission_config, **raw['mission'], **objective})
-        robot = SdkRobot(raw['host'], int(raw.get('port', 8801)), require_env(raw['token_env']),
+        robot = SdkRobot(*_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
                          include_free=instruction_mode and device_mission.require_observed_free,
                          include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth')
         initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
@@ -287,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                           help='filter viewpoints by observed occupancy frontiers before model selection')
     search = commands.add_parser('run', aliases=['search'], help='check or execute a mission through the robot SDK')
     search.add_argument('--config', type=Path, required=True)
+    search.add_argument('--fleet-config', type=Path, help='device inventory for robots without an explicit SDK host')
     search.add_argument('--target', help='override the visual target phrase')
     search.add_argument('--instruction', help='override the mission instruction')
     search.add_argument('--execute', action='store_true', help='send motion commands after preflight checks')

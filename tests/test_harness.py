@@ -3,18 +3,69 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
+from uav_agent.cli import _sdk_endpoint
 from uav_agent.cloud import FleetCoordinator, run_fleet
 from uav_agent.edge import EdgeAgent
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, PlanInbox, SearchMission
 from uav_agent.robot import RobotProfile, RobotSkills, SdkRobot, SkillError
 from uav_agent.simulation import FixtureModel, RoomRobot, sample_mission
+
+
+class MissionConnectionTests(unittest.TestCase):
+    def setUp(self):
+        from robot_sdk.fleet import validated_specs
+
+        self.specs = validated_specs([
+            {'id': 'OWL-01', 'host': '192.168.2.20', 'interface': 'Wi-Fi 5', 'ssid': 'owl-first'},
+            {'id': 'OWL-02', 'host': '192.168.2.20', 'interface': 'Wi-Fi 3', 'ssid': 'owl-second'},
+        ])
+
+    def test_fleet_id_selects_the_ssh_tunnel_and_closes_it_after_the_mission(self):
+        link = Mock(host='127.0.0.1', port=43210, token='fixture', installed=True)
+        link.is_running.return_value = True
+        with patch('robot_sdk.fleet_transport.OwlLink', return_value=link) as owl:
+            with ExitStack() as connections:
+                endpoint = _sdk_endpoint({'id': 'OWL-02'}, self.specs, connections)
+                self.assertEqual(endpoint, ('127.0.0.1', 43210, 'fixture'))
+                owl.assert_called_once_with(self.specs['OWL-02'])
+                link.open.assert_called_once_with(associate=False)
+                link.hold_sdk.assert_not_called()
+                link.close.assert_not_called()
+        link.close.assert_called_once_with()
+
+    def test_live_fleet_mission_blocks_sdk_lifecycle_changes_for_its_duration(self):
+        link = Mock(host='127.0.0.1', port=43210, token='fixture', installed=True)
+        link.is_running.return_value = True
+        with patch('robot_sdk.fleet_transport.OwlLink', return_value=link), ExitStack() as connections:
+            _sdk_endpoint({'id': 'OWL-01'}, self.specs, connections, execute=True)
+            link.hold_sdk.assert_called_once_with()
+            link.close.assert_not_called()
+        link.close.assert_called_once_with()
+
+    def test_fleet_tunnel_closes_when_the_sdk_is_not_running(self):
+        from robot_sdk.fleet_transport import FleetError
+
+        link = Mock(installed=True)
+        link.is_running.return_value = False
+        with patch('robot_sdk.fleet_transport.OwlLink', return_value=link):
+            with self.assertRaisesRegex(FleetError, 'OWL-01.*start the deployed SDK'):
+                with ExitStack() as connections:
+                    _sdk_endpoint({'id': 'OWL-01'}, self.specs, connections)
+        link.close.assert_called_once_with()
+
+    def test_explicit_sdk_host_keeps_existing_endpoint_and_credentials(self):
+        raw = {'id': 'other-robot', 'host': 'localhost', 'port': 8123, 'token_env': 'TEST_ROBOT_TOKEN'}
+        with patch.dict('os.environ', {'TEST_ROBOT_TOKEN': 'fixture'}), ExitStack() as connections:
+            self.assertEqual(_sdk_endpoint(raw, {}, connections), ('localhost', 8123, 'fixture'))
 
 
 class CameraPairingTests(unittest.TestCase):

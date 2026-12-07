@@ -57,6 +57,10 @@ button:disabled { cursor: default; }
 .toggle[aria-checked="true"] i { background: #d8ad55; border-color: #aa7d2d; }
 .toggle[aria-checked="true"] i::after { transform: translateX(14px); background: #fffcf3; }
 .toggle:disabled { opacity: .43; }
+.device-backend { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 5px 8px; margin-bottom: 8px; }
+.device-backend label { display: grid; gap: 4px; font-size: .8rem; }
+.backend-choice { margin-left: 0; max-width: none; min-height: 32px; width: 100%; }
+.backend-status { grid-column: 1 / -1; line-height: 1.45; }
 .device-status { line-height: 1.4; min-height: 17px; }
 .device-note { margin-top: 7px; color: var(--warning); overflow-wrap: anywhere; font-size: .79rem; line-height: 1.5; }
 .feeds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: 11px; overflow-x: auto; }

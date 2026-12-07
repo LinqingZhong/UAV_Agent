@@ -18,9 +18,6 @@
   "robots": [
     {
       "id": "OWL-02",
-      "host": "192.168.2.20",
-      "port": 8801,
-      "token_env": "OWL_TOKEN",
       "capabilities": ["camera", "gimbal", "map3d", "waypoint", "flight"],
       "allowed_backends": ["ego_planner"],
       "require_planner": true,
@@ -48,10 +45,7 @@
     "mission.exploration.clearance_m": "检查探索航点通道时使用的障碍净距，单位米。可省略，默认 0.32，范围 0.28–0.9。",
     "mission.exploration.require_observed_free": "可选 true 或 false，表示是否要求地图提供通道空闲证据。frontier 必须为 true；省略时，frontier 或未设 bounds 的任务默认 true。",
     "robots": "机器人配置数组。当前自然语言任务只使用一台。",
-    "robots[].id": "必填，机器人在任务和日志中的标识，最多 48 字符。",
-    "robots[].host": "必填，机器人 SDK 的 IP 地址或主机名。",
-    "robots[].port": "机器人 SDK 的 HTTP 端口。可省略，默认 8801。",
-    "robots[].token_env": "必填，保存机器人 SDK token 的环境变量名。填写变量名，例如 OWL_TOKEN。",
+    "robots[].id": "必填。使用机队连接时填写 fleet.json 中的设备 ID，用它找到对应网卡和热点。",
     "robots[].capabilities": "必填，按机器人实际能力填写。可选 waypoint、camera、gimbal、map3d、flight、velocity、teleop。搜索需要 waypoint 和 camera，地图探索也需要 map3d。",
     "robots[].allowed_backends": "允许 SDK 上报的控制后端列表。OWL 可用 ego_planner 或 native；示例要求 ego_planner。可省略，默认 [ego_planner]。",
     "robots[].require_planner": "是否要求规划器就绪。可选 true 或 false，默认 true。",

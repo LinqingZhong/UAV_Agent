@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .fleet_transport import DemoLink, FleetError, HttpLink, LOOPBACK, OwlLink, finite_list, interface_index
+from .fleet_transport import DemoLink, FleetError, HttpLink, LOOPBACK, OWL_BACKENDS, OwlLink, finite_list, interface_index
 from .mapping import FusionMap
 
 
@@ -28,7 +28,8 @@ FILES = {
 LINK_TYPES = {"owl": OwlLink, "demo": DemoLink, "http": HttpLink}
 PALETTE = ("#087d70", "#4660aa", "#a65d19", "#a34777", "#567426", "#7556a1")
 JOG_TIMEOUT = 0.6
-ACTIONS = {"connect", "sdk", "control", "jog", "release", "hover", "takeoff", "land", "land_smooth", "waypoint"}
+ACTIONS = {"connect", "sdk", "control", "set_backend", "jog", "release", "hover",
+           "takeoff", "land", "land_smooth", "waypoint"}
 LIFECYCLE = {"connect", "sdk", "control"}
 
 
@@ -54,6 +55,33 @@ def inventory(path):
     return configuration(path)["devices"]
 
 
+def validated_specs(specs, protected_interfaces=()):
+    devices = {}
+    endpoints = set()
+    interfaces = set()
+    protected = {name.strip().casefold() for name in protected_interfaces}
+    protected_indexes = None
+    for spec in specs:
+        name = spec["id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or name in devices:
+            raise FleetError(f"设备 ID 无效或重复 · {name}")
+        alias = spec.get("interface", "").strip().casefold()
+        index = spec.get("interface_index")
+        endpoint = (spec.get("host", "192.168.2.20"), spec.get("ssh_port", 22), alias or index)
+        if spec.get("provider", "owl") == "owl":
+            if not alias and index and protected_indexes is None:
+                protected_indexes = {interface_index(name, None) for name in protected_interfaces}
+            if alias in protected or (not alias and index and index in protected_indexes):
+                raise FleetError(f"设备 {name} 使用了保留的上网网卡")
+            if endpoint in endpoints or (endpoint[2] and endpoint[2] in interfaces):
+                raise FleetError(f"SSH 路由或网卡配置重复 · {name}")
+            endpoints.add(endpoint)
+            if endpoint[2]:
+                interfaces.add(endpoint[2])
+        devices[name] = spec
+    return devices
+
+
 class Device:
     def __init__(self, spec, color):
         self.spec = spec
@@ -72,41 +100,71 @@ class Device:
         self.state = None
         self.job = None
         self.note = ""
+        self.poll_error = ""
+        self.backend_pending = False
+        self.backend_poll = 0.0
 
     def _poll(self, *, force=False):
         if self.linked and self.link.transport_lost():
             self.link.close()
             self.linked = self.sdk = self.enabled = self.jogging = False
             self.state = self.job = None
-            self.note = "SSH 转发已断开，可重新连接设备"
+            self.poll_error = ""
+            if not self.backend_pending:
+                self.note = "SSH 转发已断开，可重新连接设备"
             return
+        if self.backend_pending:
+            now = time.monotonic()
+            if not self.linked or (not force and now - self.backend_poll < 2):
+                return
+            self.backend_poll = now
+            try:
+                self.sdk = self.link.backend_status()
+            except FleetError:
+                return
+            if not self.sdk:
+                self.backend_pending = False
+                self.poll_error = ""
+            force = True
         if not self.sdk or (not force and time.monotonic() - self.last_poll < 0.3):
             return
         self.last_poll = time.monotonic()
         try:
             data = self.link.request("/state", timeout=0.85)
-            self.state = data["state"]
+            state = data["state"]
+            if self.backend_pending and state.get("backend") not in OWL_BACKENDS:
+                raise FleetError("等待有效的后端遥测")
+            self.state = state
+            self.backend_pending = False
             if self.job and self.job.get("status") == "running":
                 self.job = self.link.request(f"/jobs/{self.job['id']}", timeout=0.65)
                 if self.job.get("status") == "error":
                     self.note = self.job.get("error", {}).get("message", "动作失败")
+            self.poll_error = ""
         except (FleetError, KeyError, TypeError) as exc:
             self.state = None
             self.enabled = self.jogging = False
-            self.note = str(exc)
+            self.poll_error = str(exc)
+
+    def capabilities(self):
+        if (self.state or {}).get("backend") == "captain":
+            return self.link.capabilities - {"velocity"}
+        return self.link.capabilities
 
     def view(self):
         with self.lock:
             self._poll()
             state = self.state or {}
             position = state.get("position")
+            capabilities = self.capabilities()
+            configured_backend = self.link.configured_backend if self.provider == "owl" else None
             return {
                 "id": self.id, "name": self.spec.get("name", self.id), "color": self.color,
                 "kind": self.kind, "provider": self.provider, "identity": self.link.identity,
                 "address": self.spec.get("ssid") or self.spec.get("host") or "本机",
                 "interface": self.spec.get("interface"), "linked": self.linked, "sdk": self.sdk,
-                "capabilities": sorted(self.link.capabilities), "axes": sorted(self.link.axes),
-                "controllable": bool(self.link.capabilities & {"velocity", "waypoint", "flight"}),
+                "capabilities": sorted(capabilities), "axes": sorted(self.link.axes),
+                "controllable": bool(capabilities & {"velocity", "waypoint", "flight"}),
                 "motion_ready": self.link.can_move(state), "can_start": self.link.can_start,
                 "enabled": self.enabled, "online": self.state is not None,
                 "position": position if finite_list(position, 3) else None, "map_pose": self.transform,
@@ -114,10 +172,15 @@ class Device:
                 "mode": state.get("mode"), "armed": state.get("armed") is True,
                 "airborne": state.get("airborne") is True, "landed_state": state.get("landed_state"),
                 "backend": state.get("backend"),
+                "configured_backend": configured_backend,
+                "backend_options": self.link.backend_options if self.provider == "owl" and self.link.can_start else (),
+                "backend_pending": self.backend_pending,
+                "planner_ready": ((state.get("planner") or {}).get("ready") is True
+                                  if state.get("backend") == "ego_planner" else None),
                 "battery": state.get("battery_fraction"), "localised": state.get("localisation_ok") is True,
                 "min_takeoff_battery": self.link.min_takeoff_battery,
                 "job": ({k: self.job.get(k) for k in ("op", "status", "error")} if self.job else None),
-                "note": self.note,
+                "note": self.poll_error or self.note,
             }
 
     def connect(self, on):
@@ -142,6 +205,8 @@ class Device:
             self.note = "已连接 SSH，机上尚无 SDK 或 token"
 
     def sdk_switch(self, on):
+        if self.backend_pending:
+            raise FleetError("切换结果待确认")
         if not self.linked or not self.link.can_start:
             raise FleetError("需要先建立可管理的设备连接")
         if on == self.sdk:
@@ -158,8 +223,37 @@ class Device:
         if on:
             self._poll(force=True)
 
+    def set_backend(self, backend, *, running):
+        if self.provider != "owl" or not self.linked or not self.link.can_start:
+            raise FleetError("需要先连接可管理的 OWL 设备")
+        if self.backend_pending:
+            raise FleetError("切换结果待确认")
+        if self.enabled or self.jogging:
+            raise FleetError("切换后端前请先锁定网页控制")
+        self._poll(force=True)
+        if not self.linked or (self.sdk and (self.state is None or not self.link.grounded(self.state))):
+            raise FleetError("切换后端前需要确认飞机在地面且未解锁")
+        if self.sdk != running:
+            raise FleetError("SDK 运行状态已变化，请确认后重试")
+        if self.job and self.job.get("status") == "running":
+            raise FleetError("上一项动作还在执行")
+        try:
+            self.link.set_backend(backend, running=running)
+        except FleetError:
+            self.state = self.job = None
+            self.backend_pending = True
+            self._poll(force=True)
+            raise
+        self.state = self.job = None
+        self._poll(force=True)
+        if running and (self.state or {}).get("backend") != backend:
+            self.backend_pending = True
+            raise FleetError("已应用后端配置，等待控制台确认遥测")
+
     def control(self, on):
         if on:
+            if self.backend_pending:
+                raise FleetError("切换结果待确认")
             self._poll(force=True)
             if (not self.link.capabilities & {"velocity", "waypoint", "flight"} or not self.linked
                     or not self.sdk or not (self.state or {}).get("localisation_ok")):
@@ -178,11 +272,15 @@ class Device:
             "takeoff": "flight", "land": "flight", "land_smooth": "flight",
             "jog": "velocity", "waypoint": "waypoint",
         }.get(action)
-        if capability and capability not in self.link.capabilities:
-            raise FleetError("此设备不支持该动作")
         if action in ("land", "land_smooth", "hover"):
+            if capability and capability not in self.capabilities():
+                raise FleetError("此设备不支持该动作")
             return
         self._poll()
+        if self.backend_pending:
+            raise FleetError("切换结果待确认")
+        if capability and capability not in self.capabilities():
+            raise FleetError("此设备或当前飞控后端不支持该动作")
         if not self.enabled or not (self.state or {}).get("localisation_ok"):
             raise FleetError("需要先解锁控制并确认定位正常")
         if self.job and self.job.get("status") == "running":
@@ -227,6 +325,9 @@ class Device:
         with self.lock:
             if action in LIFECYCLE:
                 return {"connect": self.connect, "sdk": self.sdk_switch, "control": self.control}[action](params)
+            if action == "set_backend":
+                backend, running = params
+                return self.set_backend(backend, running=running)
             if action == "release":
                 return self.release(params)
             self.check_motion(action)
@@ -280,29 +381,8 @@ class Device:
 
 class Fleet:
     def __init__(self, specs, protected_interfaces=(), mapping=None):
-        self.devices = {}
-        endpoints = set()
-        interfaces = set()
-        protected = {name.strip().casefold() for name in protected_interfaces}
-        protected_indexes = None
-        for spec in specs:
-            name = spec["id"]
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or name in self.devices:
-                raise FleetError(f"设备 ID 无效或重复 · {name}")
-            alias = spec.get("interface", "").strip().casefold()
-            index = spec.get("interface_index")
-            endpoint = (spec.get("host", "192.168.2.20"), spec.get("ssh_port", 22), alias or index)
-            if spec.get("provider", "owl") == "owl":
-                if not alias and index and protected_indexes is None:
-                    protected_indexes = {interface_index(name, None) for name in protected_interfaces}
-                if alias in protected or (not alias and index and index in protected_indexes):
-                    raise FleetError(f"设备 {name} 使用了保留的上网网卡")
-                if endpoint in endpoints or (endpoint[2] and endpoint[2] in interfaces):
-                    raise FleetError(f"SSH 路由或网卡配置重复 · {name}")
-                endpoints.add(endpoint)
-                if endpoint[2]:
-                    interfaces.add(endpoint[2])
-            self.devices[name] = Device(spec, PALETTE[len(self.devices) % len(PALETTE)])
+        self.devices = {name: Device(spec, PALETTE[index % len(PALETTE)])
+                        for index, (name, spec) in enumerate(validated_specs(specs, protected_interfaces).items())}
         self.pool = ThreadPoolExecutor(max_workers=max(4, len(self.devices) * 2))
         self.maps = FusionMap({device.id: device.transform for device in self.devices.values()}, mapping)
         self.map_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.devices))))
@@ -336,12 +416,19 @@ class Fleet:
             raise FleetError("需要动作以及设备 ID")
         if len(ids) != len(set(ids)) or any(i not in self.devices for i in ids):
             raise FleetError("设备 ID 未登记或重复")
-        if action in LIFECYCLE and len(ids) != 1:
+        if (action in LIFECYCLE or action == "set_backend") and len(ids) != 1:
             raise FleetError("此动作应指定一台设备")
         if action in LIFECYCLE:
             params = data.get("on")
             if type(params) is not bool:
                 raise FleetError("开关值需要为布尔值")
+        elif action == "set_backend":
+            backend, running = data.get("backend"), data.get("running")
+            if backend not in OWL_BACKENDS:
+                raise FleetError("无效的 OWL 后端")
+            if type(running) is not bool:
+                raise FleetError("需要确认机上 SDK 当前的运行状态")
+            params = backend, running
         elif action in ("jog", "release"):
             seq = data.get("seq")
             if type(seq) is not int or not 0 <= seq <= 2**53 - 1:
@@ -407,6 +494,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def configuration_changed(self):
+        path = self.server.config_path
+        if path is None:
+            return False
+        try:
+            return configuration(path) != self.server.loaded_config
+        except (OSError, ValueError):
+            return True
+
     def send(self, content, mime="application/json; charset=utf-8", status=200):
         if not isinstance(content, bytes):
             content = json.dumps(content, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -436,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
                 filename, mime = FILES[path]
                 return self.send((WEB / filename).read_bytes(), mime)
             if method == "GET" and path == "/api/fleet":
-                return self.send({"devices": fleet.state()})
+                return self.send({"devices": fleet.state(), "config_changed": self.configuration_changed()})
             if method == "GET" and path == "/api/maps":
                 return self.send(fleet.maps.view())
             if method == "GET" and path.startswith("/api/camera/"):
@@ -494,11 +590,12 @@ def main():
     operation.add_argument("--probe", metavar="ID", help="Check one configured link and report SDK status")
     operation.add_argument("--start-sdk", metavar="ID", help="Start the deployed SDK on one device")
     operation.add_argument("--stop-sdk", metavar="ID", help="Stop the SDK after ground and disarm checks")
-    parser.add_argument("--require-backend", choices=("ego_planner", "native"), help="Verify the backend with --start-sdk")
+    parser.add_argument("--require-backend", choices=OWL_BACKENDS, help="Verify the backend with --start-sdk")
     args = parser.parse_args()
     if args.require_backend and not args.start_sdk:
         parser.error("--require-backend requires --start-sdk")
-    config = {"devices": demo_inventory()} if args.demo else configuration(args.config)
+    config_path = None if args.demo else args.config.resolve()
+    config = configuration(config_path) if config_path else {"devices": demo_inventory()}
     fleet = Fleet(config["devices"], config.get("protected_interfaces", ()), config.get("mapping"))
     try:
         device_id = args.probe or args.start_sdk or args.stop_sdk
@@ -511,7 +608,11 @@ def main():
             return 0 if result["ok"] else 1
         with ThreadingHTTPServer((LOOPBACK, args.port), Handler) as server:
             server.fleet = fleet
+            server.config_path = config_path
+            server.loaded_config = config
             print(f"Fleet console: http://{LOOPBACK}:{server.server_port}/multi.html", flush=True)
+            if config_path:
+                print(f"Fleet config: {config_path}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass

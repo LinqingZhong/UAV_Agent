@@ -57,11 +57,14 @@ SDK 先用观测位姿恢复世界目标，再读取当前位姿计算剩余位�
 
 ```powershell
 cd D:\UAV_agent\robot
-python -m robot_sdk.fleet --port 8770
+python -m robot_sdk.fleet --config fleet.json --port 8770
 ```
 
 保持 PowerShell 窗口运行，在本机浏览器打开 [无人集群控制台](http://127.0.0.1:8770/multi.html)。
 后端在本机读取 `fleet.json`，并通过 SSH 读取各台 OWL 自己的 SDK 凭据。
+服务在启动时加载设备清单。修改网卡绑定等配置后，设备列表上方会提示重启。结束当次操作后，在原 PowerShell 窗口按 `Ctrl+C`，重新运行同一条命令并刷新原网页。
+
+OWL 设备卡片的「飞控后端」显示运行值和机上保存值，可选择 Native、EGO Planner 或 Captain。飞机落地锁桨、网页控制已锁定且任务结束后，点击「应用」。SDK 正在运行时会提示重启确认，SDK 已停止时保存至下次启动。Captain 使用厂商控制节点，可使用起降、悬停和航点，直接速度控件会禁用。未安装 EGO 后端的旧版 SDK 会在设备卡片显示版本提示。
 
 1. 打开要测试的无人机。单机联调时，只打开目标机，并使用下文清单中绑定的 Wi-Fi 网卡。
 2. 在左侧选中目标设备，依次打开「连接」和「机上 SDK」。如果 SDK 已在运行，连接后该开关会自动显示为开启。画面和遥测上线后即可检查相机和地图。
@@ -98,8 +101,7 @@ python -m robot_sdk.fleet --demo --port 8771
   登录。`profile` 缺省时使用与 SSID 同名的配置文件。`ssh_host_key` 用于匹配
   `known_hosts` 中该设备的记录。两个独立网卡可以分别连接同一 IPv4 地址的 OWL，
   每条 SSH 通道按网卡绑定并核对机上 SSID。
-- `protected_interfaces` 保留上网网卡。当前内置 `Wi-Fi` 连接 BHI-free，
-  `OWL-01` 走 UGREEN 的 `Wi-Fi 4`（2.4 GHz），`OWL-02` 走 Realtek 的 `Wi-Fi 3`（5 GHz）。
+- `protected_interfaces` 保留上网网卡。`OWL-01` 和 `OWL-02` 的无线网卡绑定以 [fleet.json](fleet.json) 为准。
 - 其他机器人使用 `provider: "http"` 时，填写可达的 `host`、`sdk_port` 和本机环境变量名
   `token_env`。外部 SDK 启停由该机器人的管理程序负责。接入有专用启动方式的设备时，
   可在 `fleet_transport.py` 实现适配器并在 `fleet.py` 注册新的 provider。
