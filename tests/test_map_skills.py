@@ -2,21 +2,26 @@ import asyncio
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
+from robot_sdk.fleet import agent_profile_paths
 from robot_sdk.survey_map import SavedMap
 from robot_sdk.survey_registration import Registrar, apply
 
+from uav_agent.cli import read_json
 from uav_agent.exploration import ExplorationMap
 from uav_agent.instruction_agent import InstructionAgent
 from uav_agent.map_skills import MapSkillError, MapSkills
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, InstructionMission, MissionFrame, PlanInbox
 from uav_agent.models import InternVL, object_name
-from uav_agent.robot import RobotProfile, RobotSkills, RobotUnavailable
-from uav_agent.simulation import FixtureModel, RoomRobot
+from uav_agent.robot import RobotProfile, RobotSkills, RobotUnavailable, SkillError
+from uav_agent.simulation import DOORWAY, FixtureModel, RoomRobot
+from uav_agent.web_mission import WebProfile, prepare
 
 
 def reference():
@@ -34,8 +39,8 @@ def reference():
 
 
 class ScanRobot(RoomRobot):
-    def __init__(self, mission):
-        super().__init__(mission, step_s=0.001)
+    def __init__(self, mission, *, scene=None):
+        super().__init__(mission, step_s=0.001, scene=scene)
         self.session = 'a' * 32
         self.epoch = 1
         self.stamp = 1.0
@@ -236,6 +241,67 @@ class MapSkillsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.directory / 'new-room.uavmap').is_file())
         self.assertEqual(result['cleanup'], 'grounded')
         self.assertIsNone(self.maps._task)
+
+
+class FrontierSurveyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_console_profiles_survey_and_save_with_frontier(self):
+        root = Path(__file__).resolve().parents[1]
+        inventory = root / 'robot' / 'fleet.json'
+        instruction = '开始建图，然后巡视三个视点，然后保存地图为 corridor，最后返回起点并降落。'
+        model = FixtureModel()
+        model.compile_instruction = InternVL('unused').compile_instruction
+        model.warm_up = AsyncMock()
+        model.describe = AsyncMock(return_value='The room and doorway are visible.')
+        models = {}
+        paths = agent_profile_paths(inventory, read_json(inventory), [])
+        with patch('uav_agent.web_mission.InternVL', return_value=model):
+            profiles = [WebProfile(path, models) for path in paths]
+        self.assertEqual({profile.device for profile in profiles}, {'OWL-01', 'OWL-02'})
+
+        for profile in profiles:
+            with self.subTest(device=profile.device), tempfile.TemporaryDirectory() as folder:
+                directory = Path(folder)
+                with closing(MissionMemory(directory / 'run')) as memory:
+                    agent = profile.agent(('127.0.0.1', 1, 'fixture'), 'run', instruction, memory)
+                    self.assertEqual(agent.mission.exploration_strategy, 'frontier')
+                    self.assertTrue(agent.skills.robot.include_free)
+                    self.assertEqual(agent.skills.maps.directory, root / 'maps' / 'survey')
+
+                    robot = ScanRobot(agent.mission, scene=DOORWAY)
+                    agent.skills.robot = robot
+                    agent.skills.maps.robot = robot
+                    agent.skills.maps.directory = directory
+                    agent.skills.profile = replace(
+                        agent.skills.profile, allowed_backends=frozenset({'room_sim'})
+                    )
+
+                    occupied_map = {'status': 'ready', 'frame_id': 'world', 'occupied': []}
+                    with patch.object(robot, 'local_map', return_value=occupied_map):
+                        with self.assertRaisesRegex(SkillError, 'needs current observed free space'):
+                            await prepare(agent)
+                    self.assertFalse(agent.skills.motion_attempted)
+
+                    await prepare(agent)
+                    self.assertEqual(agent.steps[1].count, 3)
+                    result = await asyncio.wait_for(agent.run(initialized=True), 15)
+                    self.assertEqual(result['status'], 'completed', result)
+                    self.assertEqual(
+                        [step['skill'] for step in result['results']],
+                        ['start_mapping', 'survey', 'save_map', 'return_home', 'land'],
+                    )
+                    self.assertEqual(len(result['results'][1]['views']), 3)
+                    events = memory.context(profile.device, 1000)['recent']
+                    self.assertTrue(
+                        any(
+                            item['event'] == 'view_selected'
+                            and item['data'].get('frontier_unknown_cells', 0) > 0
+                            for item in events
+                        )
+                    )
+                    saved = SavedMap.decode((directory / 'corridor.uavmap').read_bytes())
+                    self.assertEqual(saved.source, profile.device)
+                    self.assertEqual(robot.position, robot.home)
+                    self.assertEqual(result['cleanup'], 'grounded')
 
 
 class MapInstructionTests(unittest.TestCase):
