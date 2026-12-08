@@ -16,6 +16,12 @@ ACTION_CLAUSE = re.compile(
     r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|向|左转|右转|转向|返回|降落|起飞|悬停|拍照|观察|报告|找)',
     re.IGNORECASE,
 )
+TAKEOFF_WITH_HOLD = re.compile(
+    r'^((?:请\s*)?(?:先\s*)?起飞'
+    r'(?:\s*(?:到|至)?\s*(?:离地|高度(?:为)?)?\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:厘米|米|cm|m))?)'
+    r'\s*(?:后\s*)?(?:再\s*)?((?:悬停|等待).*)$',
+    re.IGNORECASE,
+)
 VIEW_COUNT = re.compile(
     r'\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:different\s+)?view(?:point)?s?\b|([一二三四五六七八九十两\d]+)\s*个?\s*(?:视点|视角|角度)',
     re.I,
@@ -69,6 +75,9 @@ def instruction_clauses(instruction: str) -> list[str]:
     for part in ACTION_CLAUSE.split(instruction):
         part = part.strip(' ,，.。')
         if not part:
+            continue
+        if match := TAKEOFF_WITH_HOLD.fullmatch(part):
+            clauses.extend(match.groups())
             continue
         if clauses and re.match(r'拍(?:照|到|摄|下)', part) and photography_subject(clauses[-1]) is None:
             combined = f'{clauses[-1]}，{part}'

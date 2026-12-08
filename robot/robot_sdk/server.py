@@ -34,11 +34,14 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .operator_control import API_VERSION as OPERATOR_API_VERSION
+from .operator_control import OperatorControl
 from .owl import CameraError, ControlError, OwlRobot, SafetyError
 from .teleop import Teleop
 
@@ -112,43 +115,72 @@ class Job:
         }
 
 
-class _NullLock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-
 class Service:
     def __init__(self, robot: OwlRobot, token: str = '', teleop_cfg: Optional[Dict[str, Any]] = None):
         self.robot, self.token = robot, token
         self.jobs: Dict[str, Job] = {}
         self.motion_lock = threading.Lock()  # one blocking motion at a time
         self.teleop = Teleop(robot, self.motion_lock, **(teleop_cfg or {}))
+        self.operator = OperatorControl(self)
         self.t_start = time.time()
 
-    def submit(self, op: str, params: Dict[str, Any]) -> Job:
-        if op not in OPS:
-            raise ControlError(f'unknown op {op!r}; allowed {sorted(OPS)}')
-        if op in ('hover', 'land', 'land_smooth'):
-            self.teleop.stop(f'operator {op}')  # never fight a held key while landing
-        job = Job(op, params)
-        if op not in ('hover', 'land') and self.motion_lock.locked():
-            raise ControlError(f'{op}: another motion is running (hover/land to interrupt)')
-        self.jobs[job.id] = job
-        threading.Thread(target=self._run, args=(job,), daemon=True, name=f'job-{job.op}').start()
-        return job
+    @contextmanager
+    def admit_motion(self, owner):
+        with self.operator.lock:
+            self.operator.authorize(owner)
+            yield
 
-    def _run(self, job: Job) -> None:
-        with self.motion_lock if job.op not in ('hover', 'land') else _NullLock():
+    def submit(self, op: str, params: Dict[str, Any], owner=None) -> Job:
+        with self.admit_motion(owner):
+            if op not in OPS:
+                raise ControlError(f'unknown op {op!r}; allowed {sorted(OPS)}')
+            if owner and op in ('land', 'land_smooth'):
+                state = self.robot.state()
+                if state.get('armed') is True and state.get('mode') != 'OFFBOARD':
+                    raise SafetyError('aircraft has left OFFBOARD; Agent landing is not authorized')
+            if op in ('hover', 'land', 'land_smooth'):
+                self.teleop.stop(f'operator {op}')
+            job = Job(op, params)
+            locked = op not in ('hover', 'land')
+            if locked and not self.motion_lock.acquire(blocking=False):
+                raise ControlError(f'{op}: another motion is running (hover/land to interrupt)')
+            self.jobs[job.id] = job
+            if owner and op in ('land', 'land_smooth'):
+                self.operator.landing_job = job
             try:
+                threading.Thread(
+                    target=self._run, args=(job, owner, locked), daemon=True, name=f'job-{job.op}'
+                ).start()
+            except RuntimeError:
+                if locked:
+                    self.motion_lock.release()
+                self.jobs.pop(job.id, None)
+                if self.operator.landing_job is job:
+                    self.operator.landing_job = None
+                raise
+            return job
+
+    def _run(self, job: Job, owner, locked: bool) -> None:
+        try:
+            if owner:
+                with self.operator.lock:
+                    self.operator.authorize(owner)
+            if owner and job.op == 'takeoff':
+                job.result = self.robot.takeoff(
+                    height_m=_opt(job.params, 'height_m', float),
+                    timeout_s=float(job.params.get('timeout_s', 40.0)),
+                    cancelled=self.operator.takeoff_cancel,
+                )
+            else:
                 job.result = OPS[job.op](self.robot, job.params)
-                job.status = 'done'
-            except (ControlError, SafetyError, CameraError, KeyError, ValueError, TypeError) as exc:
-                job.status = 'error'
-                job.error = {'message': str(exc), 'type': type(exc).__name__}
-        job.t1 = time.time()
+            job.status = 'done'
+        except Exception as exc:
+            job.status = 'error'
+            job.error = {'message': str(exc), 'type': type(exc).__name__}
+        finally:
+            job.t1 = time.time()
+            if locked:
+                self.motion_lock.release()
 
     def wait(self, job: Job, timeout_s: float) -> Dict[str, Any]:
         deadline = time.monotonic() + timeout_s
@@ -212,6 +244,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': False, 'error': 'unauthorized'}, HTTPStatus.UNAUTHORIZED)
             return
         body: Dict[str, Any] = {}
+        owner = self.headers.get('X-Agent-Run')
         if method == 'POST':
             n = int(self.headers.get('Content-Length') or 0)
             if n > 256 * 1024:
@@ -224,7 +257,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
         try:
             if method == 'GET' and path == '/health':
-                return self._json(self.svc.robot.health())
+                health = self.svc.robot.health()
+                return self._json({**health, 'operator_api': OPERATOR_API_VERSION})
+            if method == 'POST' and path == '/operator':
+                return self._json(self.svc.operator.request(owner, body.get('action')))
             if method == 'GET' and path == '/state':
                 return self._json(
                     {
@@ -244,7 +280,9 @@ class Handler(BaseHTTPRequestHandler):
                 keys = body.get('keys')
                 if not isinstance(keys, list):
                     raise ControlError('body must be {"keys": [...]}')
-                return self._json({'ok': True, 'teleop': self.svc.teleop.update(keys)})
+                with self.svc.admit_motion(owner):
+                    status = self.svc.teleop.update(keys)
+                return self._json({'ok': True, 'teleop': status})
             if method == 'GET' and path == '/camera':
                 depth = query.get('depth', ['0'])[0] in ('1', 'true')
                 aligned = query.get('range', ['0'])[0] == '1'
@@ -273,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(j)
             if method == 'POST' and path == '/command':
                 op, params = body.get('op'), dict(body.get('params') or {})
-                job = self.svc.submit(op, params)
+                job = self.svc.submit(op, params, owner)
                 wait = float(query.get('wait', [body.get('wait', 0)])[0] or 0)
                 if wait:
                     j = self.svc.wait(job, float(wait))
@@ -299,36 +337,41 @@ class Handler(BaseHTTPRequestHandler):
                     if type(body['turn_only']) is not bool:
                         raise ControlError('turn_only must be a boolean')
                     observation['turn_only'] = body['turn_only']
-                if getattr(self.svc.robot, 'backend', None) == 'ego_planner' and self.svc.teleop.active:
-                    if 'map_context' in observation:
-                        raise SafetyError('release keyboard controls before submitting a map goal')
-                    self.svc.teleop.stop('planner goal')
-                goal = self.svc.robot.set_goal(
-                    float(body['x']),
-                    float(body['y']),
-                    _opt(body, 'z', float),
-                    _opt(body, 'yaw', float),
-                    **observation,
-                )
+                with self.svc.admit_motion(owner):
+                    if getattr(self.svc.robot, 'backend', None) == 'ego_planner' and self.svc.teleop.active:
+                        if 'map_context' in observation:
+                            raise SafetyError('release keyboard controls before submitting a map goal')
+                        self.svc.teleop.stop('planner goal')
+                    goal = self.svc.robot.set_goal(
+                        float(body['x']),
+                        float(body['y']),
+                        _opt(body, 'z', float),
+                        _opt(body, 'yaw', float),
+                        **observation,
+                    )
                 return self._json({'ok': True, 'goal': goal}, HTTPStatus.ACCEPTED)
             if method == 'POST' and path == '/goal/stop':
-                if 'expected_goal_id' in body:
-                    if not isinstance(body['expected_goal_id'], str) or not body['expected_goal_id']:
-                        raise ControlError('expected_goal_id must be a goal identifier')
-                    return self._json(self.svc.robot.stop_navigation(body['expected_goal_id']))
-                return self._json(self.svc.robot.hover())
+                with self.svc.admit_motion(owner):
+                    if 'expected_goal_id' in body:
+                        if not isinstance(body['expected_goal_id'], str) or not body['expected_goal_id']:
+                            raise ControlError('expected_goal_id must be a goal identifier')
+                        result = self.svc.robot.stop_navigation(body['expected_goal_id'])
+                    else:
+                        result = self.svc.robot.hover()
+                return self._json(result)
             if method == 'POST' and path == '/velocity':
                 # non-blocking: {"vx","vy","vz","yaw_rate","frame","timeout_s"}; stop with POST /goal/stop
-                if self.svc.teleop.active:
-                    self.svc.teleop.stop('velocity mode')
-                r = self.svc.robot.set_velocity(
-                    float(body['vx']),
-                    float(body['vy']),
-                    float(body.get('vz', 0.0)),
-                    yaw_rate=float(body.get('yaw_rate', 0.0)),
-                    frame=body.get('frame', 'body'),
-                    timeout_s=_opt(body, 'timeout_s', float),
-                )
+                with self.svc.admit_motion(owner):
+                    if self.svc.teleop.active:
+                        self.svc.teleop.stop('velocity mode')
+                    r = self.svc.robot.set_velocity(
+                        float(body['vx']),
+                        float(body['vy']),
+                        float(body.get('vz', 0.0)),
+                        yaw_rate=float(body.get('yaw_rate', 0.0)),
+                        frame=body.get('frame', 'body'),
+                        timeout_s=_opt(body, 'timeout_s', float),
+                    )
                 return self._json(dict(r, velocity=self.svc.robot.velocity_status()), HTTPStatus.ACCEPTED)
             if method == 'GET' and path == '/velocity':
                 return self._json({'velocity': self.svc.robot.velocity_status()})

@@ -600,7 +600,21 @@ class NativeControl:
         return {'ok': True, 'mode': 'POSCTL', 'changed': True}
 
     # ------------------------------------------------------------------ flight commands
-    def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:
+    def takeoff(
+        self, height_m: Optional[float] = None, timeout_s: float = 40.0, *, cancelled=None
+    ) -> Dict[str, Any]:
+        def check_cancelled():
+            if cancelled is not None and cancelled.is_set():
+                raise ControlError('takeoff interrupted by operator')
+
+        try:
+            return self._climb_from_ground(height_m, timeout_s, check_cancelled)
+        finally:
+            with self._lock:
+                self._takeoff_climb = False
+
+    def _climb_from_ground(self, height_m, timeout_s, check_cancelled):
+        check_cancelled()
         self._guard('takeoff', self.min_takeoff_battery)
         s0 = self.tele.snapshot()
         if s0['armed']:
@@ -608,6 +622,7 @@ class NativeControl:
         height_m = self.hover_height_m if height_m is None else float(height_m)
         self._ground_z = s0['position'][2]
         with self._lock:
+            check_cancelled()
             self._landing = False
             self._goal = None
             self._z_trim = 0.0
@@ -619,12 +634,14 @@ class NativeControl:
         # warm the stream, then OFFBOARD, then arm (TJK software_takeoff.prepare order)
         deadline = time.monotonic() + 5.0
         while not self._warm():
+            check_cancelled()
             if time.monotonic() > deadline:
                 raise ControlError(
                     'setpoint stream did not warm up (no subscriber on /mavros/setpoint_raw/local?)'
                 )
             time.sleep(0.05)
         foreign = self._foreign_stream_during(1.0)
+        check_cancelled()
         if foreign > 0:
             self.hover()
             raise SafetyError(
@@ -632,17 +649,22 @@ class NativeControl:
             )
         self._set_mode('OFFBOARD')
         time.sleep(0.3)
+        check_cancelled()
         try:
             self._arm(True)
         except ControlError:
             self._set_mode('POSCTL')
             raise
+        self._wait(lambda q: q['armed'], 3.0, 'arming telemetry', abort_if_localisation_lost=False)
         # climb: the reference leads the measured height by <= TAKEOFF_LEAD_M at TAKEOFF_SPEED
         z0, target_z = s0['position'][2], s0['position'][2] + height_m
         progress_z, progress_t = z0, time.monotonic()
         deadline = time.monotonic() + min(timeout_s, 30.0)
         while True:
+            check_cancelled()
             s = self.tele.snapshot()
+            if s['mode'] != 'OFFBOARD' or not s['armed']:
+                raise ControlError('takeoff interrupted by a flight mode or arming change')
             if not s['localisation_ok']:
                 self.hover()
                 raise SafetyError(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)}), holding')
@@ -654,6 +676,7 @@ class NativeControl:
                     f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s'
                 )
             with self._lock:
+                check_cancelled()
                 h = self._hold
                 h['z'] = min(target_z, h['z'] + TAKEOFF_SPEED_MPS * 0.05, s['position'][2] + TAKEOFF_LEAD_M)
             settled = (
@@ -669,8 +692,8 @@ class NativeControl:
                 self.hover()
                 raise ControlError(f'timeout ({min(timeout_s, 30.0):.0f}s) waiting for takeoff')
             time.sleep(0.05)
-        self._takeoff_climb = False
         with self._lock:
+            check_cancelled()
             if self._hold is not None:
                 self._hold['yaw'] = s['heading']
             self._z_lock = target_z  # a later hover()/deadman keeps the take-off height, not "wherever

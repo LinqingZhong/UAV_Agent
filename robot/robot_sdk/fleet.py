@@ -35,6 +35,9 @@ FILES = {
     '/multi.html': ('multi.html', 'text/html; charset=utf-8'),
     '/multi.css': ('multi.css', 'text/css; charset=utf-8'),
     '/multi.js': ('multi.js', 'text/javascript; charset=utf-8'),
+    '/agent.html': ('agent.html', 'text/html; charset=utf-8'),
+    '/agent.css': ('agent.css', 'text/css; charset=utf-8'),
+    '/agent.js': ('agent.js', 'text/javascript; charset=utf-8'),
     '/map3d.js': ('map3d.js', 'text/javascript; charset=utf-8'),
     '/survey.js': ('survey.js', 'text/javascript; charset=utf-8'),
 }
@@ -88,6 +91,7 @@ class Device:
         self.last_poll = 0.0
         self.state = None
         self.job = None
+        self.agent_run = None
         self.note = ''
         self.poll_error = ''
         self.backend_pending = False
@@ -190,6 +194,7 @@ class Device:
                 'min_takeoff_battery': self.link.min_takeoff_battery,
                 'job': ({k: self.job.get(k) for k in ('op', 'status', 'error')} if self.job else None),
                 'note': self.poll_error or self.note,
+                'agent_busy': self.agent_run is not None,
             }
 
     def connect(self, on):
@@ -279,6 +284,8 @@ class Device:
         self.jogging = False
 
     def check_motion(self, action):
+        if self.agent_run:
+            raise FleetError('Agent 任务占用设备，请在 Agent 页面中止或降落')
         if not self.linked or not self.sdk:
             raise FleetError('SDK 未连接')
         capability = {
@@ -347,6 +354,8 @@ class Device:
 
     def act(self, action, params):
         with self.lock:
+            if self.agent_run and not (action == 'connect' and params is True):
+                raise FleetError('Agent 任务占用设备，请在 Agent 页面中止或降落')
             if action in LIFECYCLE:
                 return {'connect': self.connect, 'sdk': self.sdk_switch, 'control': self.control}[action](
                     params
@@ -606,6 +615,22 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if method == 'GET' and path == '/api/maps':
                 return self.send(fleet.maps.view())
+            if path == '/api/agent' or path.startswith('/api/agent/'):
+                service = self.server.agent
+                if service is None:
+                    if method == 'GET' and path == '/api/agent':
+                        return self.send({'devices': [], 'sessions': [], 'active': None})
+                    return self.send({'error': '启动控制台时请指定 --agent-profile'}, status=503)
+                body = {}
+                if method == 'POST':
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 16384 or self.headers.get_content_type() != 'application/json':
+                        raise FleetError('请求必须是 JSON')
+                    body = json.loads(self.rfile.read(size))
+                    if not isinstance(body, dict):
+                        raise FleetError('请求必须是 JSON 对象')
+                result = service.api(method, path, url.query, body)
+                return self.send(result, 'image/jpeg') if isinstance(result, bytes) else self.send(result)
             if path.startswith('/api/survey') and self.survey_api(
                 method, path, parse_qs(url.query), fleet.survey
             ):
@@ -687,8 +712,9 @@ class ConsoleServer(ThreadingHTTPServer):
     # SO_REUSEADDR on Windows also permits duplicate listeners on the same address.
     allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
 
-    def __init__(self, port, fleet, config_path, config):
+    def __init__(self, port, fleet, config_path, config, *, agent=None):
         self.fleet = fleet
+        self.agent = agent
         self.config_path = config_path
         self.loaded_config = config
         # Keep static pages tied to the routes loaded by this process. Reading live
@@ -738,11 +764,41 @@ def sdk_cli(fleet, device_id, *, start=None, require_backend=None):
     return result, state
 
 
+def agent_profile_paths(config_path, config, overrides):
+    if overrides or config_path is None:
+        return overrides
+    profiles = config.get('agent_profiles', [])
+    if not isinstance(profiles, list) or any(
+        not isinstance(path, str) or not path.strip() for path in profiles
+    ):
+        raise ValueError('agent_profiles 必须是档案文件路径列表')
+    return [(config_path.parent / path).resolve() for path in profiles]
+
+
+def start_agent_console(fleet, profiles):
+    from importlib.util import find_spec
+
+    repo = Path(__file__).resolve().parents[2]
+    source = repo / 'src'
+    if find_spec('uav_agent') is None and (source / 'uav_agent' / '__init__.py').is_file():
+        sys.path.insert(0, str(source))
+    from .agent_console import AgentConsole
+
+    return AgentConsole(fleet, profiles, repo / 'outputs' / 'agent_console')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--demo', action='store_true', help='Two local simulators, no real SDK or SSH')
+    parser.add_argument(
+        '--agent-profile',
+        type=Path,
+        action='append',
+        default=[],
+        help='override configured OWL Harness profiles',
+    )
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--probe', metavar='ID', help='Check one configured link and report SDK status')
     operation.add_argument('--start-sdk', metavar='ID', help='Start the deployed SDK on one device')
@@ -751,6 +807,8 @@ def main():
     args = parser.parse_args()
     if args.require_backend and not args.start_sdk:
         parser.error('--require-backend requires --start-sdk')
+    if args.agent_profile and (args.demo or args.probe or args.start_sdk or args.stop_sdk):
+        parser.error('--agent-profile requires the live fleet console')
     config_path = None if args.demo else resolve_config_path(args.config)
     try:
         config = configuration(config_path) if config_path else {'devices': demo_inventory()}
@@ -767,6 +825,7 @@ def main():
         )
     except FleetError as exc:
         parser.error(str(exc))
+    agent = None
     try:
         device_id = args.probe or args.start_sdk or args.stop_sdk
         if device_id:
@@ -777,18 +836,24 @@ def main():
             print(json.dumps({'result': result, 'device': device}, ensure_ascii=False))
             return 0 if result['ok'] else 1
         try:
-            server = ConsoleServer(args.port, fleet, config_path, config)
-        except OSError as exc:
+            with ConsoleServer(args.port, fleet, config_path, config) as server:
+                profiles = agent_profile_paths(config_path, config, args.agent_profile)
+                if profiles:
+                    agent = server.agent = start_agent_console(fleet, profiles)
+                print(f'Fleet console: http://{LOOPBACK}:{server.server_port}/multi.html', flush=True)
+                if config_path:
+                    print(f'Fleet config: {config_path}', flush=True)
+                if agent is not None:
+                    print(f'Fleet Agent: http://{LOOPBACK}:{server.server_port}/agent.html', flush=True)
+                server.serve_forever()
+        except (OSError, ImportError, KeyError, ValueError, TypeError) as exc:
             print(f'控制台启动失败 · {exc}', file=sys.stderr)
             return 1
-        with server:
-            print(f'Fleet console: http://{LOOPBACK}:{server.server_port}/multi.html', flush=True)
-            if config_path:
-                print(f'Fleet config: {config_path}', flush=True)
-            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if agent is not None:
+            agent.close()
         fleet.close()
     return 0
 

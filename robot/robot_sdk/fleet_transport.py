@@ -893,12 +893,15 @@ fi
         if handshake != [b'ready\n'] or lease.poll() is not None:
             raise FleetError('无法保留机上 SDK，请确认未在启停或切换后端')
 
-    def close(self):
+    def release_sdk(self):
         if self.sdk_lease:
             self.sdk_lease.stdin.close()
             finish_process(self.sdk_lease)
             self.sdk_lease.stdout.close()
             self.sdk_lease = None
+
+    def close(self):
+        self.release_sdk()
         finish_process(self.tunnel)
         self.tunnel = None
         if self.relay:

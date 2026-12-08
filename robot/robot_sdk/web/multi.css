@@ -89,6 +89,7 @@ select { margin-left: 3px; max-width: 104px; }
 .button.primary { background: #edce82; border-color: #c9a75d; color: #473213; }
 .button.primary:hover:not(:disabled) { background: #e5bc59; }
 .button.hold { border-color: #bca26d; color: #634619; }
+.agent-nav { display: inline-flex; align-items: center; color: var(--text); text-decoration: none; }
 .button.stop { border-color: #d3a39a; color: #7f3931; background: #f8e5de; }
 .button.stop:hover:not(:disabled) { background: #f1d3c9; }
 .controls { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(160px, 1fr); }

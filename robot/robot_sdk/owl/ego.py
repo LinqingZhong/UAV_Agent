@@ -609,12 +609,12 @@ class EgoControl(NativeControl):
             request = self._request or self._last_request
             return request.status() if request else None
 
-    def takeoff(self, height_m=None, timeout_s=40.0):
+    def takeoff(self, height_m=None, timeout_s=40.0, *, cancelled=None):
         if not self.planner_status()['ready'] or not self._goal_pub.get_num_connections():
             raise SafetyError(
                 'EGO takeoff requires live planning, fresh odometry and a fresh world-aligned cloud'
             )
-        return dict(super().takeoff(height_m, timeout_s), backend='ego_planner')
+        return dict(super().takeoff(height_m, timeout_s, cancelled=cancelled), backend='ego_planner')
 
     def hover(self):
         with self._lock:

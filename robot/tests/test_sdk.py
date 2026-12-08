@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -670,6 +671,49 @@ class NativeBackendTest(unittest.TestCase):
         s = self.robot.state()
         self.assertEqual(s['mode'], 'OFFBOARD')
         self.assertTrue(s['airborne'])
+
+    def test_operator_cancel_before_arming_leaves_the_aircraft_on_the_ground(self):
+        cancelled = threading.Event()
+
+        def finish_warmup(_duration):
+            cancelled.set()
+            return 0
+
+        with (
+            patch.object(self.robot.ctrl, '_warm', return_value=True),
+            patch.object(self.robot.ctrl, '_foreign_stream_during', side_effect=finish_warmup),
+            self.assertRaisesRegex(ControlError, 'interrupted'),
+        ):
+            self.robot.takeoff(1.0, timeout_s=15, cancelled=cancelled)
+        self.assertFalse(self.robot.state()['armed'])
+        self.assertFalse(any(name.endswith('/arming') for name, _ in self.spy.service_calls))
+
+    def test_operator_cancel_during_climb_does_not_continue_to_the_original_height(self):
+        cancelled = threading.Event()
+        self.addCleanup(cancelled.set)
+        errors = []
+
+        def takeoff():
+            try:
+                self.robot.takeoff(1.5, timeout_s=15, cancelled=cancelled)
+            except ControlError as exc:
+                errors.append(str(exc))
+
+        worker = threading.Thread(target=takeoff, daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 10
+        while self.robot.state()['position'][2] < 0.45 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        height = self.robot.state()['position'][2]
+        cancelled.set()
+        self.robot.hover()
+        worker.join(2)
+        self.assertGreaterEqual(height, 0.45)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, ['takeoff interrupted by operator'])
+        self.assertTrue(self.robot.state()['armed'])
+        time.sleep(0.3)
+        self.assertLess(self.robot.state()['position'][2], 0.85)
 
     def test_stream_ran_before_offboard_and_is_world_to_map(self):
         self.robot.takeoff(1.0, timeout_s=15)

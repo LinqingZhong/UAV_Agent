@@ -1,0 +1,406 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  configured: [], sessions: [], devices: new Map(), turns: new Map(), active: null,
+  selected: null, session: null, camera: null, pending: false, connected: false,
+  request: null, refreshing: false, commandPending: false, deviceFingerprint: null,
+};
+
+const phases = {
+  preflight: '预检中', running: '执行中', stopping: '正在中止', landing: '降落中',
+  holding: '已悬停', unverified: '状态未确认', cancelled: '已中止', interrupted: '已中断',
+  blocked: '任务受阻', clarification: '需要补充信息', completed: '已完成',
+  found: '已找到目标', not_found: '未找到目标', inconclusive: '结果待确认',
+};
+const eventNames = {
+  web_preflight_started: '开始预检', web_instruction_resolved: '解析指令',
+  web_plan: '生成技能计划', web_preflight_passed: '预检通过', web_blocked: '预检或执行失败',
+  mission_started: '任务开始', instruction_planned: '使用已生成的计划',
+  instruction_step: '技能结果', takeoff_started: '下发起飞', takeoff_completed: '起飞完成',
+  waypoint_submitted: '下发航点', waypoint_arrived: '到达航点', view_selected: '选择视点',
+  observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
+  mission_blocked: '任务受阻', assignment_superseded: '撤销任务分配',
+  mission_finished: '任务收尾', cleanup_failed: '收尾状态未确认',
+  web_preflight_cancelled: '预检已中止', web_operator_requested: '人工控制请求',
+  web_operator_holding: '已确认悬停', web_operator_grounded: '已确认落地与锁桨',
+};
+const skillNames = {
+  takeoff: '起飞', land: '降落', wait: '悬停等待', move: '移动或转向', find: '寻找目标',
+  photograph_object: '拍照', inspect: '查看画面', survey: '巡检', return_home: '返航',
+  status: '读取状态', load_map: '加载地图', start_mapping: '开始建图', save_map: '保存地图',
+};
+
+function element(tag, className, content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content) node.textContent = content;
+  return node;
+}
+
+async function api(path, body) {
+  const options = { cache: 'no-store', signal: AbortSignal.timeout(4000) };
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || '控制台请求失败');
+  return result;
+}
+
+function notify(message = '', id = 'notice') {
+  $(id).textContent = message;
+  $(id).hidden = !message;
+}
+
+function deviceSummary(device) {
+  if (!device || !device.online) return '设备离线';
+  const battery = Number.isFinite(device.battery) ? Math.round(device.battery * 100) + '%' : '未知';
+  const location = device.localised ? '定位可用' : '定位未就绪';
+  const planner = device.planner_ready ? 'EGO 就绪' : 'EGO 未就绪';
+  const flight = device.airborne ? '空中' : device.landed_state === 1
+    ? (device.armed ? '地面已解锁' : '地面锁桨') : '落地状态未知';
+  return [battery, location, planner, flight].join(' · ');
+}
+
+function renderSessions() {
+  const container = $('sessions');
+  const content = state.sessions.map((session) => {
+    const button = element('button', 'agent-history-item');
+    button.type = 'button';
+    button.dataset.session = session.id;
+    if (session.id === state.selected) button.setAttribute('aria-current', 'true');
+    button.append(element('span', '', session.title), element('span', 'muted', session.devices.join(' · ')));
+    return button;
+  });
+  container.replaceChildren(...content);
+  $('history-empty').hidden = content.length > 0;
+}
+
+function updateComposer() {
+  const selectedId = $('run-device').value;
+  const device = state.devices.get(selectedId);
+  const unavailable = !state.connected || !state.session || state.pending;
+  $('new-session').disabled = !state.connected || !state.configured.length;
+  $('instruction').disabled = unavailable;
+  $('run-device').disabled = unavailable;
+  $('submit-run').disabled = unavailable || !device?.online || Boolean(state.active)
+    || !state.configured.includes(selectedId) || !$('instruction').value.trim();
+  $('composer-help').textContent = state.active
+    ? state.active.device + ' · ' + (phases[state.active.status] || state.active.status)
+    : selectedId && !device?.online ? '请在集群控制台连接设备并启动机上 SDK。' : '真机通过预检后自动执行。';
+}
+
+function renderOperator() {
+  const active = state.active;
+  const status = active
+    ? active.device + ' · ' + (phases[active.status] || active.status)
+      + (active.error ? ' · ' + active.error : '')
+    : '暂无执行中的任务';
+  if ($('operator-status').textContent !== status) $('operator-status').textContent = status;
+  const disabled = !active || state.commandPending;
+  $('stop-run').disabled = disabled || !['preflight', 'running', 'unverified'].includes(active.status)
+    || active.intent === 'land';
+  $('land-run').disabled = disabled || active.status === 'landing'
+    || (!active.acquired && active.status !== 'preflight');
+}
+
+function renderDevices() {
+  const devices = state.session?.devices || [];
+  if (!devices.includes(state.camera)) state.camera = devices[0] || null;
+  const cards = devices.map((id) => [id, deviceSummary(state.devices.get(id))]);
+  const fingerprint = JSON.stringify([cards, state.camera, state.active?.device]);
+  if (fingerprint !== state.deviceFingerprint) {
+    state.deviceFingerprint = fingerprint;
+    const content = cards.map(([id, summary]) => {
+      const button = element('button', 'panel agent-device');
+      button.type = 'button';
+      button.dataset.camera = id;
+      button.setAttribute('aria-pressed', String(id === state.camera));
+      const title = element('span', 'agent-device-header');
+      title.append(element('strong', '', id));
+      if (state.active?.device === id) title.append(element('span', 'pill', '任务设备'));
+      button.append(title, element('span', 'muted', summary));
+      return button;
+    });
+    $('devices').replaceChildren(...content);
+    $('devices-empty').hidden = content.length > 0;
+  }
+  $('camera-panel').hidden = !state.camera;
+  $('camera-label').textContent = state.camera || '';
+  const image = $('camera');
+  if (state.devices.get(state.camera)?.online) {
+    if (image.dataset.device !== state.camera) {
+      image.hidden = true;
+      $('camera-placeholder').hidden = false;
+    }
+    image.dataset.device = state.camera;
+    image.src = '/api/camera/' + encodeURIComponent(state.camera) + '?t=' + Date.now();
+  } else {
+    image.removeAttribute('src');
+    image.hidden = true;
+    $('camera-placeholder').hidden = false;
+  }
+}
+
+function renderSession(session) {
+  state.session = session;
+  $('session-title').textContent = session.title;
+  $('session-devices').textContent = session.devices.join(' · ');
+  $('session-devices').hidden = false;
+  $('welcome').hidden = session.runs.length > 0;
+  $('welcome-message').textContent = '输入自然语言指令，在时间线上查看预检与实际执行。';
+  const select = $('run-device');
+  if (select.dataset.session !== session.id) {
+    const placeholder = new Option('请选择', '');
+    select.replaceChildren(placeholder, ...session.devices.map((id) => new Option(id, id)));
+    if (session.devices.length === 1) select.value = session.devices[0];
+    select.dataset.session = session.id;
+  }
+  const viewport = $('transcript');
+  const follow = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
+  for (const run of session.runs) {
+    let turn = state.turns.get(run.id);
+    if (!turn) {
+      const article = element('article', 'agent-turn');
+      const reply = element('div', 'agent-reply');
+      const header = element('div', 'agent-reply-header');
+      const status = element('span', 'pill');
+      header.append(element('strong', '', 'Agent'), element('span', 'muted', run.device), status);
+      const resolved = element('p', 'agent-resolved muted');
+      const error = element('p', 'agent-error');
+      const details = element('details', 'agent-chain');
+      const description = element('summary', '', '查看调用链');
+      const events = element('div', 'agent-events');
+      details.append(description, events);
+      details.open = ['preflight', 'running'].includes(run.status);
+      reply.append(header, resolved, error, details);
+      article.append(element('p', 'agent-user-message', run.instruction), reply);
+      $('messages').append(article);
+      turn = { status, resolved, error, events, description, after: 0, pending: false, loadedStatus: null };
+      state.turns.set(run.id, turn);
+      details.addEventListener('toggle', () => {
+        if (details.open && turn.loadedStatus !== run.status) loadEvents(run, turn);
+      });
+    }
+    turn.status.textContent = phases[run.status] || run.status;
+    turn.resolved.hidden = !run.resolved || run.resolved === run.instruction;
+    turn.resolved.textContent = turn.resolved.hidden ? '' : '已解析为 ' + run.resolved;
+    turn.error.hidden = !run.error;
+    turn.error.textContent = run.error || '';
+    if (run.id === state.active?.id || turn.loadedStatus !== run.status) loadEvents(run, turn);
+  }
+  if (follow) viewport.scrollTop = viewport.scrollHeight;
+}
+
+function appendEvent(run, turn, event) {
+  const details = element('details', 'agent-event');
+  const summary = element('summary');
+  let name = eventNames[event.event] || event.event;
+  if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
+  summary.append(
+    element('span', 'agent-event-title', name),
+    element('span', 'muted', event.device + ' · ' + new Date(event.timestamp * 1000).toLocaleTimeString()),
+  );
+  const payload = element('pre', '', JSON.stringify(event.data, null, 2));
+  details.append(summary);
+  const hashes = new Set([event.data.image, ...(Array.isArray(event.data.evidence)
+    ? event.data.evidence.map((item) => item?.image) : [])]);
+  for (const hash of hashes) {
+    if (!/^[a-f0-9]{64}$/.test(hash || '')) continue;
+    const image = element('img', 'agent-evidence');
+    image.loading = 'lazy';
+    image.alt = '任务取证画面';
+    image.src = '/api/agent/runs/' + run.id + '/images/' + hash;
+    details.append(image);
+  }
+  details.append(payload);
+  turn.events.append(details);
+  turn.after = event.seq;
+}
+
+async function loadEvents(run, turn) {
+  if (turn.pending) return;
+  turn.pending = true;
+  try {
+    const result = await api('/api/agent/runs/' + run.id + '/events?after=' + turn.after);
+    if (state.turns.get(run.id) !== turn) return;
+    for (const event of result.events) appendEvent(run, turn, event);
+    turn.description.textContent = '查看调用链' + (turn.after ? ' · ' + turn.after + ' 条' : '');
+    if (result.events.length < 100) turn.loadedStatus = run.status;
+  } catch (error) {
+    turn.description.textContent = '调用链暂不可用 · ' + error.message;
+  } finally {
+    turn.pending = false;
+  }
+}
+
+async function refresh() {
+  if (state.refreshing) return;
+  state.refreshing = true;
+  try {
+    const [root, fleet] = await Promise.all([api('/api/agent'), api('/api/fleet')]);
+    const changed = JSON.stringify(root.sessions) !== JSON.stringify(state.sessions);
+    state.sessions = root.sessions;
+    state.configured = root.devices;
+    state.active = root.active;
+    state.devices = new Map(fleet.devices.map((device) => [device.id, device]));
+    state.connected = true;
+    if (!state.selected && state.sessions.length) selectSession(root.active?.session_id || state.sessions[0].id);
+    else if (changed) renderSessions();
+    if (state.selected) {
+      const sessionId = state.selected;
+      const session = await api('/api/agent/sessions/' + sessionId);
+      if (sessionId === state.selected) renderSession(session);
+    } else if (!state.configured.length) {
+      $('welcome-message').textContent = '启动集群控制台时使用 --agent-profile 配置 OWL 任务。';
+    }
+  } catch (error) {
+    state.connected = false;
+    notify(error.message);
+  } finally {
+    $('connection-dot').classList.toggle('online', state.connected);
+    $('connection-state').textContent = state.connected ? '控制台在线' : '连接中断';
+    renderDevices();
+    renderOperator();
+    updateComposer();
+    state.refreshing = false;
+  }
+}
+
+function selectSession(id) {
+  if (state.selected === id) return;
+  state.selected = id;
+  state.session = null;
+  state.turns = new Map();
+  state.request = null;
+  $('messages').replaceChildren();
+  $('welcome').hidden = false;
+  $('session-title').textContent = state.sessions.find((session) => session.id === id)?.title || '新会话';
+  $('session-devices').hidden = true;
+  $('instruction').value = '';
+  notify();
+  renderSessions();
+  updateComposer();
+  refresh();
+}
+
+$('sessions').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-session]');
+  if (button) selectSession(button.dataset.session);
+});
+$('devices').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-camera]');
+  if (button) {
+    state.camera = button.dataset.camera;
+    renderDevices();
+  }
+});
+$('camera').addEventListener('load', () => {
+  $('camera').hidden = false;
+  $('camera-placeholder').hidden = true;
+});
+$('camera').addEventListener('error', () => {
+  $('camera').hidden = true;
+  $('camera-placeholder').hidden = false;
+});
+$('new-session').addEventListener('click', () => {
+  const choices = state.configured.map((id) => {
+    const label = element('label');
+    const input = element('input');
+    input.type = 'checkbox';
+    input.value = id;
+    input.checked = state.configured.length === 1;
+    label.append(input, document.createTextNode(id));
+    return label;
+  });
+  const legend = $('new-devices').querySelector('legend');
+  $('new-devices').replaceChildren(legend, ...choices);
+  notify('', 'new-error');
+  $('new-dialog').showModal();
+});
+$('cancel-new').addEventListener('click', () => $('new-dialog').close());
+$('new-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('create-session');
+  button.disabled = true;
+  try {
+    const devices = Array.from($('new-devices').querySelectorAll('input:checked'), (input) => input.value);
+    const session = await api('/api/agent/sessions', { devices });
+    state.sessions.unshift(session);
+    $('new-dialog').close();
+    selectSession(session.id);
+  } catch (error) {
+    notify(error.message, 'new-error');
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$('instruction').addEventListener('input', updateComposer);
+$('run-device').addEventListener('change', () => {
+  if ($('run-device').value) state.camera = $('run-device').value;
+  renderDevices();
+  updateComposer();
+});
+$('instruction').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.isComposing && (event.ctrlKey || event.metaKey)
+      && !$('submit-run').disabled) {
+    event.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+$('composer').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if ($('submit-run').disabled) return;
+  const sessionId = state.selected;
+  const instruction = $('instruction').value.trim();
+  const device = $('run-device').value;
+  if (state.request?.instruction !== instruction || state.request?.device !== device) {
+    state.request = { instruction, device, request_id: crypto.randomUUID() };
+  }
+  state.pending = true;
+  updateComposer();
+  notify();
+  try {
+    state.active = await api('/api/agent/sessions/' + sessionId + '/runs', state.request);
+    if (state.selected === sessionId) {
+      $('instruction').value = '';
+      state.request = null;
+    }
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    state.pending = false;
+    updateComposer();
+    renderOperator();
+    refresh();
+  }
+});
+
+async function operator(action) {
+  if (!state.active || state.commandPending) return;
+  state.commandPending = true;
+  renderOperator();
+  try {
+    state.active = await api('/api/agent/runs/' + state.active.id + '/' + action, {});
+    notify();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    state.commandPending = false;
+    renderOperator();
+    refresh();
+  }
+}
+$('stop-run').addEventListener('click', () => operator('stop'));
+$('land-run').addEventListener('click', () => operator('land'));
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, 1100);
+}
+poll();

@@ -199,7 +199,11 @@ class OwlRobot:
         return self.map_feed.read_scan(self.namespace)
 
     # ------------------------------------------------------------------ motion (delegates)
-    def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:
+    def takeoff(
+        self, height_m: Optional[float] = None, timeout_s: float = 40.0, *, cancelled=None
+    ) -> Dict[str, Any]:
+        if cancelled is not None:
+            return self.ctrl.takeoff(height_m, timeout_s, cancelled=cancelled)
         return self.ctrl.takeoff(height_m, timeout_s)
 
     def hover(self) -> Dict[str, Any]:

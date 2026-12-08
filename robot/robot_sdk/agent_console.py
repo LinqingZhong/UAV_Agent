@@ -1,0 +1,417 @@
+"""Run one live Harness mission at a time from the local fleet console."""
+
+import asyncio
+import json
+import re
+import sqlite3
+import threading
+from contextlib import suppress
+from dataclasses import asdict
+from urllib.parse import parse_qs
+
+from .agent_history import AgentHistory
+from .client import RobotClient, RobotClientError
+from .fleet_transport import FleetError
+from .operator_control import API_VERSION, OperatorControl
+
+MULTI = re.compile(
+    r'多(?:台|架|机)|双机|[两二三四五六七八九十2-9](?:台|架)(?:飞机|无人机)?|'
+    r'所有(?:飞机|无人机)|全体(?:飞机|无人机)|编队|\b(?:all|both|multiple) (?:drones|aircraft)\b',
+    re.I,
+)
+REFERENCE = re.compile(
+    r'刚才(?:那个|那件|那棵|那瓶|的)?(?:目标|对象|东西)|'
+    r'上一(?:个|次)(?:的)?(?:目标|对象)|\b(?:it|that object|the previous target)\b|它',
+    re.I,
+)
+PHOTO_REFERENCE = re.compile(r'给\s*([^，,。；;\n]+?)\s*拍(?:个|一?[张幅])?(?:照片|照)')
+RECOVERY = {'stopping', 'landing', 'holding', 'unverified'}
+
+
+class Clarification(ValueError):
+    pass
+
+
+def resolve_instruction(instruction, subjects, device_id, devices):
+    mentioned = {
+        device
+        for device in devices
+        if re.search(rf'(?<![\w-]){re.escape(device)}(?![\w-])', instruction, re.I | re.ASCII)
+    }
+    if len(mentioned) > 1 or MULTI.search(instruction):
+        raise Clarification('当前执行器每次运行一台无人机。请选择单台设备并提交该机的指令。')
+    if mentioned and device_id not in mentioned:
+        raise Clarification('指令中的无人机与所选执行设备不一致。')
+    if not REFERENCE.search(instruction):
+        return instruction
+    if len(subjects) != 1:
+        choices = '、'.join(subjects)
+        raise Clarification(f'请在指令中写明目标。{f"最近的目标有 {choices}。" if choices else ""}')
+    if re.search(r'[，,。；;\n]', subjects[0]):
+        raise Clarification('请在本条指令中明确写出目标名称。')
+    resolved = REFERENCE.sub(lambda _: subjects[0], instruction)
+    return PHOTO_REFERENCE.sub(lambda match: f'拍摄{match[1]}', resolved)
+
+
+class AgentConsole:
+    def __init__(self, fleet, paths, root, *, load_profile=None, client_factory=RobotClient):
+        if load_profile is None:
+            from uav_agent.web_mission import WebProfile
+
+            load_profile = WebProfile
+        self.fleet = fleet
+        self.profiles = {}
+        models = {}
+        for path in paths:
+            profile = load_profile(path, models)
+            device = fleet.devices.get(profile.device)
+            if device is None or device.provider != 'owl' or profile.device in self.profiles:
+                raise ValueError(f'{profile.device} 必须是设备清单中的 OWL，且只能配置一次')
+            self.profiles[profile.device] = profile
+        self.client_factory = client_factory
+        self.history = AgentHistory(root)
+        self.lock = threading.RLock()
+        self.worker = None
+        self.sent = None
+        self.unknown = threading.Event()
+        self.stop_requested = threading.Event()
+        self.wake = threading.Event()
+        self.closing = threading.Event()
+        active = self.history.active()
+        if active and active['device'] in fleet.devices:
+            fleet.devices[active['device']].agent_run = active['id']
+        self.monitor = threading.Thread(target=self._monitor, daemon=True, name='agent-recovery')
+        self.monitor.start()
+
+    def view(self):
+        with self.lock:
+            return {
+                'devices': sorted(self.profiles),
+                'sessions': self.history.sessions(),
+                'active': self.history.active(),
+            }
+
+    def create(self, devices):
+        if (
+            not isinstance(devices, list)
+            or not devices
+            or any(not isinstance(device, str) or device not in self.profiles for device in devices)
+            or len(set(devices)) != len(devices)
+        ):
+            raise ValueError('请选择一台或多台已配置的 OWL')
+        with self.lock:
+            return self.history.create_session(devices)
+
+    def session(self, session_id):
+        with self.lock:
+            return {**self.history.session(session_id), 'runs': self.history.runs(session_id)}
+
+    def submit(self, session_id, device_id, instruction, request_id):
+        if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 1600:
+            raise ValueError('请输入 1–1600 字符的指令')
+        if not isinstance(request_id, str) or not re.fullmatch('[0-9a-f-]{32,36}', request_id):
+            raise ValueError('无效的请求编号')
+        with self.lock:
+            session = self.history.session(session_id)
+            if (
+                not isinstance(device_id, str)
+                or device_id not in session['devices']
+                or device_id not in self.profiles
+            ):
+                raise ValueError('请先选择本次任务的执行设备')
+            existing = self.history.existing(session_id, request_id)
+            if existing:
+                if existing['device'] != device_id or existing['instruction'] != instruction.strip():
+                    raise ValueError('请求编号已用于另一条指令')
+                return existing
+            if self.closing.is_set() or self.history.active() or (self.worker and self.worker.is_alive()):
+                raise ValueError('当前任务尚未结束或仍未确认落地')
+            run = self.history.add_run(session_id, request_id, device_id, instruction.strip())
+            self.sent = None
+            self.unknown.clear()
+            self.stop_requested.clear()
+            self.worker = threading.Thread(target=self._run, args=(run,), daemon=True, name='agent-mission')
+            self.worker.start()
+            return run
+
+    def interrupt(self, run_id, intent):
+        if intent not in ('stop', 'land'):
+            raise ValueError('未知的任务控制请求')
+        with self.lock:
+            run = self.history.run(run_id)
+            if run != self.history.active():
+                return run
+            if run['intent'] == 'land' or (run['intent'] == 'stop' and intent == 'stop'):
+                if run['status'] == 'unverified':
+                    self.sent = None
+                    self.wake.set()
+                return run
+            self.history.update(run_id, intent=intent, status='landing' if intent == 'land' else 'stopping')
+            self.stop_requested.set()
+            self.wake.set()
+            return self.history.run(run_id)
+
+    def _endpoint(self, run, *, reserve=False):
+        device = self.fleet.devices[run['device']]
+        with device.lock:
+            device._poll(force=True)
+            if not device.linked or not device.sdk or not device.state:
+                raise FleetError('SDK 未连接，请在集群控制台检查设备')
+            if reserve:
+                if (
+                    device.agent_run not in (None, run['id'])
+                    or device.jogging
+                    or (device.job or {}).get('status') == 'running'
+                ):
+                    raise FleetError('设备正在执行其他动作')
+                device.agent_run = run['id']
+                if device.link.sdk_lease is None:
+                    device.link.hold_sdk()
+            return (device.link.host, device.link.port, device.link.token), device.link.min_takeoff_battery
+
+    def _client(self, run):
+        endpoint, _ = self._endpoint(run)
+        client = self.client_factory(endpoint[0], endpoint[1], token=endpoint[2], timeout_s=2)
+        client.agent_run = run['id']
+        return client
+
+    def _release_local(self, run):
+        device = self.fleet.devices.get(run['device'])
+        if device is not None:
+            with device.lock:
+                if device.agent_run == run['id']:
+                    device.link.release_sdk()
+                    device.agent_run = None
+
+    def _update(self, run_id, **fields):
+        with self.lock:
+            self.history.update(run_id, **fields)
+
+    def _updated_run(self, run_id):
+        with self.lock:
+            return self.history.run(run_id)
+
+    def _check_state(self, state, minimum):
+        battery = state.get('battery_fraction')
+        if not OperatorControl.grounded(state):
+            raise ValueError('任务须从落地、锁桨的状态开始')
+        if state.get('backend') != 'ego_planner' or (state.get('planner') or {}).get('ready') is not True:
+            raise ValueError('EGO Planner 未就绪')
+        if state.get('localisation_ok') is not True:
+            raise ValueError('定位不可用')
+        if not isinstance(battery, (int, float)) or not minimum <= battery <= 1:
+            raise ValueError(f'无法确认电量达到起飞门槛 {minimum:.0%}')
+
+    async def _execute(self, run, instruction, memory):
+        from uav_agent.web_mission import prepare
+
+        run_id, device_id = run['id'], run['device']
+        endpoint, sdk_minimum = self._endpoint(run, reserve=True)
+        profile = self.profiles[device_id]
+        agent = profile.agent(endpoint, run_id, instruction, memory)
+        client = agent.skills.robot.client
+        client.agent_interrupted = lambda: self.stop_requested.is_set() or self.unknown.is_set()
+        minimum = max(profile.profile.min_battery, sdk_minimum if sdk_minimum is not None else 0.30)
+        try:
+            health = await asyncio.to_thread(client.health)
+            if health.get('operator_api') != API_VERSION:
+                raise ValueError('机上 SDK 版本过旧，请更新到支持 Agent 中止的版本')
+            state = await asyncio.to_thread(client.state)
+            self._check_state(state, minimum)
+            await prepare(agent)
+            memory.record(device_id, 1, 'web_plan', steps=[asdict(step) for step in agent.steps])
+            fresh = await asyncio.to_thread(client.state)
+            self._check_state(fresh, minimum)
+            context_keys = ('localization_session', 'odom_epoch', 'odom_frame')
+            if any(state.get(key) != fresh.get(key) for key in context_keys):
+                raise ValueError('定位会话在预检期间变化，请重新发送指令')
+            subjects = list(
+                dict.fromkeys(
+                    step.text for step in agent.steps if step.skill in ('find', 'photograph_object')
+                )
+            )
+            with self.lock:
+                if self.history.run(run_id)['intent']:
+                    return 'cancelled', None
+                # Persist the attempt before contacting the SDK so a restart can reconcile it.
+                self.history.update(run_id, acquired=1, subjects=json.dumps(subjects) if subjects else None)
+            try:
+                await asyncio.to_thread(client.operator, 'acquire')
+            except RobotClientError as exc:
+                if exc.status == 400:
+                    self._update(run_id, acquired=0)
+                raise
+            with self.lock:
+                if self.history.run(run_id)['intent']:
+                    return 'cancelled', None
+                self.history.update(run_id, status='running')
+            memory.record(device_id, 1, 'web_preflight_passed')
+            task = asyncio.create_task(agent.run(initialized=True))
+            try:
+                while not task.done():
+                    await asyncio.wait((task,), timeout=0.15)
+                    if not task.done() and (self._updated_run(run_id)['intent'] or self.unknown.is_set()):
+                        agent.operator_interrupted = True
+                        task.cancel()
+                        break
+                with suppress(asyncio.CancelledError):
+                    report = await task
+                    return report['status'], report.get('error')
+                return 'cancelled', None
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await agent.skills.close_maps()
+
+    def _run(self, run):
+        from uav_agent.memory import MissionMemory
+
+        run_id, device = run['id'], run['device']
+        memory = None
+        result, error = 'blocked', None
+        try:
+            memory = MissionMemory(self.history.directory(run_id))
+            memory.record(device, 0, 'web_preflight_started')
+            with self.lock:
+                subjects = self.history.latest_subjects(run['session_id'])
+            instruction = resolve_instruction(run['instruction'], subjects, device, self.fleet.devices)
+            self._update(run_id, resolved=instruction)
+            memory.record(device, 0, 'web_instruction_resolved', instruction=instruction)
+            if self._updated_run(run_id)['intent']:
+                result = 'cancelled'
+            else:
+                result, error = asyncio.run(self._execute(run, instruction, memory))
+        except Clarification as exc:
+            result, error = 'clarification', str(exc)
+        except Exception as exc:
+            error = str(exc)[:400]
+        finally:
+            try:
+                if memory:
+                    if error:
+                        memory.record(device, 0, 'web_blocked', error=error)
+                    if result == 'cancelled' and not self._updated_run(run_id)['acquired']:
+                        memory.record(device, 0, 'web_preflight_cancelled')
+                    memory.close()
+            finally:
+                self._finish_run(run_id, result, error)
+
+    def _finish_run(self, run_id, result, error):
+        latest = self._updated_run(run_id)
+        if not latest['acquired']:
+            try:
+                self._release_local(latest)
+            finally:
+                with self.lock:
+                    stopped = self.history.run(run_id)['intent']
+                    self.history.update(run_id, status='cancelled' if stopped else result, error=error)
+            return
+        if latest['intent'] or latest['status'] == 'unverified':
+            self.wake.set()
+            return
+        try:
+            client = self._client(latest)
+            if not OperatorControl.grounded(client.state()):
+                raise ValueError('任务结束，落地及锁桨状态未确认')
+            client.operator('release')
+            self._release_local(latest)
+            self._update(run_id, acquired=0, status=result, error=error)
+        except (FleetError, RobotClientError, OSError, ValueError) as exc:
+            with self.lock:
+                if not self.history.run(run_id)['intent']:
+                    self.history.update(run_id, status='unverified', error=error or str(exc))
+            self.wake.set()
+
+    def _monitor(self):
+        while not self.closing.is_set():
+            self.wake.wait(0.5)
+            self.wake.clear()
+            with self.lock:
+                run = self.history.active()
+                executing = self.worker and self.worker.is_alive()
+            if not run or not run['acquired'] or (run['status'] not in RECOVERY and not run['intent']):
+                continue
+            try:
+                self._reconcile(run, executing)
+            except (FleetError, RobotClientError, OSError, ValueError, KeyError) as exc:
+                self.unknown.set()
+                self._update(run['id'], status='unverified', error=f'状态未确认 · {exc}')
+
+    def _reconcile(self, run, executing):
+        client = self._client(run)
+        request = (run['id'], run['intent'])
+        if run['intent'] and request != self.sent:
+            remote = client.operator(run['intent'])
+            self.sent = request
+            self._operator_event(run, 'web_operator_requested', action=run['intent'])
+        else:
+            remote = client.operator('status')
+        phase = remote['phase']
+        state = client.state()
+        if phase in ('stopping', 'landing'):
+            self._update(run['id'], status=phase, error=None)
+        elif OperatorControl.grounded(state) and not executing:
+            client.operator('release')
+            self._release_local(run)
+            self._update(
+                run['id'], status='cancelled' if run['intent'] else 'interrupted', acquired=0, error=None
+            )
+            self._operator_event(run, 'web_operator_grounded', grounded=True, armed=False)
+        elif phase == 'holding' and state.get('mode') == 'OFFBOARD' and state.get('localisation_ok') is True:
+            self._update(run['id'], status='holding', error=None)
+            if run['status'] != 'holding':
+                self._operator_event(run, 'web_operator_holding')
+        elif phase == 'unverified' or not executing:
+            self._update(
+                run['id'], status='unverified', error=remote.get('error') or '状态未确认，请检查真机遥测'
+            )
+
+    def _operator_event(self, run, kind, **data):
+        with suppress(sqlite3.Error):
+            self.history.append_event(run, kind, **data)
+
+    def api(self, method, path, query, body):
+        parts = path.strip('/').split('/')[2:]
+        if method == 'GET' and not parts:
+            return self.view()
+        if method == 'POST' and parts == ['sessions']:
+            return self.create(body.get('devices'))
+        if len(parts) == 2 and parts[0] == 'sessions' and method == 'GET':
+            return self.session(parts[1])
+        if len(parts) == 3 and parts[0] == 'sessions' and parts[2] == 'runs' and method == 'POST':
+            return self.submit(parts[1], body.get('device'), body.get('instruction'), body.get('request_id'))
+        if len(parts) >= 3 and parts[0] == 'runs':
+            with self.lock:
+                run = self.history.run(parts[1])
+            if method == 'POST' and len(parts) == 3 and parts[2] in ('stop', 'land'):
+                return self.interrupt(run['id'], parts[2])
+            if method == 'GET' and parts[2:] == ['events']:
+                after = int(parse_qs(query).get('after', ['0'])[0])
+                if not 0 <= after <= (1 << 63) - 1:
+                    raise ValueError('无效的事件序号')
+                return {'events': self.history.events(run['id'], after), 'run': run}
+            if method == 'GET' and len(parts) == 4 and parts[2] == 'images':
+                return self.history.image(run['id'], parts[3])
+        raise ValueError('找不到 Agent 接口')
+
+    def close(self):
+        # An existing operator landing continues on the aircraft. Stop active mission
+        # dispatch before the SDK tunnel is closed, and keep unresolved state on disk.
+        with self.lock:
+            active = self.history.active()
+            if active and not active['intent']:
+                self.interrupt(active['id'], 'stop')
+            if active:
+                active = self.history.run(active['id'])
+        if active and active['acquired'] and active['intent']:
+            with suppress(FleetError, RobotClientError, OSError, ValueError, KeyError):
+                self._client(active).operator(active['intent'])
+        self.closing.set()
+        self.wake.set()
+        self.monitor.join(timeout=4)
+        if self.worker:
+            self.worker.join(timeout=4)
+        if not self.monitor.is_alive() and not (self.worker and self.worker.is_alive()):
+            self.history.close()

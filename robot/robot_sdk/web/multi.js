@@ -80,10 +80,10 @@ function getDevice(id) {
 
 function members(scope) {
   if (scope === "group") {
-    return devices.filter(device => device.linked && device.sdk && device.online && device.enabled);
+    return devices.filter(device => device.linked && device.sdk && device.online && device.enabled && !device.agent_busy);
   }
   const device = getDevice(scope);
-  return device && device.enabled && device.online ? [device] : [];
+  return device && device.enabled && device.online && !device.agent_busy ? [device] : [];
 }
 
 function canMove(targets, capability, axis) {
@@ -102,7 +102,7 @@ function canTakeoff(device) {
 
 function flightTargets() {
   const flight = devices.filter(device => device.capabilities.includes("flight"));
-  const active = flight.filter(device => device.linked && device.sdk && device.online);
+  const active = flight.filter(device => device.linked && device.sdk && device.online && !device.agent_busy);
   return {
     configured: flight.length > 0,
     takeoff: active.filter(device => device.enabled),
@@ -313,7 +313,7 @@ function updateDevice(device) {
   };
   for (const [action, button] of switches) {
     button.setAttribute("aria-checked", states[action]);
-    button.disabled = busy || disabled[action];
+    button.disabled = busy || disabled[action] || Boolean(device.agent_busy && (action !== "connect" || device.linked));
   }
   const options = device.backend_options || [];
   $(".device-backend", node).hidden = !options.length && !backendPending;
@@ -322,7 +322,7 @@ function updateDevice(device) {
     card.configuredBackend = device.configured_backend;
     choice.value = options.includes(device.configured_backend) ? device.configured_backend : "";
   }
-  const canSwitch = options.length > 0 && device.linked && !busy && !backendPending && !device.enabled
+  const canSwitch = options.length > 0 && device.linked && !busy && !backendPending && !device.enabled && !device.agent_busy
     && device.job?.status !== "running" && (!device.sdk || (device.online && device.landed_state === 1 && !device.armed));
   choice.disabled = !canSwitch;
   apply.disabled = !canSwitch || !options.includes(choice.value) || choice.value === device.configured_backend;
@@ -339,7 +339,8 @@ function updateDevice(device) {
     ? [device.mode, battery, device.localised ? "" : "定位异常", device.armed ? "飞控已解锁" : ""].filter(Boolean).join(" · ")
     : device.linked ? (device.sdk ? "等待 SDK 遥测" : "已连接 · SDK 未运行") : "未连接";
   // Older services retain transport errors even after telemetry has recovered.
-  const note = device.online && device.note?.startsWith("SDK 无响应") ? "" : device.note;
+  const note = device.agent_busy ? "Agent 任务占用设备，请在 Agent 页面中止或降落。"
+    : device.online && device.note?.startsWith("SDK 无响应") ? "" : device.note;
   $(".device-note", node).textContent = note;
   $(".device-note", node).hidden = !note;
 }
@@ -535,7 +536,7 @@ async function pollMaps() {
 
 function render() {
   const linked = devices.filter(device => device.linked);
-  const controlled = devices.filter(device => device.enabled && device.online);
+  const controlled = devices.filter(device => device.enabled && device.online && !device.agent_busy);
   const mapKey = linked.map(device => `${device.id}:${device.online}`).join("|");
   if (mapKey !== mapDevicesKey) {
     mapDevicesKey = mapKey;

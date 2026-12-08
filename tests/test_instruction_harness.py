@@ -1304,3 +1304,23 @@ class ExplorationMemoryTests(unittest.TestCase):
         self.assertEqual(motion_arguments(phrases[0])['offset_m'], [0.25, 0.0, 0.0])
         self.assertEqual(motion_arguments('向右转30度')['yaw_deg'], -30)
         self.assertEqual(motion_arguments('向左移动20厘米')['offset_m'], [0.0, 0.2, 0.0])
+
+    def test_compact_takeoff_and_hold_preserve_both_actions(self):
+        model = InternVL('unused')
+        for instruction, height in (
+            ('起飞悬停3秒。然后降落', None),
+            ('请先起飞到90厘米后再悬停3秒，然后降落。', 0.9),
+            ('起飞到0.95米悬停3秒，然后降落。', 0.95),
+        ):
+            with self.subTest(instruction=instruction):
+                steps = model._compile_instruction(instruction)['steps']
+                self.assertEqual(
+                    steps,
+                    [
+                        {'skill': 'takeoff', 'height_m': height},
+                        {'skill': 'wait', 'seconds': 3.0},
+                        {'skill': 'land'},
+                    ],
+                )
+        self.assertEqual(instruction_clauses('不要起飞悬停3秒'), ['不要起飞悬停3秒'])
+        self.assertEqual(action_choices('不要起飞悬停3秒'), '0')

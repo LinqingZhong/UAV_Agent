@@ -29,6 +29,7 @@ class EdgeAgent:
         self.evidence: list[dict] = []
         self.cleanup: str | None = None
         self.error: str | None = None
+        self.operator_interrupted = False
         self.deadline = 0.0
 
     def record(self, kind: str, revision: int | None = None, **data) -> None:
@@ -427,11 +428,12 @@ class EdgeAgent:
     def _mission_started(self) -> dict:
         return {'target': self.mission.target}
 
-    async def run(self, *, coordinated: bool = False) -> dict:
+    async def run(self, *, coordinated: bool = False, initialized: bool = False) -> dict:
         self.deadline = asyncio.get_running_loop().time() + self.mission.timeout_s
         self.record('mission_started', **self._mission_started())
         try:
-            await self.skills.initialize()
+            if not initialized:
+                await self.skills.initialize()
             await self._search(coordinated=coordinated)
         except asyncio.CancelledError:
             self.status = 'cancelled'
@@ -441,7 +443,10 @@ class EdgeAgent:
             self.error = str(exc)[:240]
             self.record('mission_blocked', error=self.error)
         finally:
-            if self.skills.flight_owned:
+            if self.operator_interrupted:
+                self.status = 'cancelled'
+                self.cleanup = 'operator'
+            elif self.skills.flight_owned:
                 try:
                     state = await self.skills.robot.state()
                     if state.get('armed') is not False or state.get('grounded') is not True:

@@ -283,6 +283,7 @@ class Survey:
         return (
             device.linked
             and device.sdk
+            and not getattr(device, 'agent_run', None)
             and device.enabled
             and not device.jogging
             and state.get('backend') == 'ego_planner'

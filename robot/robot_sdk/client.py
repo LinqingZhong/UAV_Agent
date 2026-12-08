@@ -19,7 +19,7 @@ import io
 import json
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -33,6 +33,8 @@ class RobotClientError(RuntimeError):
 class RobotClient:
     def __init__(self, host: str, port: int = 8801, *, token: str = '', timeout_s: float = 5.0):
         self.host, self.port, self.token, self.timeout_s = host, int(port), token, float(timeout_s)
+        self.agent_run: str | None = None
+        self.agent_interrupted: Callable[[], bool] | None = None
         self.base = f'http://{host}:{port}'
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
 
@@ -46,10 +48,14 @@ class RobotClient:
         timeout_s: Optional[float] = None,
         accept: str = 'application/json',
     ) -> Tuple[bytes, Dict[str, str]]:
+        if method == 'POST' and path != '/operator' and self.agent_interrupted and self.agent_interrupted():
+            raise RobotClientError('Agent run interrupted before dispatch')
         data = json.dumps(body).encode() if body is not None else None
         headers = {'Accept': accept}
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
+        if self.agent_run:
+            headers['X-Agent-Run'] = self.agent_run
         if data is not None:
             headers['Content-Type'] = 'application/json'
         req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
@@ -117,6 +123,9 @@ class RobotClient:
         return np.ascontiguousarray(bgr[:, :, ::-1]), depth, meta
 
     # ------------------------------------------------------------------ commands
+    def operator(self, action: str) -> Dict[str, Any]:
+        return self._json('POST', '/operator', {'action': action})
+
     def command(
         self, op: str, *, wait: float = 0.0, timeout_s: Optional[float] = None, **params
     ) -> Dict[str, Any]:

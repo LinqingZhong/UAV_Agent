@@ -12,8 +12,17 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from robot_sdk.fleet import SURVEY_API_VERSION, ConsoleServer, Device, Fleet, sdk_cli, validated_specs
+from robot_sdk.fleet import (
+    SURVEY_API_VERSION,
+    ConsoleServer,
+    Device,
+    Fleet,
+    agent_profile_paths,
+    sdk_cli,
+    validated_specs,
+)
 from robot_sdk.fleet_transport import FleetError
+from robot_sdk.inventory import DEFAULT_CONFIG, configuration
 
 
 class WifiAssignmentTest(unittest.TestCase):
@@ -136,6 +145,18 @@ class WifiAssignmentTest(unittest.TestCase):
 
 
 class ConsoleServerTest(unittest.TestCase):
+    def test_default_inventory_enables_agent_profiles_without_extra_flags(self):
+        config = configuration(DEFAULT_CONFIG)
+        paths = agent_profile_paths(DEFAULT_CONFIG, config, [])
+        expected = {'OWL-01', 'OWL-02'}
+        self.assertEqual({configuration(path)['robots'][0]['id'] for path in paths}, expected)
+        self.assertEqual(agent_profile_paths(None, config, []), [])
+        self.assertEqual(
+            agent_profile_paths(DEFAULT_CONFIG, config, [Path('override.json')]), [Path('override.json')]
+        )
+        with self.assertRaisesRegex(ValueError, 'agent_profiles'):
+            agent_profile_paths(DEFAULT_CONFIG, {'agent_profiles': 'incorrect'}, [])
+
     def test_root_console_config_alias_and_missing_custom_config(self):
         root = Path(__file__).resolve().parents[2]
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONPATH': str(root / 'robot')}

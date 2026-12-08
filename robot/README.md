@@ -85,6 +85,20 @@ python -m robot_sdk.fleet --stop-sdk OWL-02
 
 机器 ID 和热点 SSID 来自 `fleet.json`。默认按 Windows 当前连接的热点选择网卡。用 `--config` 可指定另一份设备清单。启停命令只管理机上已部署的 SDK。启动时可要求特定后端，若当前配置或运行中的后端不匹配，命令会报错。OWL 在启停前都通过机上飞控确认已落地锁桨。
 
+### Agent 真机会话页
+
+先在已落地、锁桨的 OWL 上更新机上 SDK，保留这台设备的部署配置和凭据，并确认运行后端是 `ego_planner`。默认设备清单的 `agent_profiles` 已配置 OWL-01 和 OWL-02，路径相对清单文件。在自定义清单中为要启用 Agent 的设备填写该字段，也可以用 `--agent-profile` 覆盖清单中的档案。实际场地应与任务配置的飞行边界一致。
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+$py = 'C:\Users\colab999\anaconda3\envs\uav_agent\python.exe'
+& $py -m robot_sdk.fleet --port 8770
+```
+
+先在[集群控制台](http://127.0.0.1:8770/multi.html)连接设备并打开「机上 SDK」，再进入 [Agent](http://127.0.0.1:8770/agent.html)。新建会话时可以选多台设备，每条指令选择一台执行。首次可以输入「查看当前无人机状态」检查预检和调用链。「发送并执行」会在预检通过后自动调度指令中的飞行技能。
+
+「中止任务」结束当前动作和剩余技能，空中由飞控悬停；「平稳降落」结束任务并发起降落。实际落地锁桨后才释放设备。界面显示「状态未确认」时查看真机并用遥控器处置。会话和各次任务的 SQLite 事件、取证图保存在 `outputs/agent_console/`。
+
 ### 用模拟器检查页面
 
 在 `robot` 目录的 PowerShell 窗口中运行以下命令，再打开 [模拟控制台](http://127.0.0.1:8771/multi.html)。
