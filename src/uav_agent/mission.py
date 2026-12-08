@@ -33,8 +33,11 @@ class Waypoint:
 
     @classmethod
     def parse(cls, raw: dict) -> Waypoint:
-        return cls(label(raw['id'], 'waypoint id', 48), point3(raw['offset_m'], 'offset_m'),
-                   number(raw.get('yaw_deg', 0), 'yaw_deg'))
+        return cls(
+            label(raw['id'], 'waypoint id', 48),
+            point3(raw['offset_m'], 'offset_m'),
+            number(raw.get('yaw_deg', 0), 'yaw_deg'),
+        )
 
 
 def mission_limits(raw: dict, *, optional_bounds: bool = False) -> tuple:
@@ -140,18 +143,32 @@ class InstructionMission:
             raise ValueError('invalid corridor evidence policy or return_time_reserve_s')
         if strategy == 'frontier' and not require_free:
             raise ValueError('frontier exploration requires observed free space')
-        if limits[0] is not None and any(hi-lo > 25 for lo, hi in zip(limits[0], limits[1])):
+        if limits[0] is not None and any(hi - lo > 25 for lo, hi in zip(limits[0], limits[1])):
             raise ValueError('instruction mission bounds span at most 25 m per axis')
-        return cls(label(raw['instruction'], 'instruction', 1600), *limits, spacing, leg, actions, clearance,
-                   photo_distance, require_free, reserve_time, photo_source, photo_maximum, strategy,
-                   takeoff_clearance)
+        return cls(
+            label(raw['instruction'], 'instruction', 1600),
+            *limits,
+            spacing,
+            leg,
+            actions,
+            clearance,
+            photo_distance,
+            require_free,
+            reserve_time,
+            photo_source,
+            photo_maximum,
+            strategy,
+            takeoff_clearance,
+        )
 
     @property
     def photo_range_m(self) -> tuple[float, float]:
         return self.photo_distance_m or (0.0, self.photo_max_distance_m)
 
     def contains(self, offset: tuple[float, float, float]) -> bool:
-        return self.map_limited or all(low <= value <= high for value, low, high in zip(offset, self.lower, self.upper))
+        return self.map_limited or all(
+            low <= value <= high for value, low, high in zip(offset, self.lower, self.upper)
+        )
 
     @property
     def map_limited(self) -> bool:
@@ -167,12 +184,12 @@ class MissionFrame:
     def to_world(self, point: tuple[float, float, float]) -> tuple[float, float, float]:
         x, y, z = point
         c, s = math.cos(self.heading), math.sin(self.heading)
-        return self.position[0] + c*x - s*y, self.position[1] + s*x + c*y, self.position[2] + z
+        return self.position[0] + c * x - s * y, self.position[1] + s * x + c * y, self.position[2] + z
 
     def to_local(self, point: tuple[float, float, float]) -> tuple[float, float, float]:
         x, y, z = (v - o for v, o in zip(point, self.position))
         c, s = math.cos(self.heading), math.sin(self.heading)
-        return c*x + s*y, -s*x + c*y, z
+        return c * x + s * y, -s * x + c * y, z
 
 
 @dataclass(frozen=True)

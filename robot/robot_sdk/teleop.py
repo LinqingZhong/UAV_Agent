@@ -17,6 +17,7 @@ Hold semantics: no key held, or no update for deadman_s (client died, Wi-Fi drop
 -> STOP_TASK, the drone brakes and holds where it is. Releasing a key stops that axis at once.
 This is kinematics only: every control loop stays in PX4 / mavros_controller / Captain.
 """
+
 from __future__ import annotations
 
 import math
@@ -29,18 +30,40 @@ from .owl import ControlError, OwlRobot, SafetyError
 
 class Teleop:
     KEYS = {
-        'w': 'forward', 'arrowup': 'forward', 's': 'back', 'arrowdown': 'back',
-        'a': 'left', 'arrowleft': 'left', 'd': 'right', 'arrowright': 'right',
-        'q': 'yaw_left', 'e': 'yaw_right', 'r': 'up', 'f': 'down',
+        'w': 'forward',
+        'arrowup': 'forward',
+        's': 'back',
+        'arrowdown': 'back',
+        'a': 'left',
+        'arrowleft': 'left',
+        'd': 'right',
+        'arrowright': 'right',
+        'q': 'yaw_left',
+        'e': 'yaw_right',
+        'r': 'up',
+        'f': 'down',
     }
 
-    def __init__(self, robot: OwlRobot, lock: threading.Lock, *, rate_hz: float = 5.0, speed_mps: float = 1.0,
-                 yaw_rate_dps: float = 45.0, max_lead_m: float = 0.5, max_height_m: float = 3.0,
-                 min_height_m: float = 0.3, max_radius_m: float = 10.0, deadman_s: float = 0.5):
+    def __init__(
+        self,
+        robot: OwlRobot,
+        lock: threading.Lock,
+        *,
+        rate_hz: float = 5.0,
+        speed_mps: float = 1.0,
+        yaw_rate_dps: float = 45.0,
+        max_lead_m: float = 0.5,
+        max_height_m: float = 3.0,
+        min_height_m: float = 0.3,
+        max_radius_m: float = 10.0,
+        deadman_s: float = 0.5,
+    ):
         self.robot, self.lock = robot, lock
         self.rate_hz, self.dt = float(rate_hz), 1.0 / float(rate_hz)
         self.speed_mps, self.yaw_rate = float(speed_mps), math.radians(float(yaw_rate_dps))
-        self.max_lead_m, self.max_height_m, self.min_height_m, self.max_radius_m = map(float, (max_lead_m, max_height_m, min_height_m, max_radius_m))
+        self.max_lead_m, self.max_height_m, self.min_height_m, self.max_radius_m = map(
+            float, (max_lead_m, max_height_m, min_height_m, max_radius_m)
+        )
         self.deadman_s = float(deadman_s)
         self._state_lock = threading.Lock()
         self._keys: Set[str] = set()
@@ -102,10 +125,23 @@ class Teleop:
 
     def status(self) -> Dict[str, Any]:
         with self._state_lock:
-            keys, active, target = sorted(self._keys), self._active, dict(self._target) if self._target else None
+            keys, active, target = (
+                sorted(self._keys),
+                self._active,
+                dict(self._target) if self._target else None,
+            )
             age = time.monotonic() - self._last_update if self._last_update else None
-            return {'active': active, 'keys': keys, 'target': target, 'ticks': self.ticks, 'last_age_s': None if age is None else round(age, 3),
-                    'last_stop': self.last_stop, 'last_error': self.last_error, 'rate_hz': self.rate_hz, 'speed_mps': self.speed_mps}
+            return {
+                'active': active,
+                'keys': keys,
+                'target': target,
+                'ticks': self.ticks,
+                'last_age_s': None if age is None else round(age, 3),
+                'last_stop': self.last_stop,
+                'last_error': self.last_error,
+                'rate_hz': self.rate_hz,
+                'speed_mps': self.speed_mps,
+            }
 
     # ------------------------------------------------------------------ internals
     def _start(self) -> None:
@@ -146,7 +182,7 @@ class Teleop:
             with self._state_lock:
                 first, self._first_tick = self._first_tick, False
             try:
-                self._tick(keys, restart=first)          # first goal starts Captain's setpoint task
+                self._tick(keys, restart=first)  # first goal starts Captain's setpoint task
             except (ControlError, SafetyError) as exc:
                 self.last_error = str(exc)
                 self.stop('aborted: ' + str(exc))
@@ -165,26 +201,34 @@ class Teleop:
         if norm > 1.0:
             fx, fy = fx / norm, fy / norm
         if getattr(self.robot, 'backend', None) == 'ego_planner':
-            self.robot.set_velocity(fx * self.speed_mps, fy * self.speed_mps, fz * self.speed_mps,
-                                    yaw_rate=dyaw, timeout_s=self.deadman_s)
+            self.robot.set_velocity(
+                fx * self.speed_mps,
+                fy * self.speed_mps,
+                fz * self.speed_mps,
+                yaw_rate=dyaw,
+                timeout_s=self.deadman_s,
+            )
             self.ticks += 1
             return
-        yaw = s['heading']                                  # world heading; the backend maps it into the FCU frame
-        c, sn = math.cos(s['heading']), math.sin(s['heading'])   # body->world: vision heading (EKF yaw may be 180 deg off)
+        yaw = s['heading']  # world heading; the backend maps it into the FCU frame
+        c, sn = (
+            math.cos(s['heading']),
+            math.sin(s['heading']),
+        )  # body->world: vision heading (EKF yaw may be 180 deg off)
         px, py, pz = s['position']
         t = self._target if self._target is not None else dict(x=px, y=py, z=pz, yaw=yaw)
         # carrot = previous carrot + this tick's drift (body -> world), then bounded to max_lead ahead of the drone
         tx = t['x'] + (c * fx - sn * fy) * self.speed_mps * self.dt
         ty = t['y'] + (sn * fx + c * fy) * self.speed_mps * self.dt
-        gz = self.robot.ground_z or 0.0                   # height limits are above the ground, not world z
+        gz = self.robot.ground_z or 0.0  # height limits are above the ground, not world z
         tz = min(max(t['z'] + fz * self.speed_mps * self.dt, gz + self.min_height_m), gz + self.max_height_m)
         dx, dy = tx - px, ty - py
         lead = math.hypot(dx, dy)
-        if lead > self.max_lead_m:                       # bound the carrot ahead of the real position
+        if lead > self.max_lead_m:  # bound the carrot ahead of the real position
             dx, dy = dx / lead * self.max_lead_m, dy / lead * self.max_lead_m
         tx, ty = px + dx, py + dy
         radius = math.hypot(tx, ty)
-        if radius > self.max_radius_m:                  # geofence around the odom origin
+        if radius > self.max_radius_m:  # geofence around the odom origin
             tx, ty = tx / radius * self.max_radius_m, ty / radius * self.max_radius_m
         t.update(x=tx, y=ty, z=tz, yaw=yaw + dyaw * self.dt if dyaw else yaw)
         self.robot.set_goal(tx, ty, tz, yaw=t['yaw'], restart=restart)

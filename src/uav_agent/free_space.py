@@ -12,15 +12,20 @@ class FreeSpace:
 
     def __init__(self, local_map: dict):
         free = local_map.get('free')
-        if (local_map.get('status') != 'ready' or local_map.get('free_status') != 'ready'
-                or not isinstance(free, list) or not free):
+        if (
+            local_map.get('status') != 'ready'
+            or local_map.get('free_status') != 'ready'
+            or not isinstance(free, list)
+            or not free
+        ):
             raise ValueError('map-limited exploration needs current observed free space from /map3d?free=1')
         self.voxel = number(local_map.get('free_voxel_m', local_map.get('voxel_m')), 'free-space voxel size')
         if not 0.04 <= self.voxel <= 0.25:
             raise ValueError('free-space voxel size must be between 0.04 and 0.25 m')
         self.cells = {self._cell(point3(point, 'free voxel')) for point in free}
-        self.occupied = np.asarray([point3(point, 'occupied voxel')
-                                    for point in local_map.get('occupied', [])], dtype=float).reshape(-1, 3)
+        self.occupied = np.asarray(
+            [point3(point, 'occupied voxel') for point in local_map.get('occupied', [])], dtype=float
+        ).reshape(-1, 3)
 
     def _cell(self, point) -> tuple[int, int, int]:
         return tuple(math.floor(value / self.voxel + 1e-9) for value in point)
@@ -40,10 +45,13 @@ class FreeSpace:
             return free
         for previous in earlier:
             before = previous.get('free_stamp_s')
-            if (before is not None and 0 <= stamp-before <= 1.0
-                    and previous.get('epoch') == local_map['epoch']
-                    and previous.get('frame_id') == local_map.get('frame_id')
-                    and previous.get('free_voxel_m') == free.voxel):
+            if (
+                before is not None
+                and 0 <= stamp - before <= 1.0
+                and previous.get('epoch') == local_map['epoch']
+                and previous.get('frame_id') == local_map.get('frame_id')
+                and previous.get('free_voxel_m') == free.voxel
+            ):
                 free.include_recent(cls(previous))
         return free
 
@@ -55,13 +63,14 @@ class FreeSpace:
         for x, y, z in self.cells:
             if z != altitude_cell:
                 continue
-            point = ((x + 0.5)*self.voxel, (y + 0.5)*self.voxel, height)
+            point = ((x + 0.5) * self.voxel, (y + 0.5) * self.voxel, height)
             before, after = math.dist(start, point), math.dist(point, end)
             if 0.15 <= min(before, after) and max(before, after) <= max_leg_m:
                 candidates.append((before + after, point))
         for _, point in sorted(candidates):
-            if (self.supports_leg(start, point, clearance_m=clearance_m)
-                    and self.supports_leg(point, end, clearance_m=clearance_m)):
+            if self.supports_leg(start, point, clearance_m=clearance_m) and self.supports_leg(
+                point, end, clearance_m=clearance_m
+            ):
                 return point
         return None
 
@@ -77,8 +86,8 @@ class FreeSpace:
         direction = np.asarray(end) - a
         if len(self.occupied):
             delta = self.occupied - a
-            progress = np.clip(np.sum(delta * direction, axis=1) / (separation*separation), 0, 1)
-            nearest = float(np.linalg.norm(delta - progress[:, None]*direction, axis=1).min())
+            progress = np.clip(np.sum(delta * direction, axis=1) / (separation * separation), 0, 1)
+            nearest = float(np.linalg.norm(delta - progress[:, None] * direction, axis=1).min())
             if nearest < clearance_m:
                 return f'known obstacle {nearest:.2f} m from corridor is inside the {clearance_m:.2f} m clearance'
         horizontal = math.hypot(direction[0], direction[1])
@@ -87,9 +96,9 @@ class FreeSpace:
             offsets = (np.zeros(3), side, -side)
         else:
             offsets = np.array(((0, 0, 0), (0.18, 0, 0), (-0.18, 0, 0), (0, 0.18, 0), (0, -0.18, 0)))
-        samples = max(1, math.ceil(separation / (self.voxel/2)))
-        for index in range(1, samples+1):
-            center = a + direction * (index/samples)
+        samples = max(1, math.ceil(separation / (self.voxel / 2)))
+        for index in range(1, samples + 1):
+            center = a + direction * (index / samples)
             if not all(self.contains(center + offset) for offset in offsets):
-                return f'incomplete LiDAR free-space coverage {separation*index/samples:.2f} m along the corridor'
+                return f'incomplete LiDAR free-space coverage {separation * index / samples:.2f} m along the corridor'
         return None

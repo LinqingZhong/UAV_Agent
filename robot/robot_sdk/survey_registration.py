@@ -1,0 +1,214 @@
+"""Console-side coarse-to-fine registration in the saved map's gravity-aligned frame."""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+
+import numpy as np
+
+FEATURE_M = 0.20
+MATCH_M = 0.20
+MIN_FITNESS = 0.55
+MAX_RMSE_M = 0.12
+
+
+def apply(transform, points):
+    return np.asarray(points) @ transform[:3, :3].T + transform[:3, 3]
+
+
+def inverse(transform, point):
+    return transform[:3, :3].T @ (np.asarray(point) - transform[:3, 3])
+
+
+def heading(transform):
+    return math.atan2(transform[1, 0], transform[0, 0])
+
+
+class Registrar:
+    def __init__(self, points):
+        self.points = np.asarray(points)
+        self._tiles = None
+        self.o3d = None
+
+    def _load(self):
+        if self.o3d is not None:
+            return
+        # The console runs several I/O threads and localizer jobs at the same time.
+        os.environ.setdefault('OMP_NUM_THREADS', '2')
+        try:
+            import open3d as o3d
+        except ImportError as exc:
+            raise ValueError('控制台缺少 Open3D，请安装 survey 依赖') from exc
+        self.o3d = o3d
+        self.registration = o3d.pipelines.registration
+
+    def cloud(self, points, spacing, normals=False):
+        cloud = self.o3d.geometry.PointCloud(self.o3d.utility.Vector3dVector(np.asarray(points, dtype=float)))
+        cloud = cloud.voxel_down_sample(spacing)
+        if normals and len(cloud.points):
+            cloud.estimate_normals(self.o3d.geometry.KDTreeSearchParamHybrid(radius=2.5 * spacing, max_nn=30))
+            cloud.orient_normals_to_align_with_direction()
+        return cloud
+
+    def features(self, points):
+        cloud = self.cloud(points, FEATURE_M, normals=True)
+        if len(cloud.points) < 75:
+            return None
+        feature = self.registration.compute_fpfh_feature(
+            cloud, self.o3d.geometry.KDTreeSearchParamHybrid(radius=5 * FEATURE_M, max_nn=100)
+        )
+        return cloud, feature
+
+    def tiles(self, deadline=None):
+        if self._tiles is None:
+            xy = self.points[:, :2]
+            stride, radius = 3.0, 3.8
+            keys = np.floor(xy / stride).astype(int)
+            order = np.lexsort((keys[:, 1], keys[:, 0]))
+            cells, starts = np.unique(keys[order], axis=0, return_index=True)
+            if len(cells) > 500:
+                raise ValueError('地图覆盖范围超过自动重定位的分块容量')
+            buckets = {
+                tuple(cell): self.points[indices] for cell, indices in zip(cells, np.split(order, starts[1:]))
+            }
+            tiles = []
+            for x, y in buckets:
+                self.check_deadline(deadline)
+                center = (np.asarray((x, y)) + 0.5) * stride
+                neighborhood = np.concatenate(
+                    [
+                        buckets[x + dx, y + dy]
+                        for dx in range(-1, 2)
+                        for dy in range(-1, 2)
+                        if (x + dx, y + dy) in buckets
+                    ]
+                )
+                mask = np.max(np.abs(neighborhood[:, :2] - center), axis=1) <= radius
+                features = self.features(neighborhood[mask])
+                if features is not None:
+                    tiles.append(features)
+            self._tiles = tiles
+        return self._tiles
+
+    def local_target(self, center, radius):
+        keep = np.max(np.abs(self.points - center), axis=1) <= radius
+        return self.cloud(self.points[keep], 0.12, normals=True)
+
+    @staticmethod
+    def gravity_aligned(transform, center):
+        yaw = heading(transform)
+        c, s = math.cos(yaw), math.sin(yaw)
+        aligned = np.eye(4)
+        aligned[:3, :3] = ((c, -s, 0), (s, c, 0), (0, 0, 1))
+        aligned[:3, 3] = apply(transform, center) - aligned[:3, :3] @ center
+        return aligned
+
+    @staticmethod
+    def acceptable(result):
+        return result.fitness >= MIN_FITNESS and result.inlier_rmse <= MAX_RMSE_M
+
+    def refine(self, points, initial, *, max_shift=None):
+        center = np.median(points, axis=0)
+        nearby = np.linalg.norm(points - center, axis=1) <= 7.0
+        source = self.cloud(points[nearby], 0.12)
+        target = self.local_target(apply(initial, center), 8.0)
+        if min(len(source.points), len(target.points)) < 100:
+            return None
+        solve = self.registration.registration_icp(
+            source,
+            target,
+            0.30,
+            initial,
+            self.registration.TransformationEstimationPointToPlane(),
+            self.registration.ICPConvergenceCriteria(max_iteration=35),
+        )
+        if not np.isfinite(solve.transformation).all() or solve.transformation[2, 2] < 0.97:
+            return None
+        transform = self.gravity_aligned(solve.transformation, center)
+        if max_shift is not None:
+            shift = np.linalg.norm(apply(transform, center) - apply(initial, center))
+            turn = abs(math.remainder(heading(transform) - heading(initial), math.tau))
+            if shift > max_shift or turn > math.radians(7):
+                return None
+            # Navigation retains the original alignment. Measure the quality of that exact transform.
+            transform = initial
+        score = self.registration.evaluate_registration(source, target, MATCH_M, transform)
+        if not self.acceptable(score):
+            return None
+        matches = np.asarray(score.correspondence_set)
+        normals = np.asarray(target.normals)[matches[:, 1]]
+        # Reject a single wall or a straight corridor with no constraint along its axis.
+        spread = np.linalg.eigvalsh(normals[:, :2].T @ normals[:, :2] / len(normals))
+        if spread[0] < 0.045 or np.mean(normals[:, 2] ** 2) < 0.035:
+            return None
+        return transform, score.fitness - score.inlier_rmse
+
+    def verify(self, points, transform):
+        return self.refine(points, transform, max_shift=0.18) is not None
+
+    def diagnostics(self, points, transform):
+        """Report scan-to-map residuals; these are not absolute positioning accuracy."""
+        self._load()
+        center = np.median(points, axis=0)
+        source = self.cloud(points, 0.12)
+        target = self.local_target(apply(transform, center), 8.0)
+        result = self.registration.evaluate_registration(source, target, MATCH_M, transform)
+        return dict(
+            fitness=float(result.fitness),
+            inlier_rmse_m=float(result.inlier_rmse),
+            matched_points=len(result.correspondence_set),
+            scan_points=len(source.points),
+        )
+
+    @staticmethod
+    def check_deadline(deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError('map registration exceeded its time budget')
+
+    def locate(self, points, *, deadline=None):
+        deadline = time.monotonic() + 30 if deadline is None else deadline
+        self.check_deadline(deadline)
+        self._load()
+        center = np.median(points, axis=0)
+        local = points[np.linalg.norm(points - center, axis=1) <= 5.0]
+        query = self.features(local)
+        if query is None:
+            return None, '雷达扫描特征不足'
+        source, feature = query
+        reg = self.registration
+        scored = []
+        for tile, descriptor in self.tiles(deadline):
+            for _ in range(2):
+                self.check_deadline(deadline)
+                proposal = reg.registration_ransac_based_on_feature_matching(
+                    source,
+                    tile,
+                    feature,
+                    descriptor,
+                    True,
+                    0.30,
+                    reg.TransformationEstimationPointToPoint(False),
+                    3,
+                    [
+                        reg.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                        reg.CorrespondenceCheckerBasedOnDistance(0.30),
+                    ],
+                    reg.RANSACConvergenceCriteria(12000, 0.999),
+                )
+                if proposal.fitness < 0.22 or proposal.transformation[2, 2] < 0.97:
+                    continue
+                candidate = self.refine(points, self.gravity_aligned(proposal.transformation, center))
+                if candidate is not None:
+                    scored.append(candidate)
+        if not scored:
+            return None, '当前扫描与地图重叠不足'
+        scored.sort(key=lambda item: item[1], reverse=True)
+        best, score = scored[0]
+        for other, other_score in scored[1:]:
+            distance = np.linalg.norm(apply(best, center) - apply(other, center))
+            angle = abs(math.remainder(heading(best) - heading(other), math.tau))
+            if (distance > 0.35 or angle > math.radians(12)) and score - other_score < 0.08:
+                return None, '地图中有多个相似位置，等待更多观测'
+        return best, ''

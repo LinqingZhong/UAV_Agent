@@ -8,7 +8,7 @@ from contextlib import suppress
 from .memory import MissionMemory
 from .mission import Assignment, PlanInbox, Waypoint
 from .models import Detection, EdgeModel
-from .robot import RobotSkills, RobotUnavailable, SkillError, TurnNotSettled
+from .robot import Observation, RobotSkills, RobotUnavailable, SkillError, TurnNotSettled
 
 
 class PlanChanged(Exception):
@@ -37,10 +37,17 @@ class EdgeAgent:
 
     def report(self, *, recent: int = 6) -> dict:
         return {
-            'device': self.device, 'revision': self.inbox.current.revision, 'status': self.status,
-            'active_waypoint': self.active, 'covered': sorted(self.covered),
-            'failed': dict(self.failures), 'state': self.last_state, 'evidence': self.evidence,
-            'assignment': list(self.inbox.current.viewpoints), 'cleanup': self.cleanup, 'error': self.error,
+            'device': self.device,
+            'revision': self.inbox.current.revision,
+            'status': self.status,
+            'active_waypoint': self.active,
+            'covered': sorted(self.covered),
+            'failed': dict(self.failures),
+            'state': self.last_state,
+            'evidence': self.evidence,
+            'assignment': list(self.inbox.current.viewpoints),
+            'cleanup': self.cleanup,
+            'error': self.error,
             **self.memory.context(self.device, recent),
         }
 
@@ -56,8 +63,9 @@ class EdgeAgent:
         update = asyncio.create_task(self.inbox.after(plan.revision))
         try:
             remaining = max(0.0, self.deadline - asyncio.get_running_loop().time())
-            finished, _ = await asyncio.wait((work, update), timeout=remaining,
-                                             return_when=asyncio.FIRST_COMPLETED)
+            finished, _ = await asyncio.wait(
+                (work, update), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
             self._assert_current(plan)
             if work not in finished:
                 raise TimeoutError('mission deadline expired')
@@ -86,11 +94,21 @@ class EdgeAgent:
         for id_ in remaining:
             point = self.mission.waypoint(id_)
             distance = round(math.dist(current, frame.to_world(point.offset)), 2)
-            choices.append({'id': id_, 'offset_m': point.offset, 'distance_m': distance,
-                            'yaw_deg': point.yaw_deg, 'previous_failures': self.failures[id_]})
+            choices.append(
+                {
+                    'id': id_,
+                    'offset_m': point.offset,
+                    'distance_m': distance,
+                    'yaw_deg': point.yaw_deg,
+                    'previous_failures': self.failures[id_],
+                }
+            )
         choices.sort(key=lambda item: (item['previous_failures'], item['distance_m']))
-        context = {'covered': sorted(self.covered), 'failed': dict(self.failures),
-                   'recent': self.memory.context(self.device, 3)['recent']}
+        context = {
+            'covered': sorted(self.covered),
+            'failed': dict(self.failures),
+            'recent': self.memory.context(self.device, 3)['recent'],
+        }
         try:
             selected = await self._current(self.model.select(self.mission.target, choices, context), plan)
             if selected not in remaining:
@@ -99,7 +117,9 @@ class EdgeAgent:
             return selected
         except ValueError as exc:
             selected = choices[0]['id']
-            self.record('select', plan.revision, waypoint=selected, source='nearest_unvisited', error=str(exc))
+            self.record(
+                'select', plan.revision, waypoint=selected, source='nearest_unvisited', error=str(exc)
+            )
             return selected
 
     async def _navigate(self, plan: Assignment, id_: str) -> None:
@@ -108,17 +128,37 @@ class EdgeAgent:
     def _remember_replaced_leg(self, preview, state: dict) -> bool:
         return self.skills.remember_flown_corridor(preview, state, partial=True)
 
-    async def _navigate_waypoint(self, plan: Assignment, waypoint: Waypoint, *, turn_only: bool = False,
-                                 on_approach=None, returning: bool = False, view_pose: bool = False,
-                                 redirect=None, on_redirect=None, view_height_tolerance_m: float = 0.15) -> None:
+    async def _navigate_waypoint(
+        self,
+        plan: Assignment,
+        waypoint: Waypoint,
+        *,
+        turn_only: bool = False,
+        on_approach=None,
+        returning: bool = False,
+        view_pose: bool = False,
+        redirect=None,
+        on_redirect=None,
+        view_height_tolerance_m: float = 0.15,
+    ) -> None:
         if turn_only:
             await self._current(self.skills.wait_until_settled(), plan)
-        preview = await self._current(self.skills.preview(waypoint, turn_only=turn_only, returning=returning), plan)
+        preview = await self._current(
+            self.skills.preview(waypoint, turn_only=turn_only, returning=returning), plan
+        )
         self._assert_current(plan)
+
         def log_submission(goal):
-            self.record('waypoint_submitted', plan.revision, waypoint=waypoint.id, position=preview.position,
-                        yaw=preview.yaw, goal_id=goal.get('id'), map_status=preview.map_status,
-                        direct_clearance_m=preview.direct_clearance_m)
+            self.record(
+                'waypoint_submitted',
+                plan.revision,
+                waypoint=waypoint.id,
+                position=preview.position,
+                yaw=preview.yaw,
+                goal_id=goal.get('id'),
+                map_status=preview.map_status,
+                direct_clearance_m=preview.direct_clearance_m,
+            )
 
         active_goal = None
         stop = getattr(self.skills.robot, 'stop_navigation', None)
@@ -136,7 +176,9 @@ class EdgeAgent:
             except RobotUnavailable:
                 raise
             except SkillError as exc:
-                self.record('in_flight_proposal_rejected', plan.revision, reason=str(exc), active_goal=goal['id'])
+                self.record(
+                    'in_flight_proposal_rejected', plan.revision, reason=str(exc), active_goal=goal['id']
+                )
                 return None
             self._assert_current(plan)
             if asyncio.get_running_loop().time() - observation.metadata['received_monotonic_s'] > 2.5:
@@ -144,7 +186,9 @@ class EdgeAgent:
 
             async def submit_replacement():
                 nonlocal active_goal
-                accepted = await replace_goal(next_preview.position, next_preview.yaw, observation, goal['id'])
+                accepted = await replace_goal(
+                    next_preview.position, next_preview.yaw, observation, goal['id']
+                )
                 active_goal = accepted['id']
                 return accepted
 
@@ -155,15 +199,23 @@ class EdgeAgent:
 
                 if not isinstance(exc, RobotClientError) or not 400 <= exc.status < 500:
                     raise
-                self.record('in_flight_proposal_rejected', plan.revision, reason=str(exc), active_goal=goal['id'])
+                self.record(
+                    'in_flight_proposal_rejected', plan.revision, reason=str(exc), active_goal=goal['id']
+                )
                 return None
             self.skills.waypoints_dispatched += 1
             self._remember_replaced_leg(preview, state)
             preview, waypoint = next_preview, next_waypoint
             self.active = waypoint.id
             log_submission(next_goal)
-            self.record('in_flight_goal_replaced', plan.revision, old_goal=goal['id'], goal=active_goal,
-                        observation_stamp_s=observation.camera_stamp, odom_epoch=observation.epoch)
+            self.record(
+                'in_flight_goal_replaced',
+                plan.revision,
+                old_goal=goal['id'],
+                goal=active_goal,
+                observation_stamp_s=observation.camera_stamp,
+                odom_epoch=observation.epoch,
+            )
             if on_redirect:
                 on_redirect()
             return next_goal, preview.position, preview.yaw
@@ -188,10 +240,19 @@ class EdgeAgent:
             timeout_s = None
             if waypoint.id == 'home' and preview.map_status == 'ego_live_return':
                 timeout_s = min(120.0, self.deadline - asyncio.get_running_loop().time())
-            self.last_state = await self._current(self.skills.wait_waypoint(goal, preview.position, preview.yaw,
-                on_approach=on_approach, view_pose=view_pose, timeout_s=timeout_s,
-                view_height_tolerance_m=view_height_tolerance_m,
-                reconsider=reconsider if redirect and replace_goal and not returning else None), plan)
+            self.last_state = await self._current(
+                self.skills.wait_waypoint(
+                    goal,
+                    preview.position,
+                    preview.yaw,
+                    on_approach=on_approach,
+                    view_pose=view_pose,
+                    timeout_s=timeout_s,
+                    view_height_tolerance_m=view_height_tolerance_m,
+                    reconsider=reconsider if redirect and replace_goal and not returning else None,
+                ),
+                plan,
+            )
         except (Exception, asyncio.CancelledError):
             if stop and active_goal and self.skills.profile.allowed_backends == {'ego_planner'}:
                 await stop(active_goal)
@@ -205,8 +266,16 @@ class EdgeAgent:
     async def _detect_target(self, target: str, observation: Observation) -> Detection:
         return await self.model.detect(target, observation)
 
-    async def _inspect(self, plan: Assignment, id_: str, target: str | None = None, *, detector=None, prechecked=None,
-                       confirm_frames: int = 2) -> bool:
+    async def _inspect(
+        self,
+        plan: Assignment,
+        id_: str,
+        target: str | None = None,
+        *,
+        detector=None,
+        prechecked=None,
+        confirm_frames: int = 2,
+    ) -> bool:
         confirmed = []
         identities = set()
         negative = 0
@@ -226,7 +295,9 @@ class EdgeAgent:
                 if ready:
                     observation, detected, latency = ready
                 else:
-                    observation = await pending if pending else await self._current(self.skills.observe(), plan)
+                    observation = (
+                        await pending if pending else await self._current(self.skills.observe(), plan)
+                    )
                 pending = asyncio.create_task(next_frame()) if attempt + 1 < attempts else None
                 image_id = self.memory.store_image(observation)
                 stamp = observation.camera_stamp
@@ -238,17 +309,32 @@ class EdgeAgent:
                     started = loop.time()
                     detected = await self._current(detect(target, observation), plan)
                     latency = loop.time() - started
-                evidence = {'image': image_id, 'waypoint': id_, 'target': target, 'observer_pose_m': observation.pose,
-                            'heading_rad': observation.heading, 'box_1000': detected.box,
-                            'gimbal_pitch_rad': observation.metadata.get('gimbal_pitch_rad'),
-                            'camera_stamp_s': stamp, 'observed_at_s': observation.time_s,
-                            'odom_epoch': observation.epoch,
-                            'subject_depth_m': observation.subject_depth_m(detected.box),
-                            'visual_check': detected.detail[:120]}
-                self.record('observation', plan.revision, **evidence, model_latency_s=round(latency, 3), prefetched=bool(ready),
-                            camera_request_s=observation.metadata.get('request_elapsed_s'),
-                            confirmed=detected.confirmed, uncertain=detected.uncertain, reframe=detected.reframe,
-                            detail=detected.detail[:120])
+                evidence = {
+                    'image': image_id,
+                    'waypoint': id_,
+                    'target': target,
+                    'observer_pose_m': observation.pose,
+                    'heading_rad': observation.heading,
+                    'box_1000': detected.box,
+                    'gimbal_pitch_rad': observation.metadata.get('gimbal_pitch_rad'),
+                    'camera_stamp_s': stamp,
+                    'observed_at_s': observation.time_s,
+                    'odom_epoch': observation.epoch,
+                    'subject_depth_m': observation.subject_depth_m(detected.box),
+                    'visual_check': detected.detail[:120],
+                }
+                self.record(
+                    'observation',
+                    plan.revision,
+                    **evidence,
+                    model_latency_s=round(latency, 3),
+                    prefetched=bool(ready),
+                    camera_request_s=observation.metadata.get('request_elapsed_s'),
+                    confirmed=detected.confirmed,
+                    uncertain=detected.uncertain,
+                    reframe=detected.reframe,
+                    detail=detected.detail[:120],
+                )
                 if detected.confirmed:
                     confirmed.append(evidence)
                     if len(confirmed) == confirm_frames:
@@ -286,13 +372,18 @@ class EdgeAgent:
         while True:
             plan = self.inbox.current
             if plan.mode in ('cancel', 'complete'):
-                self.status = 'cancelled' if plan.mode == 'cancel' else (
-                    'inconclusive' if set(plan.viewpoints) - self.covered else 'not_found')
+                self.status = (
+                    'cancelled'
+                    if plan.mode == 'cancel'
+                    else ('inconclusive' if set(plan.viewpoints) - self.covered else 'not_found')
+                )
                 return
-            remaining = [point for point in plan.viewpoints if point not in self.covered and self.failures[point] < 2]
+            remaining = [
+                point for point in plan.viewpoints if point not in self.covered and self.failures[point] < 2
+            ]
             if plan.mode == 'hold' or not remaining:
                 if not coordinated and plan.mode != 'hold':
-                    self.status = ('inconclusive' if set(plan.viewpoints) - self.covered else 'not_found')
+                    self.status = 'inconclusive' if set(plan.viewpoints) - self.covered else 'not_found'
                     return
                 self.status = 'waiting'
                 self._assert_current(plan)
@@ -310,13 +401,19 @@ class EdgeAgent:
                 if await self._inspect(plan, self.active):
                     self._assert_current(plan)
                     self.status = 'found'
-                    self.record('target_found', plan.revision, target=self.mission.target, evidence=self.evidence)
+                    self.record(
+                        'target_found', plan.revision, target=self.mission.target, evidence=self.evidence
+                    )
                     return
                 self.covered.add(self.active)
                 self.record('view_checked', plan.revision, waypoint=self.active)
             except PlanChanged:
-                self.record('assignment_superseded', plan.revision, waypoint=self.active,
-                            new_revision=self.inbox.current.revision)
+                self.record(
+                    'assignment_superseded',
+                    plan.revision,
+                    waypoint=self.active,
+                    new_revision=self.inbox.current.revision,
+                )
             except RobotUnavailable:
                 raise
             except SkillError as exc:
@@ -357,7 +454,9 @@ class EdgeAgent:
                         self.cleanup = 'grounded'
                     except Exception as landing_error:
                         self.cleanup = 'unverified'
-                        self.record('cleanup_failed', error=str(exc)[:160], landing_error=str(landing_error)[:160])
+                        self.record(
+                            'cleanup_failed', error=str(exc)[:160], landing_error=str(landing_error)[:160]
+                        )
             elif self.skills.motion_attempted and self.cleanup != 'grounded':
                 try:
                     await self.skills.hold()
@@ -367,5 +466,6 @@ class EdgeAgent:
                     self.record('cleanup_failed', error=str(exc)[:240])
             with suppress(Exception):
                 self.last_state = await self.skills.get_state()
+            await self.skills.close_maps()
             self.record('mission_finished', status=self.status, cleanup=self.cleanup)
         return self.report()

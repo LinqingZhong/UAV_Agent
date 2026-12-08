@@ -10,6 +10,7 @@
 Units: metres, radians. Frame: vendor 'world' (see topics.py). All calls block until done or raise
 ControlError / SafetyError / CameraError. ``robot.close()`` stops subscribers.
 """
+
 from __future__ import annotations
 
 import math
@@ -19,10 +20,10 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from . import topics
-from .native import NativeControl
 from .camera import Camera, CameraError
 from .control import Control, ControlError, SafetyError
 from .map_feed import MapFeed
+from .native import NativeControl
 from .telemetry import Telemetry
 
 __all__ = ['OwlRobot', 'ControlError', 'SafetyError', 'CameraError']
@@ -31,29 +32,67 @@ __all__ = ['OwlRobot', 'ControlError', 'SafetyError', 'CameraError']
 class OwlRobot:
     kind = 'owl_quadrotor'
 
-    def __init__(self, *, drone_id: int = 0, camera: str = 'gimbal', namespace: str = '',
-                 hover_height_m: float = topics.HOVER_HEIGHT_M, use_captain: bool = True,
-                 min_takeoff_battery: float = 0.3, min_flight_battery: float = 0.2,
-                 ros_node_name: Optional[str] = None, max_position_m: Optional[float] = None,
-                 backend: str = 'native', stop_vendors: bool = False, max_vel_mps: float = 1.0,
-                 yaw_rate_dps: float = 45.0, ego: Optional[Dict[str, Any]] = None,
-                 mapping: Optional[Dict[str, Any]] = None, aligned_range: bool = False):
-        self.tele = Telemetry(track_observations=backend == 'ego_planner',
-                              **({'max_position_m': max_position_m} if max_position_m is not None else {}))
+    def __init__(
+        self,
+        *,
+        drone_id: int = 0,
+        camera: str = 'gimbal',
+        namespace: str = '',
+        hover_height_m: float = topics.HOVER_HEIGHT_M,
+        use_captain: bool = True,
+        min_takeoff_battery: float = 0.3,
+        min_flight_battery: float = 0.2,
+        ros_node_name: Optional[str] = None,
+        max_position_m: Optional[float] = None,
+        backend: str = 'native',
+        stop_vendors: bool = False,
+        max_vel_mps: float = 1.0,
+        yaw_rate_dps: float = 45.0,
+        ego: Optional[Dict[str, Any]] = None,
+        mapping: Optional[Dict[str, Any]] = None,
+        aligned_range: bool = False,
+        min_height_m: float = 0.3,
+    ):
+        self.tele = Telemetry(
+            track_observations=True,
+            **({'max_position_m': max_position_m} if max_position_m is not None else {}),
+        )
         self.cam = Camera(camera, aligned_range=aligned_range)
         self.map_feed = MapFeed(self.tele, mapping)
         if backend == 'native':
-            self.ctrl = NativeControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
-                                      min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
-                                      max_vel_mps=max_vel_mps, yaw_rate_dps=yaw_rate_dps)
+            self.ctrl = NativeControl(
+                self.tele,
+                hover_height_m=hover_height_m,
+                stop_vendors=stop_vendors,
+                min_takeoff_battery=min_takeoff_battery,
+                min_flight_battery=min_flight_battery,
+                max_vel_mps=max_vel_mps,
+                yaw_rate_dps=yaw_rate_dps,
+                min_height_m=min_height_m,
+            )
         elif backend == 'ego_planner':
             from .ego import EgoControl
-            self.ctrl = EgoControl(self.tele, hover_height_m=hover_height_m, stop_vendors=stop_vendors,
-                                   min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery,
-                                   max_vel_mps=max_vel_mps, yaw_rate_dps=yaw_rate_dps, ego=ego)
+
+            self.ctrl = EgoControl(
+                self.tele,
+                hover_height_m=hover_height_m,
+                stop_vendors=stop_vendors,
+                min_takeoff_battery=min_takeoff_battery,
+                min_flight_battery=min_flight_battery,
+                max_vel_mps=max_vel_mps,
+                yaw_rate_dps=yaw_rate_dps,
+                min_height_m=min_height_m,
+                ego=ego,
+            )
         elif backend == 'captain':
-            self.ctrl = Control(self.tele, drone_id=drone_id, hover_height_m=hover_height_m, use_captain=use_captain,
-                                min_takeoff_battery=min_takeoff_battery, min_flight_battery=min_flight_battery)
+            self.ctrl = Control(
+                self.tele,
+                drone_id=drone_id,
+                hover_height_m=hover_height_m,
+                use_captain=use_captain,
+                min_takeoff_battery=min_takeoff_battery,
+                min_flight_battery=min_flight_battery,
+            )
         else:
             raise ValueError("backend must be 'native', 'ego_planner' or 'captain'")
         self.backend = backend
@@ -67,6 +106,7 @@ class OwlRobot:
     # ------------------------------------------------------------------ lifecycle
     def start(self, *, wait_odom_s: float = 10.0) -> 'OwlRobot':
         import rospy
+
         if not rospy.core.is_initialized():
             rospy.init_node(self._ros_node_name, disable_signals=True)
         self.tele.start(namespace=self.namespace)
@@ -105,10 +145,17 @@ class OwlRobot:
     def state(self) -> Dict[str, Any]:
         snap = self.tele.snapshot()
         snap['airborne'] = self.ctrl.airborne(snap)
-        snap.update(kind=self.kind, captain=self.ctrl.captain_ok, goal=self.ctrl.current_goal(),
-                    gimbal_pitch=getattr(self.ctrl, 'gimbal_pitch', self.ctrl._gimbal_pitch),
-                    ground_z=self.ground_z, backend=self.backend,
-                    linear_velocity=snap['velocity'], velocity=self.velocity_status())
+        snap.update(
+            kind=self.kind,
+            captain=self.ctrl.captain_ok,
+            goal=self.ctrl.current_goal(),
+            gimbal_pitch=getattr(self.ctrl, 'gimbal_pitch', self.ctrl._gimbal_pitch),
+            ground_z=self.ground_z,
+            backend=self.backend,
+            localization_session=self.map_feed.session,
+            linear_velocity=snap['velocity'],
+            velocity=self.velocity_status(),
+        )
         if self.backend == 'ego_planner':
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
@@ -116,14 +163,27 @@ class OwlRobot:
 
     def health(self) -> Dict[str, Any]:
         s = self.tele.snapshot()
-        return {'ok': self._started, 'kind': self.kind, 'captain': self.ctrl.captain_ok,
-                'mode': s['mode'], 'armed': s['armed'], 'airborne': self.ctrl.airborne(s),
-                'landed_state': s['landed_state'], 'position_ok': s['position_ok'], 'jump_recent': s['jump_recent'],
-                'localisation_ok': s['localisation_ok'], 'battery_fraction': s['battery_fraction'],
-                'battery_voltage': s['battery_voltage'], 'camera': self.cam.topic, 'ground_z': self.ground_z,
-                'backend': self.backend}
+        return {
+            'ok': self._started,
+            'kind': self.kind,
+            'captain': self.ctrl.captain_ok,
+            'mode': s['mode'],
+            'armed': s['armed'],
+            'airborne': self.ctrl.airborne(s),
+            'landed_state': s['landed_state'],
+            'position_ok': s['position_ok'],
+            'jump_recent': s['jump_recent'],
+            'localisation_ok': s['localisation_ok'],
+            'battery_fraction': s['battery_fraction'],
+            'battery_voltage': s['battery_voltage'],
+            'camera': self.cam.topic,
+            'ground_z': self.ground_z,
+            'backend': self.backend,
+        }
 
-    def camera(self, with_depth: bool = False, *, include_range: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
+    def camera(
+        self, with_depth: bool = False, *, include_range: bool = False
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         rgb, depth, meta = self.cam.grab(depth=with_depth, include_range=include_range)
         if self.backend == 'ego_planner' and 'stamp_s' in meta:
             epoch = self.tele.localization_frame()[1]
@@ -134,6 +194,9 @@ class OwlRobot:
 
     def local_map(self, *, include_free: bool = False) -> Dict[str, Any]:
         return self.map_feed.read_free(self.namespace) if include_free else self.map_feed.read(self.namespace)
+
+    def survey_scan(self) -> Dict[str, Any]:
+        return self.map_feed.read_scan(self.namespace)
 
     # ------------------------------------------------------------------ motion (delegates)
     def takeoff(self, height_m: Optional[float] = None, timeout_s: float = 40.0) -> Dict[str, Any]:
@@ -149,8 +212,15 @@ class OwlRobot:
         """Gentle landing: vertical descent to ``descend_to_m`` then AUTO.LAND."""
         return self.ctrl.land_smooth(descend_to_m, timeout_s)
 
-    def goto(self, x: float, y: float, z: Optional[float] = None, *, yaw: Optional[float] = None,
-             timeout_s: float = 120.0) -> Dict[str, Any]:
+    def goto(
+        self,
+        x: float,
+        y: float,
+        z: Optional[float] = None,
+        *,
+        yaw: Optional[float] = None,
+        timeout_s: float = 120.0,
+    ) -> Dict[str, Any]:
         return self.ctrl.goto(x, y, z, yaw=yaw, timeout_s=timeout_s)
 
     def rotate(self, dyaw: float, timeout_s: float = 20.0) -> Dict[str, Any]:
@@ -159,7 +229,9 @@ class OwlRobot:
     def set_yaw(self, yaw: float, timeout_s: float = 20.0) -> Dict[str, Any]:
         return self.ctrl.rotate(math.remainder(yaw - self.tele.snapshot()['heading'], 2 * math.pi), timeout_s)
 
-    def move_by(self, dx: float, dy: float, dz: float = 0.0, *, frame: str = 'body', timeout_s: float = 60.0) -> Dict[str, Any]:
+    def move_by(
+        self, dx: float, dy: float, dz: float = 0.0, *, frame: str = 'body', timeout_s: float = 60.0
+    ) -> Dict[str, Any]:
         """Relative move. body: dx forward, dy left (rotated by the current vision heading). world: vendor 'world' frame."""
         s = self.tele.snapshot()
         if frame == 'body':
@@ -168,21 +240,62 @@ class OwlRobot:
             wx, wy = dx, dy
         else:
             raise ValueError("frame must be 'body' or 'world'")
-        return self.ctrl.goto(s['position'][0] + wx, s['position'][1] + wy, s['position'][2] + dz, timeout_s=timeout_s)
+        return self.ctrl.goto(
+            s['position'][0] + wx, s['position'][1] + wy, s['position'][2] + dz, timeout_s=timeout_s
+        )
 
     def set_gimbal(self, pitch: float) -> Dict[str, Any]:
         return self.ctrl.set_gimbal(pitch)
 
-    def set_goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None,
-                 restart: Optional[bool] = None, *, frame: str = 'world',
-                 observation_stamp_s: Optional[float] = None, odom_epoch: Optional[int] = None,
-                 turn_only: bool = False, expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
+    def set_goal(
+        self,
+        x: float,
+        y: float,
+        z: Optional[float] = None,
+        yaw: Optional[float] = None,
+        restart: Optional[bool] = None,
+        *,
+        frame: str = 'world',
+        observation_stamp_s: Optional[float] = None,
+        odom_epoch: Optional[int] = None,
+        turn_only: bool = False,
+        expected_goal_id: Optional[str] = None,
+        map_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Non-blocking goal for reactive control loops (see Control.set_goal)."""
         if self.backend == 'ego_planner':
-            return self.ctrl.set_goal(x, y, z, yaw, restart=restart, frame=frame,
-                                      observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch,
-                                      turn_only=turn_only, expected_goal_id=expected_goal_id)
-        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None or expected_goal_id is not None:
+            expected_localization = None
+            if map_context is not None:
+                if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None or turn_only:
+                    raise SafetyError('map goals require an absolute world waypoint')
+                if (
+                    not isinstance(map_context, dict)
+                    or map_context.get('session') != self.map_feed.session
+                    or not isinstance(map_context.get('frame'), str)
+                    or type(map_context.get('epoch')) is not int
+                ):
+                    raise SafetyError('map goal belongs to a different localization session')
+                expected_localization = map_context['frame'], map_context['epoch']
+            return self.ctrl.set_goal(
+                x,
+                y,
+                z,
+                yaw,
+                restart=restart,
+                frame=frame,
+                observation_stamp_s=observation_stamp_s,
+                odom_epoch=odom_epoch,
+                turn_only=turn_only,
+                expected_goal_id=expected_goal_id,
+                expected_localization=expected_localization,
+            )
+        if (
+            frame != 'world'
+            or observation_stamp_s is not None
+            or odom_epoch is not None
+            or expected_goal_id is not None
+            or map_context is not None
+        ):
             raise ControlError('stamped observation goals require the ego_planner backend')
         if turn_only:
             x, y, z = self.tele.snapshot()['position']
@@ -193,8 +306,16 @@ class OwlRobot:
             raise ControlError('conditional stop requires the ego_planner backend')
         return self.ctrl.stop_navigation(expected_goal_id)
 
-    def set_velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
-                     timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def set_velocity(
+        self,
+        vx: float,
+        vy: float,
+        vz: float = 0.0,
+        *,
+        yaw_rate: float = 0.0,
+        frame: str = 'body',
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Fly at (vx, vy, vz) until stop_velocity()/hover() or timeout_s.
         body: vx forward, vy left; world: vendor 'world' frame. |v| clamped to max_vel_mps."""
         if not hasattr(self.ctrl, 'set_velocity'):

@@ -1,7 +1,6 @@
 import asyncio
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -11,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from uav_agent.cli import _sdk_endpoint
+from uav_agent.cli import _fleet_specs, _sdk_endpoint
 from uav_agent.cloud import FleetCoordinator, run_fleet
 from uav_agent.edge import EdgeAgent
 from uav_agent.memory import MissionMemory
@@ -24,10 +23,12 @@ class MissionConnectionTests(unittest.TestCase):
     def setUp(self):
         from robot_sdk.fleet import validated_specs
 
-        self.specs = validated_specs([
-            {'id': 'OWL-01', 'host': '192.168.2.20', 'interface': 'Wi-Fi 5', 'ssid': 'owl-first'},
-            {'id': 'OWL-02', 'host': '192.168.2.20', 'interface': 'Wi-Fi 3', 'ssid': 'owl-second'},
-        ])
+        self.specs = validated_specs(
+            [
+                {'id': 'OWL-01', 'host': '192.168.2.20', 'interface': 'Wi-Fi 5', 'ssid': 'owl-first'},
+                {'id': 'OWL-02', 'host': '192.168.2.20', 'interface': 'Wi-Fi 3', 'ssid': 'owl-second'},
+            ]
+        )
 
     def test_fleet_id_selects_the_ssh_tunnel_and_closes_it_after_the_mission(self):
         link = Mock(host='127.0.0.1', port=43210, token='fixture', installed=True)
@@ -67,6 +68,23 @@ class MissionConnectionTests(unittest.TestCase):
         with patch.dict('os.environ', {'TEST_ROBOT_TOKEN': 'fixture'}), ExitStack() as connections:
             self.assertEqual(_sdk_endpoint(raw, {}, connections), ('localhost', 8123, 'fixture'))
 
+    def test_default_harness_inventory_matches_the_current_hotspot_before_opening_ssh(self):
+        from robot_sdk.fleet_transport import FleetError
+
+        specs = _fleet_specs(None)
+        ssid = specs['OWL-01']['ssid']
+        adapter = {'ifIndex': 13, 'PermanentAddress': 'A047D760EECC'}
+        with (
+            patch('robot_sdk.fleet_transport.os', SimpleNamespace(name='nt')),
+            patch('robot_sdk.fleet_transport.physical_adapters', return_value={'first': adapter}),
+            patch('robot_sdk.fleet_transport.wifi_status', return_value={'Wi-Fi 6': {'guid': 'first'}}),
+            patch('robot_sdk.fleet_transport.Relay') as relay,
+            ExitStack() as connections,
+        ):
+            with self.assertRaisesRegex(FleetError, f'OWL-01.*{ssid}'):
+                _sdk_endpoint({'id': 'OWL-01'}, specs, connections)
+            relay.assert_not_called()
+
 
 class CameraPairingTests(unittest.TestCase):
     def test_aligned_depth_requires_the_same_camera_stamp(self):
@@ -76,9 +94,11 @@ class CameraPairingTests(unittest.TestCase):
         camera._cv = SimpleNamespace(imgmsg_to_cv2=lambda message, **_: message.pixels)
 
         def message(stamp, encoding, pixels):
-            return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_nsec=lambda: stamp),
-                                                         frame_id='camera_link'),
-                                   encoding=encoding, pixels=pixels)
+            return SimpleNamespace(
+                header=SimpleNamespace(stamp=SimpleNamespace(to_nsec=lambda: stamp), frame_id='camera_link'),
+                encoding=encoding,
+                pixels=pixels,
+            )
 
         camera._cb_rgb(message(10, 'rgb8', np.zeros((72, 128, 3), dtype=np.uint8)))
         depth = np.full((72, 128), 1.5, dtype=np.float32)
@@ -120,8 +140,9 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         capabilities = {'waypoint', 'camera', 'map3d'} | ({'flight'} if flight else set())
         profile = RobotProfile(name, frozenset(capabilities), frozenset({'room_sim'}))
         plan = plan or Assignment(1, 'search', tuple(p.id for p in self.mission.waypoints))
-        return EdgeAgent(RobotSkills(robot, profile, self.mission), model or FixtureModel(),
-                         PlanInbox(plan), self.memory), robot
+        return EdgeAgent(
+            RobotSkills(robot, profile, self.mission), model or FixtureModel(), PlanInbox(plan), self.memory
+        ), robot
 
     async def test_room_search_avoids_obstacle_and_saves_evidence(self):
         agent, room = self.agent()
@@ -131,7 +152,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result['evidence']), 2)
         self.assertNotEqual(result['evidence'][0]['image'], result['evidence'][1]['image'])
         for evidence in result['evidence']:
-            self.assertTrue((self.memory.directory/'observations'/(evidence['image']+'.jpg')).is_file())
+            self.assertTrue((self.memory.directory / 'observations' / (evidence['image'] + '.jpg')).is_file())
         self.assertTrue(all(room.clear(*pose) for pose in room.history))
         self.assertTrue(any(abs(p[1]) >= 0.58 for p in room.history))
         self.assertGreater(result['through_seq'], len(result['recent']))
@@ -176,8 +197,12 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(robot.submissions, [])
 
     async def test_ground_robot_uses_same_search_without_flight(self):
-        self.mission = replace(self.mission, waypoints=tuple(
-            replace(point, offset=(*point.offset[:2], 0.0)) for point in self.mission.waypoints))
+        self.mission = replace(
+            self.mission,
+            waypoints=tuple(
+                replace(point, offset=(*point.offset[:2], 0.0)) for point in self.mission.waypoints
+            ),
+        )
         agent, robot = self.agent(flight=False)
         result = await asyncio.wait_for(agent.run(), 12)
         self.assertEqual(result['status'], 'found')
@@ -206,8 +231,11 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         second, _ = self.agent('second', plan=Assignment(1, 'hold', ()))
         coordinator = FleetCoordinator({'first': first, 'second': second}, None, self.memory)
         requested = coordinator._snapshot()
-        repeated = {'assignments': {key: {'mode': 'search', 'viewpoints': ['far_table']}
-                                    for key in ('first', 'second')}}
+        repeated = {
+            'assignments': {
+                key: {'mode': 'search', 'viewpoints': ['far_table']} for key in ('first', 'second')
+            }
+        }
         with self.assertRaisesRegex(ValueError, 'multiple robots'):
             coordinator._apply(repeated, requested, coordinator._snapshot())
         self.assertEqual(first.inbox.current.revision, 1)
@@ -241,8 +269,12 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            profile = RobotProfile('local-sdk', frozenset({'flight', 'waypoint', 'camera'}),
-                                   frozenset({'native'}), require_planner=False)
+            profile = RobotProfile(
+                'local-sdk',
+                frozenset({'flight', 'waypoint', 'camera'}),
+                frozenset({'native'}),
+                require_planner=False,
+            )
             sdk = SdkRobot('127.0.0.1', server.server_port, 'test-token')
             mission = replace(self.mission, takeoff_height=0.5)
             skills = RobotSkills(sdk, profile, mission)
@@ -286,13 +318,27 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
 
                     def coefficients(axis, coordinate):
                         delta = coordinate - start[axis]
-                        return [6*delta/duration**5, -15*delta/duration**4, 10*delta/duration**3, 0, 0, start[axis]]
+                        return [
+                            6 * delta / duration**5,
+                            -15 * delta / duration**4,
+                            10 * delta / duration**3,
+                            0,
+                            0,
+                            start[axis],
+                        ]
 
                     issued = owl.ctrl._ros.Time.now()
-                    spy.subs['/planning/trajectory'](SimpleNamespace(
-                        traj_id=count, start_time=issued, order=5, duration=[duration],
-                        coef_x=coefficients(0, waypoint.x), coef_y=coefficients(1, waypoint.y),
-                        coef_z=coefficients(2, waypoint.z)))
+                    spy.subs['/planning/trajectory'](
+                        SimpleNamespace(
+                            traj_id=count,
+                            start_time=issued,
+                            order=5,
+                            duration=[duration],
+                            coef_x=coefficients(0, waypoint.x),
+                            coef_y=coefficients(1, waypoint.y),
+                            coef_z=coefficients(2, waypoint.z),
+                        )
+                    )
                     emitted = count
                 await asyncio.sleep(0.035)
 
@@ -300,8 +346,9 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.sleep(0.1)
             robot = SdkRobot('127.0.0.1', server.server_port, 'test-token')
-            profile = RobotProfile('local-ego', frozenset({'flight', 'camera', 'waypoint'}),
-                                   frozenset({'ego_planner'}))
+            profile = RobotProfile(
+                'local-ego', frozenset({'flight', 'camera', 'waypoint'}), frozenset({'ego_planner'})
+            )
             skills = RobotSkills(robot, profile, self.mission)
             await skills.initialize()
             await skills.takeoff()
@@ -334,7 +381,10 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
 
 class MissionValidationTests(unittest.TestCase):
     def test_viewpoint_outside_bounds_is_rejected(self):
-        bad = {'target': 'bottle', 'bounds': {'min_m': [0, 0, 0], 'max_m': [1, 1, 1]},
-               'waypoints': [{'id': 'outside', 'offset_m': [1.1, 0, 0]}]}
+        bad = {
+            'target': 'bottle',
+            'bounds': {'min_m': [0, 0, 0], 'max_m': [1, 1, 1]},
+            'waypoints': [{'id': 'outside', 'offset_m': [1.1, 0, 0]}],
+        }
         with self.assertRaisesRegex(ValueError, 'outside'):
             SearchMission.parse(bad)

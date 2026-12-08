@@ -10,6 +10,7 @@ const cameras = new Map();
 const maps = new Map();
 // An unavailable map asset must not prevent device discovery and reconnection.
 const globalMapView = createGlobalMapView();
+let surveyPanel = null;
 const mapPalette = [[141, 187, 221], [232, 171, 148], [185, 169, 225], [144, 201, 182], [220, 198, 136], [225, 168, 196]];
 let mapSnapshot = null;
 let mapBusy = false;
@@ -541,6 +542,7 @@ function render() {
     renderMaps();
   }
   for (const device of devices) updateDevice(device);
+  surveyPanel?.updateDevices(devices);
   $("#device-count").textContent = devices.length;
   $("#connection-count").textContent = linked.length;
   $("#control-count").textContent = controlled.length;
@@ -588,6 +590,7 @@ async function poll() {
       if (device.linked && !pending.has(device.id) && device.configured_backend) uncertainBackends.delete(device.id);
     }
     $("#config-changed").hidden = result.config_changed !== true;
+    $("#source-changed").hidden = result.source_changed !== true;
     if (movement && movement.ids.some(id => !getDevice(id)?.enabled || !getDevice(id)?.motion_ready)) clearInputs();
     render();
   } catch (error) {
@@ -667,6 +670,16 @@ function keyboard(event, down) {
 }
 
 const groupControls = makeControls("group");
+if (typeof SurveyPanel === "function") {
+  try {
+    surveyPanel = new SurveyPanel(request, notify);
+  } catch (error) {
+    console.warn("Survey controls are unavailable", error);
+  }
+}
+if (!surveyPanel) {
+  $("#survey-unavailable").textContent = "地图功能加载失败。请在当前端口重启本机控制台服务后刷新。";
+}
 $("#group-controls").append(groupControls.root);
 $("#group-takeoff").addEventListener("click", () => groupFlight("takeoff"));
 $("#group-land-smooth").addEventListener("click", () => groupFlight("land_smooth"));

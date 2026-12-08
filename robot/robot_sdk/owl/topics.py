@@ -32,6 +32,7 @@ mavros_controller converts world <-> map internally (map = world rotated +90 deg
 PX4, and converts goals stamped frame_id='map' back to world. We stay in 'world' everywhere and stamp goals
 with frame_id='world'. Units: metres, radians.
 """
+
 from __future__ import annotations
 
 import math
@@ -41,12 +42,13 @@ from typing import Dict, Tuple
 
 class ControlCmd:
     """controller_msgs/Control.cmd = Captain task id."""
-    STOP_TASK = 100        # cmd.sh stoptask: end the running task; mavros_controller keeps holding the last target
-    TAKEOFF = 20           # built-in TakeOffTask (cmd/takeoff.msg); 132 is the Ext table, see module docstring
-    LAND = 21              # built-in landing used by both vendor demos: AUTO.LAND, disarm on touchdown
-    LAND_EXT = 133         # ExtLandingTask (open source) alternative
-    RETURN_HOME = 134      # ExtReturnTask: needs Captain homePositionSet_
-    SETPOINT = 102         # built-in SetpointTask (cmd/setpoint.msg): consume /move_base_simple/goal
+
+    STOP_TASK = 100  # cmd.sh stoptask: end the running task; mavros_controller keeps holding the last target
+    TAKEOFF = 20  # built-in TakeOffTask (cmd/takeoff.msg); 132 is the Ext table, see module docstring
+    LAND = 21  # built-in landing used by both vendor demos: AUTO.LAND, disarm on touchdown
+    LAND_EXT = 133  # ExtLandingTask (open source) alternative
+    RETURN_HOME = 134  # ExtReturnTask: needs Captain homePositionSet_
+    SETPOINT = 102  # built-in SetpointTask (cmd/setpoint.msg): consume /move_base_simple/goal
     # other built-in demo commands (cmd.sh): 0 start mission, 105 tracker, 108 fix, 21 landing
 
 
@@ -55,6 +57,7 @@ def probe_cmd_table(cmd_dir: str) -> Dict[str, int]:
     Missing directory / files -> empty dict, the caller keeps the built-in defaults."""
     import re
     from pathlib import Path
+
     table: Dict[str, int] = {}
     for name in ('takeoff', 'landing', 'stoptask', 'setpoint'):
         p = Path(cmd_dir) / f'{name}.msg'
@@ -70,38 +73,56 @@ def probe_cmd_table(cmd_dir: str) -> Dict[str, int]:
 @dataclass(frozen=True)
 class Topic:
     name: str
-    type_: str          # ROS message type as 'pkg/msg/Name'
-    dir: str            # 'sub' (we subscribe) | 'pub' (we publish) | 'srv' | 'info' (never touch, for docs/diagnostics)
+    type_: str  # ROS message type as 'pkg/msg/Name'
+    dir: str  # 'sub' (we subscribe) | 'pub' (we publish) | 'srv' | 'info' (never touch, for docs/diagnostics)
 
 
 TOPICS = {
     # --- what the SDK publishes
-    'control':       Topic('/control', 'controller_msgs/control', 'pub'),        # vendor file: msg/control.msg (lowercase)
-    'goal':          Topic('/move_base_simple/goal', 'geometry_msgs/PoseStamped', 'pub'),
-    'gimbal_pitch':  Topic('/captain/delta_pitch', 'std_msgs/Float32', 'pub'),
-    'gimbal_angle':  Topic('/gimbal_controller/control', 'gimbal_controller/angle', 'pub'),
-    'gimbal_imu':    Topic('/gimbal_controller/imu', 'sensor_msgs/Imu', 'sub'),
+    'control': Topic(
+        '/control', 'controller_msgs/control', 'pub'
+    ),  # vendor file: msg/control.msg (lowercase)
+    'goal': Topic('/move_base_simple/goal', 'geometry_msgs/PoseStamped', 'pub'),
+    'gimbal_pitch': Topic('/captain/delta_pitch', 'std_msgs/Float32', 'pub'),
+    'gimbal_angle': Topic('/gimbal_controller/control', 'gimbal_controller/angle', 'pub'),
+    'gimbal_imu': Topic('/gimbal_controller/imu', 'sensor_msgs/Imu', 'sub'),
     # --- what the SDK subscribes to
-    'odom':          Topic('/mavros/local_position/odom', 'nav_msgs/Odometry', 'sub'),
-    'vision_pose':   Topic('/mavros/vision_pose/pose', 'geometry_msgs/PoseStamped', 'sub'),  # FAST-LIO pose, same world frame as odom
-    'state':         Topic('/mavros/state', 'mavros_msgs/State', 'sub'),
-    'extended_state': Topic('/mavros/extended_state', 'mavros_msgs/ExtendedState', 'sub'),  # PX4 land detector: landed_state 0/1/2
-    'battery':       Topic('/mavros/battery', 'sensor_msgs/BatteryState', 'sub'),
-    'rc':            Topic('/mavros/rc/in', 'mavros_msgs/RCIn', 'sub'),
-    'imu':           Topic('/mavros/imu/data_raw', 'sensor_msgs/Imu', 'sub'),
-    'statustext':    Topic('/mavros/statustext/recv', 'mavros_msgs/StatusText', 'sub'),   # PX4's own words (arming denials)
+    'odom': Topic('/mavros/local_position/odom', 'nav_msgs/Odometry', 'sub'),
+    'vision_pose': Topic(
+        '/mavros/vision_pose/pose', 'geometry_msgs/PoseStamped', 'sub'
+    ),  # FAST-LIO pose, same world frame as odom
+    'state': Topic('/mavros/state', 'mavros_msgs/State', 'sub'),
+    'extended_state': Topic(
+        '/mavros/extended_state', 'mavros_msgs/ExtendedState', 'sub'
+    ),  # PX4 land detector: landed_state 0/1/2
+    'battery': Topic('/mavros/battery', 'sensor_msgs/BatteryState', 'sub'),
+    'rc': Topic('/mavros/rc/in', 'mavros_msgs/RCIn', 'sub'),
+    'imu': Topic('/mavros/imu/data_raw', 'sensor_msgs/Imu', 'sub'),
+    'statustext': Topic(
+        '/mavros/statustext/recv', 'mavros_msgs/StatusText', 'sub'
+    ),  # PX4's own words (arming denials)
     'camera_gimbal': Topic('/visbot_media_g/gimbal_camera/image_raw', 'sensor_msgs/Image', 'sub'),
-    'stereo_left':   Topic('/stereo_cam/left/image_raw', 'sensor_msgs/Image', 'sub'),
-    'stereo_depth':  Topic('/stereo_cam/depth', 'sensor_msgs/Image', 'sub'),
+    'stereo_left': Topic('/stereo_cam/left/image_raw', 'sensor_msgs/Image', 'sub'),
+    'stereo_depth': Topic('/stereo_cam/depth', 'sensor_msgs/Image', 'sub'),
     # --- vendor chain, read-only for us
-    'planning_goal':      Topic('/planning/goal', 'geometry_msgs/PoseStamped', 'info'),      # Captain -> ego-planner (verified live)
-    'reference_flatsetpoint': Topic('/reference/flatsetpoint', 'controller_msgs/FlatTarget', 'info'),  # Task -> mavros_controller
-    'setpoint_raw':       Topic('/mavros/setpoint_raw/local', 'mavros_msgs/PositionTarget', 'info'),  # mavros_controller -> PX4
-    'srv_set_mode':       Topic('/mavros/set_mode', 'mavros_msgs/SetMode', 'srv'),            # native backend: OFFBOARD / POSCTL / AUTO.LAND
-    'srv_arming':         Topic('/mavros/cmd/arming', 'mavros_msgs/CommandBool', 'srv'),      # native backend: arm after OFFBOARD
+    'planning_goal': Topic(
+        '/planning/goal', 'geometry_msgs/PoseStamped', 'info'
+    ),  # Captain -> ego-planner (verified live)
+    'reference_flatsetpoint': Topic(
+        '/reference/flatsetpoint', 'controller_msgs/FlatTarget', 'info'
+    ),  # Task -> mavros_controller
+    'setpoint_raw': Topic(
+        '/mavros/setpoint_raw/local', 'mavros_msgs/PositionTarget', 'info'
+    ),  # mavros_controller -> PX4
+    'srv_set_mode': Topic(
+        '/mavros/set_mode', 'mavros_msgs/SetMode', 'srv'
+    ),  # native backend: OFFBOARD / POSCTL / AUTO.LAND
+    'srv_arming': Topic(
+        '/mavros/cmd/arming', 'mavros_msgs/CommandBool', 'srv'
+    ),  # native backend: arm after OFFBOARD
 }
 
-PRE_FLIGHT_MODES = ('POSCTL', 'OFFBOARD')   # modes in which mavros_controller streams setpoints
+PRE_FLIGHT_MODES = ('POSCTL', 'OFFBOARD')  # modes in which mavros_controller streams setpoints
 
 
 def t(key: str) -> str:
@@ -118,25 +139,27 @@ def body_to_world(vx: float, vy: float, heading: float) -> Tuple[float, float]:
 
 
 # --- flight-state constants used across the SDK
-HOVER_HEIGHT_M = 1.0            # Captain hoverHeight_ = ExtTakeOffTask target; override per robot in robot.json
-ARRIVE_M = 0.3                  # goto arrival radius (xy)
-ARRIVE_Z_M = 0.3                # goto arrival tolerance (z)
-YAW_TOL_RAD = 0.0873            # 5 deg
-POSE_STALE_S = 0.5              # odom older than this = localisation unhealthy
-EXTENDED_STATE_STALE_S = 2.0    # /mavros/extended_state comes at 1 Hz; older than this = land detector unknown
-LANDED_UNDEFINED, LANDED_ON_GROUND, LANDED_IN_AIR = 0, 1, 2   # mavros_msgs/ExtendedState.landed_state
-MAX_POSITION_M = 30.0           # odom farther than this from its origin = the estimate diverged (TJK world_limit_m)
-MAX_JUMP_M = 0.5                # odom jump between two fresh samples beyond this + MAX_SPEED_MPS*dt invalidates it
-MAX_SPEED_MPS = 2.0             # fastest motion the estimate may legitimately show
+HOVER_HEIGHT_M = 1.0  # Captain hoverHeight_ = ExtTakeOffTask target; override per robot in robot.json
+ARRIVE_M = 0.3  # goto arrival radius (xy)
+ARRIVE_Z_M = 0.3  # goto arrival tolerance (z)
+YAW_TOL_RAD = 0.0873  # 5 deg
+POSE_STALE_S = 0.5  # odom older than this = localisation unhealthy
+EXTENDED_STATE_STALE_S = 2.0  # /mavros/extended_state comes at 1 Hz; older than this = land detector unknown
+LANDED_UNDEFINED, LANDED_ON_GROUND, LANDED_IN_AIR = 0, 1, 2  # mavros_msgs/ExtendedState.landed_state
+MAX_POSITION_M = 30.0  # odom farther than this from its origin = the estimate diverged (TJK world_limit_m)
+MAX_JUMP_M = 0.5  # odom jump between two fresh samples beyond this + MAX_SPEED_MPS*dt invalidates it
+MAX_SPEED_MPS = 2.0  # fastest motion the estimate may legitimately show
 MAX_YAW_JUMP_RAD = math.radians(45.0)
-JUMP_SETTLE_S = 2.0             # how long localisation stays invalid after a jump
+JUMP_SETTLE_S = 2.0  # how long localisation stays invalid after a jump
 IMAGE_STALE_S = 1.0
-GIMBAL_INIT_PITCH_RAD = math.radians(20.0)     # gimbal_controller.launch init_pitch; open loop (no feedback topic)
-GIMBAL_MIN_PITCH_RAD = math.radians(-20.0)     # gimbal_controller.launch min_pitch_angle
-GIMBAL_MAX_PITCH_RAD = math.radians(90.0)      # gimbal_controller.launch max_pitch_angle
+GIMBAL_INIT_PITCH_RAD = math.radians(
+    20.0
+)  # gimbal_controller.launch init_pitch; open loop (no feedback topic)
+GIMBAL_MIN_PITCH_RAD = math.radians(-20.0)  # gimbal_controller.launch min_pitch_angle
+GIMBAL_MAX_PITCH_RAD = math.radians(90.0)  # gimbal_controller.launch max_pitch_angle
 
 
-YAW_WORLD_TO_MAP_RAD = math.pi / 2             # mavros_controller.cpp world2Map: position (-y, x, z), yaw + 90 deg
+YAW_WORLD_TO_MAP_RAD = math.pi / 2  # mavros_controller.cpp world2Map: position (-y, x, z), yaw + 90 deg
 
 
 def world_yaw_to_map(yaw: float) -> float:

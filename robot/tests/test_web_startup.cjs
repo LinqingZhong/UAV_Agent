@@ -100,6 +100,7 @@ for (const [name, View, mapsAvailable] of scenarios) {
     await poll();
     assert.equal(requests.filter(path => path === '/api/fleet').length, 2);
     assert.equal(document.querySelector('#devices').children.length, 2);
+    assert.match(document.querySelector('#survey-unavailable').textContent, /当前端口重启/);
     if (!View || name.includes('constructor')) {
       assert.match(document.querySelector('#map-frame').textContent, /地图组件加载失败/);
       assert.equal(requests.includes('/api/maps'), false);

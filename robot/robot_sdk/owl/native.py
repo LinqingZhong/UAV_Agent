@@ -27,6 +27,7 @@ TJK owl_ego) the backend refuses to take off instead of fighting it. stop_vendor
 
 API mirrors owl.control.Control so OwlRobot/teleop/server do not care which backend is active.
 """
+
 from __future__ import annotations
 
 import math
@@ -35,25 +36,27 @@ import time
 from typing import Any, Dict, Optional
 
 from . import topics
-from .control import ControlError, SafetyError     # one exception hierarchy for both backends
+from .control import ControlError, SafetyError  # one exception hierarchy for both backends
 from .telemetry import Telemetry
 
 STREAM_HZ = 20.0
-WARM_S = 1.2                      # TJK warm(): stream must have run this long before requesting OFFBOARD
+WARM_S = 1.2  # TJK warm(): stream must have run this long before requesting OFFBOARD
 TAKEOFF_SPEED_MPS = 0.3
-TAKEOFF_LEAD_M = 0.2              # reference may lead measured z by this much during take-off
+TAKEOFF_LEAD_M = 0.2  # reference may lead measured z by this much during take-off
 TAKEOFF_PROGRESS_M = 0.03
 TAKEOFF_PROGRESS_TIMEOUT_S = 10.0
-TAKEOFF_SETTLE_M = 0.03            # "settled" needs the measured height this close to the target: the EKF's vertical
-                                   # speed carries a -0.1..-0.15 m/s bias after the first flights (Owl 2026-12-03), so
-                                   # |vz| < 0.1 alone declared the climb over 0.3 m early
-YAW_RUNAWAY_DPS = 75.0            # unsolicited heading turn faster than this, averaged over >= YAW_RUNAWAY_S -> AUTO.LAND
-YAW_RUNAWAY_S = 0.6               # (Owl 2026-12-03: a 180-deg-off yaw transform spun the airframe 7 turns unnoticed;
-                                  #  the SDK itself never asks for more than yaw_rate_dps = 45 deg/s)
-ALT_HOLD_K = 2.0                  # velocity mode, vz=0: vz correction per metre of altitude error (1/s); a P loop, so
-                                  # a 0.15 m/s estimator bias leaves ~0.07 m instead of 0.2-0.35 m per leg
-ALT_TRIM_K = 0.5                  # hold mode: slow outer integral on the altitude error (reference m per m*s)
-ALT_TRIM_MAX_M = 1.0              # how far the published z reference may be trimmed below/above the hold
+TAKEOFF_SETTLE_M = 0.03  # "settled" needs the measured height this close to the target: the EKF's vertical
+# speed carries a -0.1..-0.15 m/s bias after the first flights (Owl 2026-12-03), so
+# |vz| < 0.1 alone declared the climb over 0.3 m early
+YAW_RUNAWAY_DPS = (
+    75.0  # unsolicited heading turn faster than this, averaged over >= YAW_RUNAWAY_S -> AUTO.LAND
+)
+YAW_RUNAWAY_S = 0.6  # (Owl 2026-12-03: a 180-deg-off yaw transform spun the airframe 7 turns unnoticed;
+#  the SDK itself never asks for more than yaw_rate_dps = 45 deg/s)
+ALT_HOLD_K = 2.0  # velocity mode, vz=0: vz correction per metre of altitude error (1/s); a P loop, so
+# a 0.15 m/s estimator bias leaves ~0.07 m instead of 0.2-0.35 m per leg
+ALT_TRIM_K = 0.5  # hold mode: slow outer integral on the altitude error (reference m per m*s)
+ALT_TRIM_MAX_M = 1.0  # how far the published z reference may be trimmed below/above the hold
 VENDOR_CONTROLLERS = ('/captain', '/mavros_controller')
 
 
@@ -71,24 +74,32 @@ class NativeControl:
     ARRIVE_Z_M = topics.ARRIVE_Z_M
     YAW_TOL = topics.YAW_TOL_RAD
 
-    def __init__(self, telemetry: Telemetry, *, hover_height_m: float = topics.HOVER_HEIGHT_M,
-                 max_vel_mps: float = 1.0, yaw_rate_dps: float = 45.0, stop_vendors: bool = False,
-                 min_takeoff_battery: float = 0.3, min_flight_battery: float = 0.2,
-                 min_height_m: float = 0.3):
+    def __init__(
+        self,
+        telemetry: Telemetry,
+        *,
+        hover_height_m: float = topics.HOVER_HEIGHT_M,
+        max_vel_mps: float = 1.0,
+        yaw_rate_dps: float = 45.0,
+        stop_vendors: bool = False,
+        min_takeoff_battery: float = 0.3,
+        min_flight_battery: float = 0.2,
+        min_height_m: float = 0.3,
+    ):
         self.tele = telemetry
         self.hover_height_m = float(hover_height_m)
         self.max_vel, self.yaw_rate = float(max_vel_mps), math.radians(float(yaw_rate_dps))
         self.stop_vendors = bool(stop_vendors)
         self.min_takeoff_battery, self.min_flight_battery = min_takeoff_battery, min_flight_battery
         self.min_height_m = float(min_height_m)
-        self.captain_ok = False          # not used by this backend; kept for the facade
-        self.captain_ok = True           # health()/gate read this as "control chain ready"
+        self.captain_ok = False  # not used by this backend; kept for the facade
+        self.captain_ok = True  # health()/gate read this as "control chain ready"
         self.captain_note = 'native mavros backend (no Captain task ids)'
         self._ros = None
         self._pub = self._srv_mode = self._srv_arm = None
         self._lock = threading.Lock()
-        self._hold: Optional[Dict[str, float]] = None     # the reference: x, y, z (world), yaw (world)
-        self._goal: Optional[Dict[str, Any]] = None       # set by set_goal/goto; the reference slides toward it
+        self._hold: Optional[Dict[str, float]] = None  # the reference: x, y, z (world), yaw (world)
+        self._goal: Optional[Dict[str, Any]] = None  # set by set_goal/goto; the reference slides toward it
         self._conflicts: set = set()
         self._stream_since: Optional[float] = None
         self._last_out = 0.0
@@ -102,30 +113,41 @@ class NativeControl:
         self._gimbal_command_lock = threading.Lock()
         self._ground_z: Optional[float] = None
         self._landing = False
-        self._vel: Optional[Dict[str, Any]] = None   # active velocity command: vx, vy, vz (world), yaw_rate, deadline
-        self.tick_errors: list = []                   # last stream-thread exceptions (diagnostics; logged on ROS too)
-        self._statustext: list = []                   # (monotonic t, text) - last PX4 statustexts, quoted when the FCU refuses
-        self._heading_hist: list = []                 # yaw-runaway guard: (monotonic t, heading) over the last second
-        self.yaw_runaway: Optional[str] = None       # set once the guard engaged AUTO.LAND; cleared by start()/takeoff
-        self._z_trim = 0.0                            # hold mode: altitude trim added to the published z reference
-        self._z_lock: Optional[float] = None          # altitude a level leg must return to (set_velocity; see _hold_z)
-        self._takeoff_climb = False                   # reference deliberately leads the measurement: no altitude trim
+        self._vel: Optional[Dict[str, Any]] = (
+            None  # active velocity command: vx, vy, vz (world), yaw_rate, deadline
+        )
+        self.tick_errors: list = []  # last stream-thread exceptions (diagnostics; logged on ROS too)
+        self._statustext: list = []  # (monotonic t, text) - last PX4 statustexts, quoted when the FCU refuses
+        self._heading_hist: list = []  # yaw-runaway guard: (monotonic t, heading) over the last second
+        self.yaw_runaway: Optional[str] = (
+            None  # set once the guard engaged AUTO.LAND; cleared by start()/takeoff
+        )
+        self._z_trim = 0.0  # hold mode: altitude trim added to the published z reference
+        self._z_lock: Optional[float] = (
+            None  # altitude a level leg must return to (set_velocity; see _hold_z)
+        )
+        self._takeoff_climb = False  # reference deliberately leads the measurement: no altitude trim
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, *, namespace: str = '', wait_captain_s: float = 0.0) -> None:
         import rospy
         from mavros_msgs.msg import PositionTarget, StatusText
-        from mavros_msgs.srv import SetMode, CommandBool
+        from mavros_msgs.srv import CommandBool, SetMode
         from std_msgs.msg import Float32
+
         self._ros = rospy
         self._PositionTarget = PositionTarget
         self._pub = rospy.Publisher(namespace + topics.t('setpoint_raw'), PositionTarget, queue_size=1)
         self._rx_count = 0
         self._tx_count = 0
-        self._rx_sub = rospy.Subscriber(namespace + topics.t('setpoint_raw'), PositionTarget, self._on_rx, queue_size=50)
-        try:                                          # diagnostics only: a build without StatusText must not stop the backend
-            self._status_sub = rospy.Subscriber(namespace + topics.t('statustext'), StatusText, self._on_statustext, queue_size=10)
-        except Exception as exc:                      # noqa: BLE001
+        self._rx_sub = rospy.Subscriber(
+            namespace + topics.t('setpoint_raw'), PositionTarget, self._on_rx, queue_size=50
+        )
+        try:  # diagnostics only: a build without StatusText must not stop the backend
+            self._status_sub = rospy.Subscriber(
+                namespace + topics.t('statustext'), StatusText, self._on_statustext, queue_size=10
+            )
+        except Exception as exc:  # noqa: BLE001
             self._status_sub = None
             self.tick_errors.append(f'statustext unavailable: {exc!r}')
         self._pub_gimbal = rospy.Publisher(namespace + topics.t('gimbal_pitch'), Float32, queue_size=1)
@@ -135,10 +157,14 @@ class NativeControl:
             pass  # Older OWL images expose only the relative pitch topic.
         else:
             from sensor_msgs.msg import Imu
+
             self._GimbalAngle = angle
-            self._pub_gimbal_angle = rospy.Publisher(namespace + topics.t('gimbal_angle'), angle, queue_size=1)
-            self._gimbal_imu_sub = rospy.Subscriber(namespace + topics.t('gimbal_imu'), Imu,
-                                                    self._on_gimbal_imu, queue_size=5)
+            self._pub_gimbal_angle = rospy.Publisher(
+                namespace + topics.t('gimbal_angle'), angle, queue_size=1
+            )
+            self._gimbal_imu_sub = rospy.Subscriber(
+                namespace + topics.t('gimbal_imu'), Imu, self._on_gimbal_imu, queue_size=5
+            )
         rospy.wait_for_service(namespace + topics.t('srv_set_mode'), timeout=5.0)
         rospy.wait_for_service(namespace + topics.t('srv_arming'), timeout=5.0)
         self._srv_mode = rospy.ServiceProxy(namespace + topics.t('srv_set_mode'), SetMode)
@@ -167,7 +193,7 @@ class NativeControl:
         length = math.hypot(q.x, q.y, q.z, q.w)
         if not 0.9 <= length <= 1.1:
             return
-        sine = 2*(q.w*q.y - q.x*q.z) / (length*length)
+        sine = 2 * (q.w * q.y - q.x * q.z) / (length * length)
         pitch = math.asin(max(-1.0, min(1.0, sine)))
         with self._gimbal_condition:
             self._gimbal_feedback = time.monotonic(), pitch
@@ -206,6 +232,7 @@ class NativeControl:
     # ------------------------------------------------------------------ vendor conflict handling
     def _scan_conflicts(self) -> None:
         import rosgraph
+
         try:
             _, pubs, _ = rosgraph.Master('/robot_sdk').getSystemState()
             for topic, names in pubs:
@@ -224,6 +251,7 @@ class NativeControl:
         if s['armed'] or s.get('landed_state') != topics.LANDED_ON_GROUND:
             raise SafetyError('refusing to stop vendor controllers: not confirmed on the ground and disarmed')
         import rosnode
+
         ok, failed = rosnode.kill_nodes([n for n in VENDOR_CONTROLLERS if n in self._conflicts or True])
         if failed:
             raise ControlError('could not stop ' + ', '.join(failed))
@@ -233,7 +261,9 @@ class NativeControl:
             if not self._conflicts:
                 return
             time.sleep(0.2)
-        raise ControlError('vendor controllers still publishing setpoints: ' + ', '.join(sorted(self._conflicts)))
+        raise ControlError(
+            'vendor controllers still publishing setpoints: ' + ', '.join(sorted(self._conflicts))
+        )
 
     # ------------------------------------------------------------------ reads
     @property
@@ -255,22 +285,38 @@ class NativeControl:
         if g is None:
             return False
         s = snap or self.tele.snapshot()
-        return (math.dist(s['position'][:2], [g['x'], g['y']]) <= self.ARRIVE_M
-                and abs(s['position'][2] - g['z']) <= self.ARRIVE_Z_M
-                and (g['yaw'] is None or abs(math.remainder(s['heading'] - g['yaw'], 2 * math.pi)) <= self.YAW_TOL))
+        return (
+            math.dist(s['position'][:2], [g['x'], g['y']]) <= self.ARRIVE_M
+            and abs(s['position'][2] - g['z']) <= self.ARRIVE_Z_M
+            and (
+                g['yaw'] is None or abs(math.remainder(s['heading'] - g['yaw'], 2 * math.pi)) <= self.YAW_TOL
+            )
+        )
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
-            return dict(backend='native', hold=dict(self._hold) if self._hold else None, goal=dict(self._goal) if self._goal else None,
-                        streaming=self._stream_since is not None, conflicts=sorted(self._conflicts), landing=self._landing,
-                        velocity=self._velocity_status_locked(), yaw_runaway=self.yaw_runaway)
+            return dict(
+                backend='native',
+                hold=dict(self._hold) if self._hold else None,
+                goal=dict(self._goal) if self._goal else None,
+                streaming=self._stream_since is not None,
+                conflicts=sorted(self._conflicts),
+                landing=self._landing,
+                velocity=self._velocity_status_locked(),
+                yaw_runaway=self.yaw_runaway,
+            )
 
     def _velocity_status_locked(self) -> Dict[str, Any]:
         v = self._vel
         if v is None:
             return {'active': False}
-        return {'active': True, 'v': [v['vx'], v['vy'], v['vz']], 'yaw_rate': v['yaw_rate'],
-                'since': v['since'], 'timeout_left_s': (max(0.0, v['deadline'] - time.monotonic()) if v['deadline'] else None)}
+        return {
+            'active': True,
+            'v': [v['vx'], v['vy'], v['vz']],
+            'yaw_rate': v['yaw_rate'],
+            'since': v['since'],
+            'timeout_left_s': (max(0.0, v['deadline'] - time.monotonic()) if v['deadline'] else None),
+        }
 
     def velocity_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -280,13 +326,26 @@ class NativeControl:
     def _guard(self, what: str, need_battery: Optional[float]) -> None:
         snap = self.tele.snapshot()
         if not snap['localisation_ok']:
-            raise SafetyError(f'{what}: localisation not usable ({Telemetry.why_not_localised(snap)}), refusing to move')
-        if need_battery is not None and snap['battery_fraction'] is not None and snap['battery_fraction'] < need_battery:
+            raise SafetyError(
+                f'{what}: localisation not usable ({Telemetry.why_not_localised(snap)}), refusing to move'
+            )
+        if (
+            need_battery is not None
+            and snap['battery_fraction'] is not None
+            and snap['battery_fraction'] < need_battery
+        ):
             raise SafetyError(f'{what}: battery {snap["battery_fraction"]:.0%} below {need_battery:.0%}')
         # Registered-but-silent publishers are not a conflict (mavros_controller registers the topic and streams
         # nothing in POSCTL); takeoff() measures the real foreign stream rate before requesting OFFBOARD.
 
-    def _wait(self, predicate, timeout_s: float, what: str, poll_s: float = 0.05, abort_if_localisation_lost: bool = True):
+    def _wait(
+        self,
+        predicate,
+        timeout_s: float,
+        what: str,
+        poll_s: float = 0.05,
+        abort_if_localisation_lost: bool = True,
+    ):
         deadline = time.monotonic() + timeout_s
         while True:
             snap = self.tele.snapshot()
@@ -296,7 +355,9 @@ class NativeControl:
                 raise SafetyError(f'{what}: yaw runaway ({self.yaw_runaway}) - the SDK engaged AUTO.LAND')
             if abort_if_localisation_lost and not snap['localisation_ok']:
                 self.hover()
-                raise SafetyError(f'{what}: localisation lost mid-motion ({Telemetry.why_not_localised(snap)}), holding')
+                raise SafetyError(
+                    f'{what}: localisation lost mid-motion ({Telemetry.why_not_localised(snap)}), holding'
+                )
             if time.monotonic() > deadline:
                 raise ControlError(f'timeout ({timeout_s:.0f}s) waiting for {what}')
             time.sleep(poll_s)
@@ -307,7 +368,7 @@ class NativeControl:
         while not self._stop.is_set():
             try:
                 self._tick()
-            except Exception as exc:                     # never let the stream thread die silently
+            except Exception as exc:  # never let the stream thread die silently
                 self.tick_errors.append(f'{time.strftime("%H:%M:%S")} {exc!r}')
                 del self.tick_errors[:-20]
                 self._ros.logerr_throttle(5.0, f'[owl-native] setpoint tick failed: {exc}')
@@ -322,8 +383,10 @@ class NativeControl:
             landing = self._landing
             vel = dict(self._vel) if self._vel else None
             if vel and vel['deadline'] and now > vel['deadline']:
-                self._vel = vel = None                         # deadman: back to position hold where we are
-                self._hold = dict(x=s['position'][0], y=s['position'][1], z=self._hold_z(s['position'][2]), yaw=s['heading'])
+                self._vel = vel = None  # deadman: back to position hold where we are
+                self._hold = dict(
+                    x=s['position'][0], y=s['position'][1], z=self._hold_z(s['position'][2]), yaw=s['heading']
+                )
                 hold = dict(self._hold)
         # Yaw-runaway guard: nobody asked for a yaw rate, yet the measured heading turns far faster than any
         # reference the SDK issues (<= yaw_rate_dps) -> stop asking for motion, hand the touchdown to the FCU.
@@ -332,8 +395,14 @@ class NativeControl:
         self._heading_hist.append((now, s['heading']))
         while len(self._heading_hist) > 2 and now - self._heading_hist[0][0] > 1.0:
             self._heading_hist.pop(0)
-        if s['armed'] and s['mode'] == 'OFFBOARD' and not landing and s['vision_fresh'] and not (vel and vel['yaw_rate']) \
-                and self.yaw_runaway is None:
+        if (
+            s['armed']
+            and s['mode'] == 'OFFBOARD'
+            and not landing
+            and s['vision_fresh']
+            and not (vel and vel['yaw_rate'])
+            and self.yaw_runaway is None
+        ):
             t_old, h_old = self._heading_hist[0]
             span = now - t_old
             turned = abs(math.degrees(math.remainder(s['heading'] - h_old, 2 * math.pi)))
@@ -347,7 +416,7 @@ class NativeControl:
                     self._set_mode('AUTO.LAND', timeout_s=2.0)
                 except ControlError as exc:
                     self.tick_errors.append('yaw runaway: %r' % exc)
-                if logerr is not None:                       # after the mode switch: logging must never block it
+                if logerr is not None:  # after the mode switch: logging must never block it
                     logerr('[owl-native] YAW RUNAWAY: %s -> AUTO.LAND' % self.yaw_runaway)
                 else:
                     self.tick_errors.append('yaw runaway: %s -> AUTO.LAND' % self.yaw_runaway)
@@ -371,11 +440,15 @@ class NativeControl:
                     self._last_out = now
                     return
             vz = vel['vz']
-            if abs(vz) < 1e-6:                     # level flight: PX4's velocity mode only holds *vz = 0*, and the EKF's
-                vz = max(-0.5, min(0.5, ALT_HOLD_K * (vel.get('z_ref', s['position'][2]) - s['position'][2])))   # vz bias under tilt/prop
-                                                         # wash made the Owl climb 0.2-0.35 m per 1.5 s leg (2026-12-03)
+            if abs(vz) < 1e-6:  # level flight: PX4's velocity mode only holds *vz = 0*, and the EKF's
+                vz = max(
+                    -0.5, min(0.5, ALT_HOLD_K * (vel.get('z_ref', s['position'][2]) - s['position'][2]))
+                )  # vz bias under tilt/prop
+                # wash made the Owl climb 0.2-0.35 m per 1.5 s leg (2026-12-03)
             with self._lock:
-                self._hold = dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading'])
+                self._hold = dict(
+                    x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading']
+                )
                 if self._vel is not None:
                     self._vel['vz'] = vel['vz']
             hold = dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading'])
@@ -392,7 +465,11 @@ class NativeControl:
             dist = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
             if dist > 1e-9:
                 k = min(1.0, step / dist)
-                hold['x'], hold['y'], hold['z'] = hold['x'] + d[0] * k, hold['y'] + d[1] * k, hold['z'] + d[2] * k
+                hold['x'], hold['y'], hold['z'] = (
+                    hold['x'] + d[0] * k,
+                    hold['y'] + d[1] * k,
+                    hold['z'] + d[2] * k,
+                )
             if goal['yaw'] is not None:
                 dyaw = math.remainder(goal['yaw'] - hold['yaw'], 2 * math.pi)
                 hold['yaw'] += max(-self.yaw_rate * dt, min(self.yaw_rate * dt, dyaw))
@@ -403,8 +480,15 @@ class NativeControl:
         # fixed). Lower the published reference until the *measured* z stops rising; every fresh reference
         # (hover / deadman / goal / take-off) clears it. Kept across legs so it can converge; a goal, take-off
         # or landing clears it.
-        if goal is None and not landing and not self._takeoff_climb and s['armed'] and s['mode'] == 'OFFBOARD' \
-                and s['odom_fresh'] and hold is not None:
+        if (
+            goal is None
+            and not landing
+            and not self._takeoff_climb
+            and s['armed']
+            and s['mode'] == 'OFFBOARD'
+            and s['odom_fresh']
+            and hold is not None
+        ):
             dt = min(0.1, max(0.0, now - self._last_out)) if self._last_out else 0.05
             hold = dict(hold, z=self._trim_altitude(hold['z'], s['position'][2], dt))
         self._publish(hold, s=s)
@@ -415,14 +499,19 @@ class NativeControl:
     def _navigation_tick(self, s: Dict[str, Any], now: float) -> bool:
         return False
 
-    def _trim_altitude(self, reference_z: float, measured_z: float, dt: float,
-                       limit: float = ALT_TRIM_MAX_M) -> float:
+    def _trim_altitude(
+        self, reference_z: float, measured_z: float, dt: float, limit: float = ALT_TRIM_MAX_M
+    ) -> float:
         error = reference_z - measured_z
         self._z_trim = max(-limit, min(limit, self._z_trim + ALT_TRIM_K * error * dt))
         return reference_z + self._z_trim
 
     def _publish_hold(self, s: Dict[str, Any], yaw_rate: float = 0.0) -> None:
-        self._publish(dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading']), yaw_rate=yaw_rate, s=s)
+        self._publish(
+            dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading']),
+            yaw_rate=yaw_rate,
+            s=s,
+        )
 
     @staticmethod
     def _ekf_yaw_offset(s: Dict[str, Any]) -> float:
@@ -433,8 +522,15 @@ class NativeControl:
         not an estimate flip: both estimates agreed, the commanded yaw itself was 180 deg off - yaw_to_map.)"""
         return math.remainder(s['yaw'] - s['heading'], 2 * math.pi) if s.get('vision_fresh') else 0.0
 
-    def _publish(self, hold: Dict[str, float], velocity: Optional[tuple] = None, yaw_rate: float = 0.0,
-                 s: Optional[Dict[str, Any]] = None, *, acceleration: Optional[tuple] = None) -> None:
+    def _publish(
+        self,
+        hold: Dict[str, float],
+        velocity: Optional[tuple] = None,
+        yaw_rate: float = 0.0,
+        s: Optional[Dict[str, Any]] = None,
+        *,
+        acceleration: Optional[tuple] = None,
+    ) -> None:
         m = self._PositionTarget()
         m.header.stamp = self._ros.Time.now()
         m.header.frame_id = 'map'
@@ -443,8 +539,12 @@ class NativeControl:
         if velocity is None or acceleration is not None:
             m.type_mask = PT.IGNORE_YAW_RATE
         else:
-            m.type_mask = PT.IGNORE_PX | PT.IGNORE_PY | PT.IGNORE_PZ | PT.IGNORE_AFX | PT.IGNORE_AFY | PT.IGNORE_AFZ
-            m.type_mask |= PT.IGNORE_YAW if yaw_rate else PT.IGNORE_YAW_RATE   # PX4: a rate needs yaw ignored, a hold needs the rate ignored
+            m.type_mask = (
+                PT.IGNORE_PX | PT.IGNORE_PY | PT.IGNORE_PZ | PT.IGNORE_AFX | PT.IGNORE_AFY | PT.IGNORE_AFZ
+            )
+            m.type_mask |= (
+                PT.IGNORE_YAW if yaw_rate else PT.IGNORE_YAW_RATE
+            )  # PX4: a rate needs yaw ignored, a hold needs the rate ignored
         mx, my, mz = world_to_map(hold['x'], hold['y'], hold['z'])
         m.position.x, m.position.y, m.position.z = mx, my, mz
         if velocity is None:
@@ -456,15 +556,19 @@ class NativeControl:
         m.acceleration_or_force.x, m.acceleration_or_force.y, m.acceleration_or_force.z = ax, ay, az
         m.yaw = yaw_to_map(hold['yaw'] + (self._ekf_yaw_offset(s) if s else 0.0))
         if velocity is not None:
-            m.yaw_rate = yaw_rate                                # both CCW positive; mavros negates it for the FCU
-                                                                # (Owl 2026-12-03: the old minus sign flew +0.4 rad/s clockwise)
+            m.yaw_rate = yaw_rate  # both CCW positive; mavros negates it for the FCU
+            # (Owl 2026-12-03: the old minus sign flew +0.4 rad/s clockwise)
         self._pub.publish(m)
         self._on_tx()
 
     def _warm(self) -> bool:
         now = time.monotonic()
-        return (self._stream_since is not None and now - self._stream_since >= WARM_S
-                and now - self._last_out < 0.15 and self._pub.get_num_connections() > 0)
+        return (
+            self._stream_since is not None
+            and now - self._stream_since >= WARM_S
+            and now - self._last_out < 0.15
+            and self._pub.get_num_connections() > 0
+        )
 
     # ------------------------------------------------------------------ FCU requests
     def _set_mode(self, mode: str, timeout_s: float = 3.0) -> None:
@@ -482,9 +586,11 @@ class NativeControl:
         t0 = time.monotonic()
         resp = self._srv_arm(value=value)
         if not getattr(resp, 'success', getattr(resp, 'mode_sent', False)):
-            time.sleep(0.4)                           # the reason arrives right behind the refusal
-            raise ControlError(f'PX4 refused {"arm" if value else "disarm"} (result={getattr(resp, "result", "?")})'
-                               + self._statustext_since(t0))
+            time.sleep(0.4)  # the reason arrives right behind the refusal
+            raise ControlError(
+                f'PX4 refused {"arm" if value else "disarm"} (result={getattr(resp, "result", "?")})'
+                + self._statustext_since(t0)
+            )
 
     def ensure_posctl(self, timeout_s: float = 3.0) -> Dict[str, Any]:
         s = self.tele.snapshot()
@@ -507,18 +613,23 @@ class NativeControl:
             self._z_trim = 0.0
             self._z_lock = None
             self._takeoff_climb = True
-            self._hold = dict(x=s0['position'][0], y=s0['position'][1], z=s0['position'][2], yaw=s0['heading'])
+            self._hold = dict(
+                x=s0['position'][0], y=s0['position'][1], z=s0['position'][2], yaw=s0['heading']
+            )
         # warm the stream, then OFFBOARD, then arm (TJK software_takeoff.prepare order)
         deadline = time.monotonic() + 5.0
-        t_warm0 = time.monotonic()
         while not self._warm():
             if time.monotonic() > deadline:
-                raise ControlError('setpoint stream did not warm up (no subscriber on /mavros/setpoint_raw/local?)')
+                raise ControlError(
+                    'setpoint stream did not warm up (no subscriber on /mavros/setpoint_raw/local?)'
+                )
             time.sleep(0.05)
         foreign = self._foreign_stream_during(1.0)
         if foreign > 0:
             self.hover()
-            raise SafetyError(f'takeoff: {foreign} foreign setpoints/s on {topics.t("setpoint_raw")} (Captain/mavros_controller/TJK owl_ego streaming?); stop them or start with stop_vendors=True')
+            raise SafetyError(
+                f'takeoff: {foreign} foreign setpoints/s on {topics.t("setpoint_raw")} (Captain/mavros_controller/TJK owl_ego streaming?); stop them or start with stop_vendors=True'
+            )
         self._set_mode('OFFBOARD')
         time.sleep(0.3)
         try:
@@ -533,42 +644,60 @@ class NativeControl:
         while True:
             s = self.tele.snapshot()
             if not s['localisation_ok']:
-                self.hover(); raise SafetyError(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)}), holding')
+                self.hover()
+                raise SafetyError(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)}), holding')
             if s['position'][2] >= progress_z + TAKEOFF_PROGRESS_M:
                 progress_z, progress_t = s['position'][2], time.monotonic()
             if time.monotonic() - progress_t > TAKEOFF_PROGRESS_TIMEOUT_S:
-                self.hover(); raise ControlError(f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s')
+                self.hover()
+                raise ControlError(
+                    f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s'
+                )
             with self._lock:
                 h = self._hold
                 h['z'] = min(target_z, h['z'] + TAKEOFF_SPEED_MPS * 0.05, s['position'][2] + TAKEOFF_LEAD_M)
-            settled = (s['position'][2] - z0) > 0.3 and abs(s['velocity'][2]) < 0.1 and h['z'] >= target_z - 1e-6 \
-                and s['position'][2] >= target_z - TAKEOFF_SETTLE_M \
+            settled = (
+                (s['position'][2] - z0) > 0.3
+                and abs(s['velocity'][2]) < 0.1
+                and h['z'] >= target_z - 1e-6
+                and s['position'][2] >= target_z - TAKEOFF_SETTLE_M
                 and (s.get('in_air') is None or s['in_air'])
+            )
             if settled:
                 break
             if time.monotonic() > deadline:
-                self.hover(); raise ControlError(f'timeout ({min(timeout_s, 30.0):.0f}s) waiting for takeoff')
+                self.hover()
+                raise ControlError(f'timeout ({min(timeout_s, 30.0):.0f}s) waiting for takeoff')
             time.sleep(0.05)
         self._takeoff_climb = False
         with self._lock:
             if self._hold is not None:
                 self._hold['yaw'] = s['heading']
-            self._z_lock = target_z                    # a later hover()/deadman keeps the take-off height, not "wherever
-                                                       # the settle check fired" (Owl 2026-12-03: fired 9 cm low)
-        return {'ok': True, 'height_m': round(s['position'][2] - z0, 2), 'mode': s['mode'], 'backend': 'native'}
+            self._z_lock = target_z  # a later hover()/deadman keeps the take-off height, not "wherever
+            # the settle check fired" (Owl 2026-12-03: fired 9 cm low)
+        return {
+            'ok': True,
+            'height_m': round(s['position'][2] - z0, 2),
+            'mode': s['mode'],
+            'backend': 'native',
+        }
 
-    def set_goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None, restart=None):
+    def set_goal(
+        self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None, restart=None
+    ):
         s = self.tele.snapshot()
         if z is None:
             z = s['position'][2]
         if yaw is None:
-            yaw = s['heading']                               # world yaw: hold the current heading
+            yaw = s['heading']  # world yaw: hold the current heading
         limit = self.tele.max_position_m
         if max(abs(float(x)), abs(float(y)), abs(float(z))) > limit:
             raise SafetyError(f'goal ({x:.1f}, {y:.1f}, {z:.1f}) is outside the {limit:.0f} m world limit')
         with self._lock:
             if self._hold is None:
-                self._hold = dict(x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading'])
+                self._hold = dict(
+                    x=s['position'][0], y=s['position'][1], z=s['position'][2], yaw=s['heading']
+                )
             self._landing = False
             self._z_trim = 0.0
             self._z_lock = None
@@ -593,13 +722,28 @@ class NativeControl:
         s = self.tele.snapshot()
         with self._lock:
             self._goal = None
-            self._landing = bool(self.yaw_runaway)                # a runaway landing is never cancelled by hover()
+            self._landing = bool(self.yaw_runaway)  # a runaway landing is never cancelled by hover()
             self._vel = None
             self._takeoff_climb = False
-            self._hold = dict(x=s['position'][0], y=s['position'][1], z=self._hold_z(s['position'][2]), yaw=s['heading'])
-        return {'ok': True, 'cmd': 'hold', 'mode': s['mode'], 'note': 'reference = measured pose; drone brakes and holds'}
+            self._hold = dict(
+                x=s['position'][0], y=s['position'][1], z=self._hold_z(s['position'][2]), yaw=s['heading']
+            )
+        return {
+            'ok': True,
+            'cmd': 'hold',
+            'mode': s['mode'],
+            'note': 'reference = measured pose; drone brakes and holds',
+        }
 
-    def goto(self, x: float, y: float, z: Optional[float] = None, *, yaw: Optional[float] = None, timeout_s: float = 120.0):
+    def goto(
+        self,
+        x: float,
+        y: float,
+        z: Optional[float] = None,
+        *,
+        yaw: Optional[float] = None,
+        timeout_s: float = 120.0,
+    ):
         self._guard('goto', self.min_flight_battery)
         snap = self.tele.snapshot()
         if not (snap['armed'] and snap['mode'] in self.FLIGHT_MODES):
@@ -611,31 +755,60 @@ class NativeControl:
 
         def _arrived_logged(q: Dict[str, Any]) -> bool:
             polls['n'] += 1
-            if log is not None and polls['n'] % 20 == 1:   # ~1 s at the 50 ms poll: why not arrived yet
+            if log is not None and polls['n'] % 20 == 1:  # ~1 s at the 50 ms poll: why not arrived yet
                 g = self.current_goal() or {}
-                log('[goto] t=%.1fs dxy=%.2f dz=%.2f dyaw=%s pos=(%.2f,%.2f,%.2f) yaw=%.1f loc=%s' % (
-                    time.monotonic() - t0,
-                    math.dist(q['position'][:2], [g.get('x', 0.0), g.get('y', 0.0)]),
-                    q['position'][2] - g.get('z', q['position'][2]),
-                    'free' if g.get('yaw') is None else '%.1fdeg' % math.degrees(math.remainder(q['heading'] - g['yaw'], 2 * math.pi)),
-                    q['position'][0], q['position'][1], q['position'][2], math.degrees(q['heading']), q['localisation_ok']))
+                log(
+                    '[goto] t=%.1fs dxy=%.2f dz=%.2f dyaw=%s pos=(%.2f,%.2f,%.2f) yaw=%.1f loc=%s'
+                    % (
+                        time.monotonic() - t0,
+                        math.dist(q['position'][:2], [g.get('x', 0.0), g.get('y', 0.0)]),
+                        q['position'][2] - g.get('z', q['position'][2]),
+                        'free'
+                        if g.get('yaw') is None
+                        else '%.1fdeg' % math.degrees(math.remainder(q['heading'] - g['yaw'], 2 * math.pi)),
+                        q['position'][0],
+                        q['position'][1],
+                        q['position'][2],
+                        math.degrees(q['heading']),
+                        q['localisation_ok'],
+                    )
+                )
             return self.arrived(q)
 
         try:
             s = self._wait(_arrived_logged, timeout_s, f'goal ({x:.1f},{y:.1f})')
         except ControlError:
-            self.hover(); raise
-        return {'ok': True, 'target': [round(x, 2), round(y, 2), round(z if z is not None else s['position'][2], 2)],
-                'elapsed_s': round(time.monotonic() - t0, 2), 'position': [round(c, 2) for c in s['position']]}
+            self.hover()
+            raise
+        return {
+            'ok': True,
+            'target': [round(x, 2), round(y, 2), round(z if z is not None else s['position'][2], 2)],
+            'elapsed_s': round(time.monotonic() - t0, 2),
+            'position': [round(c, 2) for c in s['position']],
+        }
 
     def rotate(self, dyaw: float, timeout_s: float = 20.0) -> Dict[str, Any]:
         self._guard('rotate', None)
         s = self.tele.snapshot()
-        return self.goto(s['position'][0], s['position'][1], s['position'][2], yaw=math.remainder(s['heading'] + dyaw, 2 * math.pi), timeout_s=timeout_s)
+        return self.goto(
+            s['position'][0],
+            s['position'][1],
+            s['position'][2],
+            yaw=math.remainder(s['heading'] + dyaw, 2 * math.pi),
+            timeout_s=timeout_s,
+        )
 
     # ------------------------------------------------------------------ velocity control
-    def set_velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
-                     timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def set_velocity(
+        self,
+        vx: float,
+        vy: float,
+        vz: float = 0.0,
+        *,
+        yaw_rate: float = 0.0,
+        frame: str = 'body',
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Fly at a body/world velocity until stop_velocity()/hover()/land*() or ``timeout_s`` (deadman, None = no
         limit; callers that stream must keep refreshing). |v| is clamped to max_vel. In velocity mode the
         position reference tracks the measured pose, so leaving the mode always holds *where the drone is*; with
@@ -652,7 +825,7 @@ class NativeControl:
             k = self.max_vel / n
             vx, vy, vz = vx * k, vy * k, vz * k
         if frame == 'body':
-            wx, wy = topics.body_to_world(vx, vy, s['heading'])          # vision heading, see topics.body_to_world
+            wx, wy = topics.body_to_world(vx, vy, s['heading'])  # vision heading, see topics.body_to_world
         elif frame == 'world':
             wx, wy = vx, vy
         else:
@@ -661,14 +834,26 @@ class NativeControl:
         with self._lock:
             self._goal = None
             self._landing = False
-            if abs(vz) >= 1e-6:                                  # a climb/descent leg ends the level-flight lock
+            if abs(vz) >= 1e-6:  # a climb/descent leg ends the level-flight lock
                 self._z_lock = None
-            elif self._z_lock is None:                           # consecutive level legs share one altitude
+            elif self._z_lock is None:  # consecutive level legs share one altitude
                 self._z_lock = float(s['position'][2])
             self._takeoff_climb = False
-            self._vel = dict(vx=wx, vy=wy, vz=vz, yaw_rate=float(yaw_rate), since=now,
-                             deadline=(now + float(timeout_s)) if timeout_s is not None else None, z_ref=s['position'][2])
-        return {'ok': True, 'v_world': [round(wx, 3), round(wy, 3), round(vz, 3)], 'yaw_rate': yaw_rate, 'timeout_s': timeout_s}
+            self._vel = dict(
+                vx=wx,
+                vy=wy,
+                vz=vz,
+                yaw_rate=float(yaw_rate),
+                since=now,
+                deadline=(now + float(timeout_s)) if timeout_s is not None else None,
+                z_ref=s['position'][2],
+            )
+        return {
+            'ok': True,
+            'v_world': [round(wx, 3), round(wy, 3), round(vz, 3)],
+            'yaw_rate': yaw_rate,
+            'timeout_s': timeout_s,
+        }
 
     def stop_velocity(self) -> Dict[str, Any]:
         """End velocity mode and hold where the drone is (same as hover())."""
@@ -683,7 +868,9 @@ class NativeControl:
         log = getattr(self._ros, 'loginfo', None)
         if log is not None:
             log('[land] AUTO.LAND set, waiting for touchdown+disarm (up to %.0fs)' % timeout_s)
-        s = self._wait(lambda q: not q['armed'], timeout_s, 'touchdown+disarm', abort_if_localisation_lost=False)
+        s = self._wait(
+            lambda q: not q['armed'], timeout_s, 'touchdown+disarm', abort_if_localisation_lost=False
+        )
         if log is not None:
             log('[land] disarmed: mode=%s z=%.2f' % (s['mode'], s['position'][2]))
         with self._lock:
@@ -711,7 +898,9 @@ class NativeControl:
         with self._gimbal_command_lock:
             if self._pub_gimbal_angle is not None and self._pub_gimbal_angle.get_num_connections():
                 sent = time.monotonic()
-                self._pub_gimbal_angle.publish(self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch)))
+                self._pub_gimbal_angle.publish(
+                    self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch))
+                )
                 deadline = sent + 2.0
                 with self._gimbal_condition:
                     while True:
@@ -724,7 +913,12 @@ class NativeControl:
                             raise ControlError('gimbal did not reach the requested pitch')
                         self._gimbal_condition.wait(remaining)
                 self._gimbal_pitch = pitch
-                return {'ok': True, 'pitch': pitch, 'pitch_deg': round(math.degrees(pitch), 1), 'measured_pitch': measured}
+                return {
+                    'ok': True,
+                    'pitch': pitch,
+                    'pitch_deg': round(math.degrees(pitch), 1),
+                    'measured_pitch': measured,
+                }
             self._pub_gimbal.publish(self._Float32(data=pitch - self._gimbal_pitch))
             self._gimbal_pitch = pitch
         return {'ok': True, 'pitch': pitch, 'pitch_deg': round(math.degrees(pitch), 1)}

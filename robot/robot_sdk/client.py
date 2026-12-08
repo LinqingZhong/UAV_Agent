@@ -11,13 +11,12 @@ Every motion returns the job dict (``status='done'``). ``command(op, wait=0)`` i
 ``goal()`` submits or replaces a goal on the selected backend without waiting.
 ``stop_goal()`` holds the drone and ``land()`` lands it.
 """
+
 from __future__ import annotations
 
 import base64
 import io
 import json
-import math
-import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
@@ -35,11 +34,18 @@ class RobotClient:
     def __init__(self, host: str, port: int = 8801, *, token: str = '', timeout_s: float = 5.0):
         self.host, self.port, self.token, self.timeout_s = host, int(port), token, float(timeout_s)
         self.base = f'http://{host}:{port}'
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never through a proxy
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
 
     # ------------------------------------------------------------------ transport
-    def _request(self, method: str, path: str, body: Optional[dict] = None, *, timeout_s: Optional[float] = None,
-                 accept: str = 'application/json') -> Tuple[bytes, Dict[str, str]]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[dict] = None,
+        *,
+        timeout_s: Optional[float] = None,
+        accept: str = 'application/json',
+    ) -> Tuple[bytes, Dict[str, str]]:
         data = json.dumps(body).encode() if body is not None else None
         headers = {'Accept': accept}
         if self.token:
@@ -76,17 +82,31 @@ class RobotClient:
         return self._json('GET', '/state')['state']
 
     def local_map(self, *, include_free: bool = False) -> Dict[str, Any]:
-        return self._json('GET', '/map3d?free=1' if include_free else '/map3d',
-                          timeout_s=max(2.5, self.timeout_s) if include_free else self.timeout_s)
+        return self._json(
+            'GET',
+            '/map3d?free=1' if include_free else '/map3d',
+            timeout_s=max(2.5, self.timeout_s) if include_free else self.timeout_s,
+        )
+
+    def survey_scan(self) -> Dict[str, Any]:
+        """Read a registered scan with its capture pose and localization session."""
+        return self._json('GET', '/survey/scan')
 
     def camera_jpeg(self, *, include_range: bool = False) -> Tuple[bytes, Dict[str, Any]]:
-        raw, headers = self._request('GET', '/camera?range=1' if include_range else '/camera?depth=0', accept='image/jpeg')
+        raw, headers = self._request(
+            'GET', '/camera?range=1' if include_range else '/camera?depth=0', accept='image/jpeg'
+        )
         return raw, json.loads(headers.get('x-image-meta') or '{}')
 
     def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         import cv2
-        raw, headers = self._request('GET', f'/camera?depth={1 if with_depth else 0}', accept='image/jpeg',
-                                     timeout_s=max(self.timeout_s, 10.0))
+
+        raw, headers = self._request(
+            'GET',
+            f'/camera?depth={1 if with_depth else 0}',
+            accept='image/jpeg',
+            timeout_s=max(self.timeout_s, 10.0),
+        )
         bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             raise RobotClientError('camera frame undecodable')
@@ -97,17 +117,36 @@ class RobotClient:
         return np.ascontiguousarray(bgr[:, :, ::-1]), depth, meta
 
     # ------------------------------------------------------------------ commands
-    def command(self, op: str, *, wait: float = 0.0, timeout_s: Optional[float] = None, **params) -> Dict[str, Any]:
+    def command(
+        self, op: str, *, wait: float = 0.0, timeout_s: Optional[float] = None, **params
+    ) -> Dict[str, Any]:
         path = f'/command?wait={float(wait)}' if wait else '/command'
-        return self._json('POST', path, {'op': op, 'params': params}, timeout_s=(wait + self.timeout_s) if wait else timeout_s)
+        return self._json(
+            'POST',
+            path,
+            {'op': op, 'params': params},
+            timeout_s=(wait + self.timeout_s) if wait else timeout_s,
+        )
 
     def wait_job(self, job_id: str, timeout_s: float) -> Dict[str, Any]:
-        return self._json('GET', f'/jobs/{job_id}?wait={float(timeout_s)}', timeout_s=timeout_s + self.timeout_s)
+        return self._json(
+            'GET', f'/jobs/{job_id}?wait={float(timeout_s)}', timeout_s=timeout_s + self.timeout_s
+        )
 
-    def goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None, *,
-             frame: str = 'world', observation_stamp_s: Optional[float] = None,
-             odom_epoch: Optional[int] = None, turn_only: bool = False,
-             expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
+    def goal(
+        self,
+        x: float,
+        y: float,
+        z: Optional[float] = None,
+        yaw: Optional[float] = None,
+        *,
+        frame: str = 'world',
+        observation_stamp_s: Optional[float] = None,
+        odom_epoch: Optional[int] = None,
+        turn_only: bool = False,
+        expected_goal_id: Optional[str] = None,
+        map_context: Optional[dict] = None,
+    ) -> Dict[str, Any]:
         body = {'x': x, 'y': y, 'z': z, 'yaw': yaw}
         if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
             body.update(frame=frame, observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
@@ -115,6 +154,8 @@ class RobotClient:
             body['turn_only'] = True
         if expected_goal_id is not None:
             body['expected_goal_id'] = expected_goal_id
+        if map_context is not None:
+            body['map_context'] = map_context
         return self._json('POST', '/goal', body)
 
     def stop_goal(self, *, expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
@@ -122,11 +163,23 @@ class RobotClient:
         body = {} if expected_goal_id is None else {'expected_goal_id': expected_goal_id}
         return self._json('POST', '/goal/stop', body)
 
-    def velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
-                 timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def velocity(
+        self,
+        vx: float,
+        vy: float,
+        vz: float = 0.0,
+        *,
+        yaw_rate: float = 0.0,
+        frame: str = 'body',
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Velocity control (native backend): fly at (vx, vy, vz) - body: forward/left, world: vendor world -
         until stop_goal()/hover() or ``timeout_s``. Non-blocking; refresh while streaming."""
-        return self._json('POST', '/velocity', {'vx': vx, 'vy': vy, 'vz': vz, 'yaw_rate': yaw_rate, 'frame': frame, 'timeout_s': timeout_s})
+        return self._json(
+            'POST',
+            '/velocity',
+            {'vx': vx, 'vy': vy, 'vz': vz, 'yaw_rate': yaw_rate, 'frame': frame, 'timeout_s': timeout_s},
+        )
 
     def velocity_status(self) -> Dict[str, Any]:
         return self._json('GET', '/velocity')['velocity']
@@ -140,10 +193,20 @@ class RobotClient:
     def takeoff(self, height_m: Optional[float] = None, wait: float = 45.0) -> Dict[str, Any]:
         return self.command('takeoff', wait=wait, height_m=height_m, timeout_s=wait)
 
-    def goto(self, x: float, y: float, z: Optional[float] = None, *, yaw: Optional[float] = None, wait: float = 120.0) -> Dict[str, Any]:
+    def goto(
+        self,
+        x: float,
+        y: float,
+        z: Optional[float] = None,
+        *,
+        yaw: Optional[float] = None,
+        wait: float = 120.0,
+    ) -> Dict[str, Any]:
         return self.command('goto', wait=wait, x=x, y=y, z=z, yaw=yaw, timeout_s=wait)
 
-    def move_by(self, dx: float, dy: float, dz: float = 0.0, *, frame: str = 'body', wait: float = 60.0) -> Dict[str, Any]:
+    def move_by(
+        self, dx: float, dy: float, dz: float = 0.0, *, frame: str = 'body', wait: float = 60.0
+    ) -> Dict[str, Any]:
         return self.command('move_by', wait=wait, dx=dx, dy=dy, dz=dz, frame=frame, timeout_s=wait)
 
     def rotate(self, dyaw: float, wait: float = 20.0) -> Dict[str, Any]:

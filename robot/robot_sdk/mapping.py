@@ -1,33 +1,44 @@
 """Metric occupancy snapshots and bounded, time-ordered fleet fusion."""
+
 from __future__ import annotations
 
-from collections import OrderedDict
 import math
 import threading
-
+from collections import OrderedDict
 
 FORMAT = 'occupancy3d-v1'
 
 
 def finite_point(value):
-    return (isinstance(value, (list, tuple)) and len(value) == 3
-            and all(type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1000 for v in value))
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and all(type(v) in (int, float) and abs(v) <= 1000 and math.isfinite(v) for v in value)
+    )
 
 
 def transform(point, pose):
     x, y, z = point
     tx, ty, tz, yaw = pose
     c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-    return tx + c*x - s*y, ty + s*x + c*y, tz + z
+    return tx + c * x - s * y, ty + s * x + c * y, tz + z
 
 
 def parse_frame(data):
     if not isinstance(data, dict) or data.get('format') != FORMAT:
         raise ValueError('需要 occupancy3d-v1 地图帧')
     frame, epoch, stamp, voxel = (data.get(k) for k in ('frame_id', 'epoch', 'stamp_s', 'voxel_m'))
-    if (not isinstance(frame, str) or not 1 <= len(frame) <= 128 or not isinstance(epoch, str)
-            or not 1 <= len(epoch) <= 128 or type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0
-            or type(voxel) not in (int, float) or not .01 <= voxel <= 2):
+    if (
+        not isinstance(frame, str)
+        or not 1 <= len(frame) <= 128
+        or not isinstance(epoch, str)
+        or not 1 <= len(epoch) <= 128
+        or type(stamp) not in (int, float)
+        or not math.isfinite(stamp)
+        or stamp <= 0
+        or type(voxel) not in (int, float)
+        or not 0.01 <= voxel <= 2
+    ):
         raise ValueError('地图帧需要坐标系、定位纪元、设备时间戳和体素大小')
     points = {}
     for field in ('occupied', 'free'):
@@ -37,10 +48,18 @@ def parse_frame(data):
         points[field] = values
     pose = data.get('position')
     yaw = data.get('heading')
-    return dict(frame_id=frame, epoch=epoch, stamp_s=stamp, voxel_m=voxel, **points,
-                position=pose if finite_point(pose) else None,
-                heading=float(yaw) if type(yaw) in (int, float) and math.isfinite(yaw) else 0.0,
-                timestamp_source=data.get('timestamp_source') if data.get('timestamp_source') in ('sensor','receipt') else None)
+    return dict(
+        frame_id=frame,
+        epoch=epoch,
+        stamp_s=stamp,
+        voxel_m=voxel,
+        **points,
+        position=pose if finite_point(pose) else None,
+        heading=float(yaw) if type(yaw) in (int, float) and math.isfinite(yaw) else 0.0,
+        timestamp_source=data.get('timestamp_source')
+        if data.get('timestamp_source') in ('sensor', 'receipt')
+        else None,
+    )
 
 
 class FusionMap:
@@ -49,7 +68,7 @@ class FusionMap:
         self.voxel_m = float(config.get('voxel_m', 0.15))
         self.max_voxels = int(config.get('max_voxels', 180000))
         self.max_view = int(config.get('max_view_voxels', 16000))
-        if not .025 <= self.voxel_m <= 1 or not 1 <= self.max_view <= self.max_voxels <= 500000:
+        if not 0.025 <= self.voxel_m <= 1 or not 1 <= self.max_view <= self.max_voxels <= 500000:
             raise ValueError('融合地图的体素分辨率或容量配置无效')
         self.transforms = dict(transforms)
         self.shared_origin = any(pose is not None for pose in self.transforms.values())
@@ -118,27 +137,51 @@ class FusionMap:
             self._version += 1
 
     def _key(self, point):
-        return tuple(math.floor(x/self.voxel_m) for x in point)
+        return tuple(math.floor(x / self.voxel_m) for x in point)
 
     def view(self):
         with self._lock:
             if self._view_version != self._version:
-                stride = max(1, math.ceil(len(self.voxels)/self.max_view))
-                self._view = [[*(round((v+.5)*self.voxel_m, 4) for v in key), sorted(sources)]
-                              for i, (key, sources) in enumerate(self.voxels.items()) if i % stride == 0]
+                stride = max(1, math.ceil(len(self.voxels) / self.max_view))
+                self._view = [
+                    [*(round((v + 0.5) * self.voxel_m, 4) for v in key), sorted(sources)]
+                    for i, (key, sources) in enumerate(self.voxels.items())
+                    if i % stride == 0
+                ]
                 self._view_version = self._version
             local = {}
             positions = {}
             for device, frame in self.frames.items():
                 status = self.status.get(device, 'offline')
-                local[device] = {k: frame[k] for k in ('frame_id', 'epoch', 'voxel_m', 'occupied',
-                                                     'alignment', 'position', 'heading', 'timestamp_source')}
+                local[device] = {
+                    k: frame[k]
+                    for k in (
+                        'frame_id',
+                        'epoch',
+                        'voxel_m',
+                        'occupied',
+                        'alignment',
+                        'position',
+                        'heading',
+                        'timestamp_source',
+                    )
+                }
                 local[device]['status'] = status
                 if status == 'ready' and frame['map_pose'] is not None and frame['position'] is not None:
                     pose = frame['map_pose']
-                    positions[device] = dict(position=transform(frame['position'], pose),
-                                             heading=frame['heading']+math.radians(pose[3]))
+                    positions[device] = dict(
+                        position=transform(frame['position'], pose),
+                        heading=frame['heading'] + math.radians(pose[3]),
+                    )
             for device, status in self.status.items():
                 local.setdefault(device, {'status': status})
-            return dict(global_map=dict(voxel_m=self.voxel_m, occupied=self._view, count=len(self.voxels),
-                                        anchor=self.anchor, positions=positions), local_maps=local)
+            return dict(
+                global_map=dict(
+                    voxel_m=self.voxel_m,
+                    occupied=self._view,
+                    count=len(self.voxels),
+                    anchor=self.anchor,
+                    positions=positions,
+                ),
+                local_maps=local,
+            )

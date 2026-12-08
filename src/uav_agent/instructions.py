@@ -8,7 +8,6 @@ from .mission import label, number, point3
 from .models import Detection, EdgeModel
 from .robot import Observation
 
-
 ACTION_CLAUSE = re.compile(
     r'[。！？；;]+\s*|(?<=[.!?])\s+|[,，]?\s*\b(?:and then|then|afterwards|finally)\b\s+|'
     r'[,，]?\s*(?:然后|接着|最后|随后|并且|再(?=飞|去|找|拍|返回))\s*|'
@@ -17,17 +16,52 @@ ACTION_CLAUSE = re.compile(
     r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|向|左转|右转|转向|返回|降落|起飞|悬停|拍照|观察|报告|找)',
     re.IGNORECASE,
 )
-VIEW_COUNT = re.compile(r'\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:different\s+)?view(?:point)?s?\b|([一二三四五六七八九十两\d]+)\s*个?\s*(?:视点|视角|角度)', re.I)
-COUNTS = dict(zip(('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'), range(1, 13)))
+VIEW_COUNT = re.compile(
+    r'\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:different\s+)?view(?:point)?s?\b|([一二三四五六七八九十两\d]+)\s*个?\s*(?:视点|视角|角度)',
+    re.I,
+)
+COUNTS = dict(
+    zip(
+        ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'),
+        range(1, 13),
+    )
+)
 COUNTS.update(zip('一二三四五六七八九十', range(1, 11)))
 COUNTS['两'] = 2
 WHOLE_SUBJECT = re.compile(r'完整(?:的)?|整个|整棵|整颗|全景|\b(?:whole|entire|full outline)\b', re.I)
-CURRENT_SCENE = re.compile(r'(?:(?:the|this|that)\s+)?(?:(?:current|surrounding)\s+)?(?:scene|view|area|room)|'
-                           r'当前(?:画面|场景)|眼前(?:的)?(?:画面|场景)', re.I)
+CURRENT_SCENE = re.compile(
+    r'(?:(?:the|this|that)\s+)?(?:(?:current|surrounding)\s+)?(?:scene|view|area|room)|'
+    r'当前(?:画面|场景)|眼前(?:的)?(?:画面|场景)',
+    re.I,
+)
 VISUAL_TARGET_SKILLS = frozenset({'find', 'photograph_object'})
 EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey'}
 MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
+SAVED_MAP_SKILLS = frozenset({'load_map', 'start_mapping', 'save_map'})
 WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
+
+
+def map_action(clause: str) -> dict | None:
+    """Parse map tools separately from visual surveying; filenames never come from model generation."""
+    if re.match(r"(?:do not|don't|never)\b|不要|别", clause, re.I):
+        return None
+    if re.fullmatch(r'(?:start|begin)\s+mapping|开始建图|开始采集地图', clause, re.I):
+        return {'skill': 'start_mapping'}
+    for skill, pattern in (
+        (
+            'load_map',
+            r'(?:load|import|use)\s+(?:the\s+)?(?:saved\s+)?map\s+(.+)|(?:加载|导入|使用)(?:全局|已保存的)?地图\s*(.+)',
+        ),
+        (
+            'save_map',
+            r'(?:save|export)\s+(?:the\s+)?map\s+(?:(?:as|to)\s+)?(.+)|(?:保存|导出)(?:全局)?地图(?:为|到)?\s*(.+)',
+        ),
+    ):
+        match = re.fullmatch(pattern, clause, re.I)
+        if match:
+            name = next(group for group in match.groups() if group is not None).strip(' \'"“”「」')
+            return {'skill': skill, 'map_name': name}
+    return None
 
 
 def instruction_clauses(instruction: str) -> list[str]:
@@ -51,15 +85,24 @@ def action_choices(clause: str, *, previous_skill: str | None = None) -> str:
     """Narrow unambiguous commands before the model classifies open-ended clauses."""
     if re.match(r"(?:do not|don't|never)\b|不要|别", clause, re.I):
         return '0'
-    if (previous_skill in ('takeoff', 'move', 'wait', 'return_home') and WAIT_SECONDS.search(clause)
-            and re.match(r'(?:keep|hold|maintain)\s+(?:it|that|this|there)\s+for\b', clause, re.I)):
+    if (
+        previous_skill in ('takeoff', 'move', 'wait', 'return_home')
+        and WAIT_SECONDS.search(clause)
+        and re.match(r'(?:keep|hold|maintain)\s+(?:it|that|this|there)\s+for\b', clause, re.I)
+    ):
         return '5'
     recognized = (
         ('1', r'\b(?:find|search for|look for|locate|try to find)\b|寻找|搜索|搜寻|找'),
         ('2', r'\b(?:survey|explore|patrol)\b|巡检|巡视|探索'),
-        ('4', r'\b(?:move|turn|rotate|translate|fly forward|fly left|fly right|ascend|descend)\b|移动|左转|右转|上升|下降|前进|后退|向[前后左右上下]'),
-        ('5', r'\b(?:wait|hover|hold still|stay there)\b|\b(?:keep|hold|maintain)\s+'
-              r'(?:(?:the|this|that|same|current)\s+)*(?:altitude|height|position)\b|等待|悬停'),
+        (
+            '4',
+            r'\b(?:move|turn|rotate|translate|fly forward|fly left|fly right|ascend|descend)\b|移动|左转|右转|上升|下降|前进|后退|向[前后左右上下]',
+        ),
+        (
+            '5',
+            r'\b(?:wait|hover|hold still|stay there)\b|\b(?:keep|hold|maintain)\s+'
+            r'(?:(?:the|this|that|same|current)\s+)*(?:altitude|height|position)\b|等待|悬停',
+        ),
         ('6', r'\b(?:take off|takeoff|lift off)\b|起飞'),
         ('7', r'\b(?:return|come back|go back)\b|返回|飞回|回到'),
         ('8', r'\b(?:land|touch down)\b|降落|落地'),
@@ -70,7 +113,9 @@ def action_choices(clause: str, *, previous_skill: str | None = None) -> str:
     for choice, pattern in recognized:
         if re.search(pattern, clause, re.I):
             return choice
-    if re.search(r'\b(?:describe|inspect|photograph|take a photo|look at|in view)\b|拍照|拍摄|观察|描述', clause, re.I):
+    if re.search(
+        r'\b(?:describe|inspect|photograph|take a photo|look at|in view)\b|拍照|拍摄|观察|描述', clause, re.I
+    ):
         return '3'
     return '0123456789'
 
@@ -89,14 +134,20 @@ def explicit_search_object(clause: str) -> str | None:
     match = re.fullmatch(r'(?:please\s+)?(?:find|look for|search for|locate)\s+(.+)', clause, re.I)
     if match:
         subject = match[1].strip(' .')
-        return label(subject[1:-1] if subject.startswith('"') and subject.endswith('"') else subject, 'search object')
+        return label(
+            subject[1:-1] if subject.startswith('"') and subject.endswith('"') else subject, 'search object'
+        )
     return None
 
 
 def approach_subject(clause: str) -> str | None:
     """Read the subject of a close-approach action, preserving contextual references."""
-    match = re.fullmatch(r'(?:please\s+)?(?:(?:find|locate|look for|search for)\s+and\s+)?'
-                         r'(?:approach|(?:fly|go|move|get)\s+clos(?:e|er)\s+to)\s+(.+)', clause, re.I)
+    match = re.fullmatch(
+        r'(?:please\s+)?(?:(?:find|locate|look for|search for)\s+and\s+)?'
+        r'(?:approach|(?:fly|go|move|get)\s+clos(?:e|er)\s+to)\s+(.+)',
+        clause,
+        re.I,
+    )
     return label(match[1].strip(' .'), 'approach subject') if match else None
 
 
@@ -107,8 +158,12 @@ def object_text_requirement(phrase: str) -> tuple[str, str] | None:
         quoted, plain, object_name = match.groups()
         name = 'a sign' if object_name in ('牌子', '标牌', '招牌', '指示牌') else object_name
         return label(name, 'target object'), label(quoted or plain, 'required text')
-    match = re.fullmatch(r'(.+?)\s+(?:with(?:\s+(?:the\s+)?(?:text|label|words))?|labeled|labelled|marked)'
-                         r'\s+["“](.+?)["”]', phrase, re.I)
+    match = re.fullmatch(
+        r'(.+?)\s+(?:with(?:\s+(?:the\s+)?(?:text|label|words))?|labeled|labelled|marked)'
+        r'\s+["“](.+?)["”]',
+        phrase,
+        re.I,
+    )
     if match:
         return label(match[1], 'target object'), label(match[2], 'required text')
     return None
@@ -128,8 +183,10 @@ def photography_subject(clause: str) -> str | None:
             subject = match[1].strip(' .')
             if CURRENT_SCENE.fullmatch(subject):
                 return None
-            return label(subject[1:-1] if subject.startswith('"') and subject.endswith('"') else subject,
-                         'photography subject')
+            return label(
+                subject[1:-1] if subject.startswith('"') and subject.endswith('"') else subject,
+                'photography subject',
+            )
     return None
 
 
@@ -147,11 +204,19 @@ def motion_arguments(clause: str) -> dict:
             raise ValueError('a turn needs one explicit angle and a left or right direction')
         return {'offset_m': [0, 0, 0], 'yaw_deg': float(angle[0]) * (1 if left else -1)}
 
-    distance = re.findall(r'(\d+(?:\.\d+)?)\s*(centimeters?\b|centimetres?\b|cm\b|厘米|meters?\b|metres?\b|m\b|米)',
-                          clause, re.I)
-    directions = (r'\b(?:forward|forwards|ahead)\b|向前|往前', r'\b(?:backward|backwards|back)\b|向后|往后|后退',
-                  r'\bleft\b|向左|往左|左移', r'\bright\b|向右|往右|右移',
-                  r'\b(?:up|ascend|rise)\b|向上|上升|升高', r'\b(?:down|descend|lower)\b|向下|下降|降低')
+    distance = re.findall(
+        r'(\d+(?:\.\d+)?)\s*(centimeters?\b|centimetres?\b|cm\b|厘米|meters?\b|metres?\b|m\b|米)',
+        clause,
+        re.I,
+    )
+    directions = (
+        r'\b(?:forward|forwards|ahead)\b|向前|往前',
+        r'\b(?:backward|backwards|back)\b|向后|往后|后退',
+        r'\bleft\b|向左|往左|左移',
+        r'\bright\b|向右|往右|右移',
+        r'\b(?:up|ascend|rise)\b|向上|上升|升高',
+        r'\b(?:down|descend|lower)\b|向下|下降|降低',
+    )
     matched = [index for index, pattern in enumerate(directions) if re.search(pattern, clause, re.I)]
     if len(distance) != 1 or len(matched) != 1:
         raise ValueError('a move needs one explicit distance and one body-relative direction')
@@ -159,13 +224,17 @@ def motion_arguments(clause: str) -> dict:
     meters = float(size) / (100 if unit.lower().startswith(('c', '厘')) else 1)
     index = matched[0]
     offset = [0.0, 0.0, 0.0]
-    offset[index//2] = meters * (-1 if index % 2 else 1)
+    offset[index // 2] = meters * (-1 if index % 2 else 1)
     return {'offset_m': offset, 'yaw_deg': 0.0}
 
 
 def requested_takeoff_height(clause: str) -> float | None:
-    heights = re.findall(r'(?<![\d.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*'
-                         r'(centimeters?\b|centimetres?\b|cm\b|厘米|meters?\b|metres?\b|m\b|米)', clause, re.I)
+    heights = re.findall(
+        r'(?<![\d.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*'
+        r'(centimeters?\b|centimetres?\b|cm\b|厘米|meters?\b|metres?\b|m\b|米)',
+        clause,
+        re.I,
+    )
     if not heights:
         return None
     if len(heights) != 1:
@@ -186,19 +255,28 @@ class Step:
     approach: bool = False
     require_full_outline: bool = True
     height_m: float | None = None
+    map_name: str = ''
 
     @classmethod
     def parse(cls, raw: dict) -> Step:
         skill = raw.get('skill')
+        if skill in SAVED_MAP_SKILLS:
+            if skill == 'start_mapping':
+                return cls(skill)
+            return cls(skill, map_name=label(raw.get('map_name'), 'map name', 67))
         if skill in VISUAL_TARGET_SKILLS:
             required_text = raw.get('required_text')
             approach = raw.get('approach', False)
             require_full_outline = raw.get('require_full_outline', True)
             if type(approach) is not bool or type(require_full_outline) is not bool:
                 raise ValueError('photo approach and require_full_outline must be booleans')
-            return cls(skill, text=label(raw.get('object'), 'target object'),
-                       required_text=label(required_text, 'required text') if required_text is not None else '',
-                       approach=approach, require_full_outline=require_full_outline)
+            return cls(
+                skill,
+                text=label(raw.get('object'), 'target object'),
+                required_text=label(required_text, 'required text') if required_text is not None else '',
+                approach=approach,
+                require_full_outline=require_full_outline,
+            )
         if skill in ('inspect', 'survey'):
             question = label(raw.get('question', 'What do you see?'), 'inspection question', 240)
             count = raw.get('views', 3) if skill == 'survey' else 1
@@ -230,7 +308,11 @@ class Step:
 
 def parse_steps(value: dict) -> tuple[Step, ...]:
     entries = value.get('steps')
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 8 or any(not isinstance(item, dict) for item in entries):
+    if (
+        not isinstance(entries, list)
+        or not 1 <= len(entries) <= 8
+        or any(not isinstance(item, dict) for item in entries)
+    ):
         raise ValueError('the instruction must produce one to eight recognized skill steps')
     steps = tuple(Step.parse(raw) for raw in entries)
     if any(step.skill == 'land' for step in steps[:-1]):
@@ -241,6 +323,13 @@ def parse_steps(value: dict) -> tuple[Step, ...]:
 class InstructionModel(EdgeModel, Protocol):
     async def compile_instruction(self, instruction: str) -> dict: ...
     async def describe(self, question: str, observation: Observation) -> str: ...
-    async def frame_object(self, target: str, observation: Observation, required_text: str = '',
-                           approach: bool = False, *, suggested_box: tuple[int, int, int, int] | None = None,
-                           require_full_outline: bool = True) -> Detection: ...
+    async def frame_object(
+        self,
+        target: str,
+        observation: Observation,
+        required_text: str = '',
+        approach: bool = False,
+        *,
+        suggested_box: tuple[int, int, int, int] | None = None,
+        require_full_outline: bool = True,
+    ) -> Detection: ...

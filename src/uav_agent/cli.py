@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import json
 import math
-import os
 import sys
 import time
 import uuid
@@ -13,6 +12,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from .cloud import FleetCoordinator, run_fleet
+from .connections import fleet_specs as _fleet_specs
+from .connections import require_env
+from .connections import sdk_endpoint as _sdk_endpoint
 from .edge import EdgeAgent
 from .instruction_agent import InstructionAgent
 from .instructions import MAP_SKILLS
@@ -28,13 +30,6 @@ def read_json(path: Path) -> dict:
     if not isinstance(raw, dict):
         raise ValueError('configuration must be a JSON object')
     return raw
-
-
-def require_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise ValueError(f'missing environment variable {name}')
-    return value
 
 
 def _profile(raw: dict) -> RobotProfile:
@@ -60,8 +55,16 @@ def _profile(raw: dict) -> RobotProfile:
         raise ValueError('battery limits or waypoint_timeout_s are out of range')
     if not 1 <= field_of_view < 180:
         raise ValueError('camera_horizontal_fov_deg must be at least 1 and less than 180')
-    return RobotProfile(device, capabilities, backends, raw.get('require_planner', True), battery, timeout,
-                        return_battery_threshold=threshold, camera_horizontal_fov_deg=field_of_view)
+    return RobotProfile(
+        device,
+        capabilities,
+        backends,
+        raw.get('require_planner', True),
+        battery,
+        timeout,
+        return_battery_threshold=threshold,
+        camera_horizontal_fov_deg=field_of_view,
+    )
 
 
 def _directory(path: Path) -> Path:
@@ -73,54 +76,13 @@ def _cloud(config: dict) -> CloudChat:
     return CloudChat(config['base_url'], config['model'], token)
 
 
-def _fleet_specs(path: Path | None) -> dict:
-    from robot_sdk.fleet import DEFAULT_CONFIG, configuration, validated_specs
-
-    fleet = configuration(path or DEFAULT_CONFIG)
-    return validated_specs(fleet['devices'], fleet.get('protected_interfaces', ()))
-
-
-def _sdk_endpoint(raw: dict, fleet_specs: dict, connections: ExitStack, *,
-                  execute: bool = False) -> tuple[str, int, str]:
-    if 'host' in raw:
-        return raw['host'], int(raw.get('port', 8801)), require_env(raw['token_env'])
-
-    from robot_sdk.fleet_transport import FleetError, HttpLink, OwlLink
-
-    device = raw['id'].strip()
-    if 'port' in raw or 'token_env' in raw:
-        raise ValueError(f'{device}: port and token_env require a direct SDK host')
-    spec = fleet_specs.get(device)
-    if spec is None:
-        raise ValueError(f'{device}: device not found in the fleet inventory')
-    provider = spec.get('provider', 'owl')
-    if provider == 'owl':
-        link = OwlLink(spec)
-        connections.callback(link.close)
-        try:
-            link.open(associate=False)
-            if not link.installed:
-                raise FleetError('start the deployed SDK for this device in the fleet console first')
-            if execute:
-                link.hold_sdk()
-            if not link.is_running():
-                raise FleetError('start the deployed SDK for this device in the fleet console first')
-        except FleetError as exc:
-            raise FleetError(f'{device} · {exc}') from exc
-    elif provider == 'http':
-        link = HttpLink(spec)
-        connections.callback(link.close)
-        link.open()
-    else:
-        raise ValueError(f'{device}: unsupported fleet provider {provider}')
-    return link.host, link.port, link.token
-
-
 def _initial(agents: dict[str, EdgeAgent]) -> None:
     assignments = {key: [] for key in agents}
     points = dict.fromkeys(point.id for agent in agents.values() for point in agent.mission.waypoints)
     for id_ in points:
-        available = [key for key, agent in agents.items() if id_ in {point.id for point in agent.mission.waypoints}]
+        available = [
+            key for key, agent in agents.items() if id_ in {point.id for point in agent.mission.waypoints}
+        ]
         choice = min(available, key=lambda key: len(assignments[key]))
         assignments[choice].append(id_)
     for key, ids in assignments.items():
@@ -144,19 +106,33 @@ async def _watch_assignments(path: Path, agents: dict[str, EdgeAgent], memory: M
                         agent = agents[key]
                         mode = requested['mode']
                         ids = requested.get('viewpoints', [])
-                        supported_modes = ('execute', 'hold', 'cancel') if isinstance(agent, InstructionAgent) else (
-                            'search', 'hold', 'cancel')
+                        supported_modes = (
+                            ('execute', 'hold', 'cancel')
+                            if isinstance(agent, InstructionAgent)
+                            else ('search', 'hold', 'cancel')
+                        )
                         valid = {point.id for point in getattr(agent.mission, 'waypoints', ())}
-                        if mode not in supported_modes or not isinstance(ids, list) or (
-                                bool(ids) != (mode == 'search')) or set(ids) - valid or len(set(ids)) != len(ids):
+                        if (
+                            mode not in supported_modes
+                            or not isinstance(ids, list)
+                            or (bool(ids) != (mode == 'search'))
+                            or set(ids) - valid
+                            or len(set(ids)) != len(ids)
+                        ):
                             raise ValueError('invalid operator assignment')
                         proposals[key] = mode, tuple(ids)
                     for key, (mode, ids) in proposals.items():
                         inbox = agents[key].inbox
                         revision = inbox.current.revision + 1
                         inbox.publish(Assignment(revision, mode, ids))
-                        memory.record(key, revision, 'operator_assignment', source_revision=stamp, mode=mode,
-                                      viewpoints=ids)
+                        memory.record(
+                            key,
+                            revision,
+                            'operator_assignment',
+                            source_revision=stamp,
+                            mode=mode,
+                            viewpoints=ids,
+                        )
                     last_seen = stamp
                     last_error = None
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -167,8 +143,12 @@ async def _watch_assignments(path: Path, agents: dict[str, EdgeAgent], memory: M
         await asyncio.sleep(0.3)
 
 
-async def _run_with_watch(agents: dict[str, EdgeAgent], coordinator: FleetCoordinator | None,
-                          assignments: Path | None, memory: MissionMemory) -> list[dict]:
+async def _run_with_watch(
+    agents: dict[str, EdgeAgent],
+    coordinator: FleetCoordinator | None,
+    assignments: Path | None,
+    memory: MissionMemory,
+) -> list[dict]:
     watch = asyncio.create_task(_watch_assignments(assignments, agents, memory)) if assignments else None
     try:
         return await run_fleet(agents, coordinator)
@@ -180,15 +160,28 @@ async def _run_with_watch(agents: dict[str, EdgeAgent], coordinator: FleetCoordi
 
 async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]:
     with ExitStack() as connections:
-        return await _run_mission(args, memory, connections)
+        map_sessions = []
+        try:
+            return await _run_mission(args, memory, connections, map_sessions=map_sessions)
+        finally:
+            for session in map_sessions:
+                await session.close()
 
 
-async def _run_mission(args: argparse.Namespace, memory: MissionMemory, connections: ExitStack) -> list[dict]:
+async def _run_mission(
+    args: argparse.Namespace,
+    memory: MissionMemory,
+    connections: ExitStack,
+    *,
+    map_sessions: list | None = None,
+) -> list[dict]:
     cfg = read_json(args.config)
     mission_config = cfg['mission'].copy()
     if args.instruction:
         mission_config['instruction'] = args.instruction
     instruction_mode = 'instruction' in mission_config
+    if 'saved_maps' in cfg and not instruction_mode:
+        raise ValueError('saved_maps currently requires a single-robot instruction mission')
     if instruction_mode and (args.coordinated or len(cfg['robots']) != 1):
         raise ValueError('instruction missions use one robot with the local edge model')
     parser = InstructionMission if instruction_mode else SearchMission
@@ -210,13 +203,40 @@ async def _run_mission(args: argparse.Namespace, memory: MissionMemory, connecti
             models[key] = InternVL(*key)
         device_mission = mission
         if 'mission' in raw:
-            objective = {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
+            objective = (
+                {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
+            )
             device_mission = parser.parse({**mission_config, **raw['mission'], **objective})
-        robot = SdkRobot(*_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
-                         include_free=instruction_mode and device_mission.require_observed_free,
-                         include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth')
+        robot = SdkRobot(
+            *_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
+            include_free=instruction_mode and device_mission.require_observed_free,
+            include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth',
+        )
         initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
-        args_for_agent = RobotSkills(robot, profile, device_mission), models[key], PlanInbox(initial), memory
+        maps = None
+        if 'saved_maps' in cfg:
+            from .map_skills import MapSkills
+
+            settings = cfg['saved_maps']
+            if not isinstance(settings, dict) or not isinstance(settings.get('directory'), str):
+                raise ValueError('saved_maps.directory must be a local directory path')
+            directory = (args.config.resolve().parent / settings['directory']).resolve()
+            timeout = settings.get('localization_timeout_s', 30)
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 5 <= timeout <= 120:
+                raise ValueError('saved_maps.localization_timeout_s must be 5–120 seconds')
+            maps = MapSkills(
+                robot, profile.id, directory, initial=settings.get('initial'), localization_timeout_s=timeout
+            )
+            if maps.initial is not None:
+                maps.validate_name(maps.initial, exists=True)
+            if map_sessions is not None:
+                map_sessions.append(maps)
+        args_for_agent = (
+            RobotSkills(robot, profile, device_mission, maps=maps),
+            models[key],
+            PlanInbox(initial),
+            memory,
+        )
         if instruction_mode:
             detector = OpenVocabularyDetector(cfg['open_vocabulary']) if 'open_vocabulary' in cfg else None
             agent = InstructionAgent(*args_for_agent, open_detector=detector)
@@ -240,8 +260,14 @@ async def _run_mission(args: argparse.Namespace, memory: MissionMemory, connecti
                     report['takeoff_clearance'] = clearance
                 reports.append(report)
             else:
-                reports.append({'device': key, 'status': 'ready', 'state': state,
-                                'waypoints': [point.id for point in agent.mission.waypoints]})
+                reports.append(
+                    {
+                        'device': key,
+                        'status': 'ready',
+                        'state': state,
+                        'waypoints': [point.id for point in agent.mission.waypoints],
+                    }
+                )
         return reports
     if instruction_mode:
         agent = next(iter(agents.values()))
@@ -267,32 +293,44 @@ async def _run_mission(args: argparse.Namespace, memory: MissionMemory, connecti
 
 
 async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dict]:
-    from .simulation import FixtureModel, RoomRobot, SCENES, sample_mission
+    from .simulation import SCENES, FixtureModel, RoomRobot, sample_mission
 
     mission = sample_mission()
     scene = SCENES[args.scene]
-    if (args.scene != 'room' or args.map_limited or args.exploration_strategy != 'heuristic') and not args.instruction:
+    if (
+        args.scene != 'room' or args.map_limited or args.exploration_strategy != 'heuristic'
+    ) and not args.instruction:
         raise ValueError('select an instruction for the requested scene')
     if args.instruction:
         if not args.edge_model or args.cloud_url:
             raise ValueError('instruction simulation requires --edge-model and one local robot')
-        spec = {'instruction': args.instruction, 'exploration': {'max_actions': args.max_actions,
-                                                                  'strategy': args.exploration_strategy},
-                'timeout_s': mission.timeout_s, 'takeoff_height_m': mission.takeoff_height}
+        spec = {
+            'instruction': args.instruction,
+            'exploration': {'max_actions': args.max_actions, 'strategy': args.exploration_strategy},
+            'timeout_s': mission.timeout_s,
+            'takeoff_height_m': mission.takeoff_height,
+        }
         if not args.map_limited:
             spec['bounds'] = {'min_m': scene.lower, 'max_m': scene.upper}
         mission = InstructionMission.parse(spec)
     model = InternVL(args.edge_model, args.device) if args.edge_model else FixtureModel()
     robots, agents = {}, {}
     for index in range(2 if args.cloud_url else 1):
-        id_ = f'SIM-0{index+1}'
+        id_ = f'SIM-0{index + 1}'
         robots[id_] = RoomRobot(mission, scene=scene)
-        profile = RobotProfile(id_, frozenset({'waypoint', 'camera', 'flight', 'map3d'}), frozenset({'room_sim'}))
+        profile = RobotProfile(
+            id_, frozenset({'waypoint', 'camera', 'flight', 'map3d'}), frozenset({'room_sim'})
+        )
         agent_class = InstructionAgent if args.instruction else EdgeAgent
         initial = Assignment(1, 'execute') if args.instruction else Assignment(0, 'hold')
-        agents[id_] = agent_class(RobotSkills(robots[id_], profile, mission), model, PlanInbox(initial), memory)
-    coordinator = (FleetCoordinator(agents, CloudChat(args.cloud_url, args.cloud_model), memory, interval_s=1)
-                   if args.cloud_url else None)
+        agents[id_] = agent_class(
+            RobotSkills(robots[id_], profile, mission), model, PlanInbox(initial), memory
+        )
+    coordinator = (
+        FleetCoordinator(agents, CloudChat(args.cloud_url, args.cloud_model), memory, interval_s=1)
+        if args.cloud_url
+        else None
+    )
     if not coordinator and not args.instruction:
         _initial(agents)
     result = await _run_with_watch(agents, coordinator, args.assignments, memory)
@@ -304,20 +342,32 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
         selected = [event['data'] for event in history if event['event'] == 'view_selected']
         translates = [view['id'] for view in selected if view['distance_m'] > 0.0]
         radii = [math.hypot(*view['offset_m'][:2]) for view in selected if view['distance_m'] > 0.0]
-        report['simulation'] = {**robot.metrics(), 'scene': args.scene, 'map_limited': args.map_limited,
-                                'obstacles': len(scene.obstacles),
-                                'exploration_strategy': args.exploration_strategy,
-                                'model_viewpoint_choices': sum(view['source'] in ('edge_model', 'nearest_available')
-                                                               for view in selected),
-                                'frontier_viewpoints': sum('frontier_unknown_cells' in view for view in selected),
-                                'views_checked': len(checked), 'duplicate_views': len(checked) - len(set(checked)),
-                                'backtrack_legs': sum(view['transit'] for view in selected),
-                                'max_view_radius_m': round(max(radii, default=0.0), 2),
-                                'first_view_beyond_4m': next((i for i, radius in enumerate(radii, 1) if radius >= 4), None),
-                                'repeated_translation_choices': len(translates)-len(set(translates)),
-                                'immediate_back_and_forth': sum(a == c for a, c in zip(translates, translates[2:]))}
-        memory.record(id_, agents[id_].inbox.current.revision, 'sim_path', positions=robot.history,
-                      routes=robot.routes, metrics=report['simulation'])
+        report['simulation'] = {
+            **robot.metrics(),
+            'scene': args.scene,
+            'map_limited': args.map_limited,
+            'obstacles': len(scene.obstacles),
+            'exploration_strategy': args.exploration_strategy,
+            'model_viewpoint_choices': sum(
+                view['source'] in ('edge_model', 'nearest_available') for view in selected
+            ),
+            'frontier_viewpoints': sum('frontier_unknown_cells' in view for view in selected),
+            'views_checked': len(checked),
+            'duplicate_views': len(checked) - len(set(checked)),
+            'backtrack_legs': sum(view['transit'] for view in selected),
+            'max_view_radius_m': round(max(radii, default=0.0), 2),
+            'first_view_beyond_4m': next((i for i, radius in enumerate(radii, 1) if radius >= 4), None),
+            'repeated_translation_choices': len(translates) - len(set(translates)),
+            'immediate_back_and_forth': sum(a == c for a, c in zip(translates, translates[2:])),
+        }
+        memory.record(
+            id_,
+            agents[id_].inbox.current.revision,
+            'sim_path',
+            positions=robot.history,
+            routes=robot.routes,
+            metrics=report['simulation'],
+        )
     return result
 
 
@@ -325,26 +375,42 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Run the robot agent harness')
     commands = parser.add_subparsers(dest='command', required=True)
     simulate = commands.add_parser('simulate', help='run the indoor room simulation')
-    simulate.add_argument('--edge-model', help='local InternVL model path; omit for the deterministic fixture')
+    simulate.add_argument(
+        '--edge-model', help='local InternVL model path; omit for the deterministic fixture'
+    )
     simulate.add_argument('--device', default='cuda:0')
     simulate.add_argument('--cloud-url', help='use System 2 to coordinate two independent simulated rooms')
     simulate.add_argument('--cloud-model', default='qwen3.8-27b')
     simulate.add_argument('--instruction', help='run a free-form instruction using the local edge model')
     simulate.add_argument('--scene', choices=('room', 'dense', 'dense-empty', 'doorway'), default='room')
-    simulate.add_argument('--map-limited', action='store_true', help='omit mission bounds and use observed free space')
-    simulate.add_argument('--max-actions', type=int, default=24, help='exploration action budget for an instruction')
-    simulate.add_argument('--exploration-strategy', choices=('heuristic', 'frontier'), default='heuristic',
-                          help='filter viewpoints by observed occupancy frontiers before model selection')
-    search = commands.add_parser('run', aliases=['search'], help='check or execute a mission through the robot SDK')
+    simulate.add_argument(
+        '--map-limited', action='store_true', help='omit mission bounds and use observed free space'
+    )
+    simulate.add_argument(
+        '--max-actions', type=int, default=24, help='exploration action budget for an instruction'
+    )
+    simulate.add_argument(
+        '--exploration-strategy',
+        choices=('heuristic', 'frontier'),
+        default='heuristic',
+        help='filter viewpoints by observed occupancy frontiers before model selection',
+    )
+    search = commands.add_parser(
+        'run', aliases=['search'], help='check or execute a mission through the robot SDK'
+    )
     search.add_argument('--config', type=Path, required=True)
-    search.add_argument('--fleet-config', type=Path, help='device inventory for robots without an explicit SDK host')
+    search.add_argument(
+        '--fleet-config', type=Path, help='device inventory for robots without an explicit SDK host'
+    )
     search.add_argument('--target', help='override the visual target phrase')
     search.add_argument('--instruction', help='override the mission instruction')
     search.add_argument('--execute', action='store_true', help='send motion commands after preflight checks')
     search.add_argument('--coordinated', action='store_true', help='enable asynchronous System 2 planning')
     for command in (search, simulate):
         command.add_argument('--output', type=Path, default=Path('outputs/harness'))
-        command.add_argument('--assignments', type=Path, help='watch a revisioned operator assignment JSON file')
+        command.add_argument(
+            '--assignments', type=Path, help='watch a revisioned operator assignment JSON file'
+        )
     args = parser.parse_args(argv)
     memory = MissionMemory(_directory(args.output))
     try:

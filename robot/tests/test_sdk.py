@@ -5,6 +5,7 @@ What is asserted comes from the vendor sources (see robot_sdk/owl/topics.py):
   /control cmd = Captain task id (built-in table probed from cmd/*.msg): 20 takeoff, 102 setpoint, 100 stop, 21 landing
   goals are geometry_msgs/PoseStamped on /move_base_simple/goal, frame 'world', published once per target
 """
+
 import math
 import sys
 import threading
@@ -16,11 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sdk import client as client_mod
-from robot_sdk.owl import OwlRobot, ControlError, SafetyError, CameraError, topics
+from robot_sdk.owl import CameraError, ControlError, OwlRobot, SafetyError, topics
 from robot_sdk.owl.telemetry import Telemetry
-from robot_sdk.server import Service, serve
-from robot_sdk.sim import fake_ros
-from robot_sdk.sim import run_sim
+from robot_sdk.server import Service
+from robot_sdk.sim import fake_ros, run_sim
 from robot_sdk.sim.fake_drone import FakeDrone
 
 GOAL = topics.t('goal')
@@ -31,9 +31,11 @@ class Base(unittest.TestCase):
         self.spy = fake_ros.Spy()
         fake_ros.install(self.spy)
         self.robot = OwlRobot(drone_id=0, camera='gimbal', backend='captain').start(wait_odom_s=0)
-        self.robot.tele._max_jump_m = 1e9        # these fixtures teleport the odom; SimHttpTest keeps the real detector
+        self.robot.tele._max_jump_m = (
+            1e9  # these fixtures teleport the odom; SimHttpTest keeps the real detector
+        )
         self.robot.tele._max_yaw_jump_rad = 1e9
-        self.airborne()                                   # armed, 1 m up, OFFBOARD
+        self.airborne()  # armed, 1 m up, OFFBOARD
 
     def airborne(self, armed: bool = True, z: float = 1.0, mode: str = 'OFFBOARD'):
         self.spy.px4(mode, armed=armed)
@@ -52,6 +54,7 @@ class TelemetryTest(Base):
     def test_default_ros_node_name_is_per_process(self):
         # a fixed name would let a second OwlRobot process shut this one's node down (ROS master rule)
         import os
+
         self.assertEqual(self.robot._ros_node_name, f'robot_sdk_owl_0_{os.getpid()}')
         self.assertEqual(OwlRobot(drone_id=1, ros_node_name='fixed')._ros_node_name, 'fixed')
 
@@ -72,7 +75,7 @@ class TelemetryTest(Base):
         self.assertFalse(self.robot.state()['localisation_ok'])
         with self.assertRaises(SafetyError):
             self.robot.takeoff()
-        self.assertEqual(self.spy.control_cmds(), [])    # nothing was sent to the drone
+        self.assertEqual(self.spy.control_cmds(), [])  # nothing was sent to the drone
 
     def test_dead_vision_pose_is_unhealthy_even_with_fresh_odom(self):
         """The MID360 stalled twice in one day: FAST-LIO stops, the EKF keeps dead-reckoning and still
@@ -81,13 +84,13 @@ class TelemetryTest(Base):
         self.robot.tele._stale_s = 0.05
         self.spy.vision_enabled = False
         time.sleep(0.1)
-        self.spy.odom(0.1, 0.0, 0.0)                           # fresh EKF odom, no vision pose behind it
+        self.spy.odom(0.1, 0.0, 0.0)  # fresh EKF odom, no vision pose behind it
         s = self.robot.state()
         self.assertTrue(s['odom_fresh'])
         self.assertFalse(s['vision_fresh'])
         self.assertFalse(s['localisation_ok'])
         self.assertIn('vision', Telemetry.why_not_localised(s))
-        self.assertEqual(s['heading'], s['yaw'])                # heading falls back to the EKF yaw
+        self.assertEqual(s['heading'], s['yaw'])  # heading falls back to the EKF yaw
         with self.assertRaises(SafetyError):
             self.robot.takeoff()
         self.assertEqual(self.spy.control_cmds(), [])
@@ -98,34 +101,48 @@ class TelemetryTest(Base):
         self.spy.landed(1)
         self.spy.odom(0.0, 0.0, 1.0)
         s = self.robot.state()
-        self.assertEqual((s['landed_state'], s['grounded'], s['in_air'], s['airborne']), (1, True, False, False))
+        self.assertEqual(
+            (s['landed_state'], s['grounded'], s['in_air'], s['airborne']), (1, True, False, False)
+        )
         self.spy.landed(2)
-        self.spy.odom(0.0, 0.0, 0.0)                     # z says "floor", FCU says "flying"
+        self.spy.odom(0.0, 0.0, 0.0)  # z says "floor", FCU says "flying"
         s = self.robot.state()
-        self.assertEqual((s['landed_state'], s['grounded'], s['in_air'], s['airborne']), (2, False, True, True))
+        self.assertEqual(
+            (s['landed_state'], s['grounded'], s['in_air'], s['airborne']), (2, False, True, True)
+        )
         self.assertTrue(self.robot.health()['position_ok'])
         self.spy.landed(0)
-        self.assertFalse(self.robot.state()['grounded'])   # undefined != on ground; only a stale message gives None
+        self.assertFalse(
+            self.robot.state()['grounded']
+        )  # undefined != on ground; only a stale message gives None
 
     def test_diverged_estimate_refuses_every_motion_and_sends_nothing(self):
         """Bench incident: the vendor estimate ran away to the -1e6 clamp while still publishing at full rate."""
         self.robot.tele._max_jump_m = topics.MAX_JUMP_M
         self.robot.tele._jump_settle_s = 0.05
         self.spy.odom(-275799.0, -97332.0, -1000000.0)
-        time.sleep(0.1)                                    # past the jump settle window: this is a steady lie
+        time.sleep(0.1)  # past the jump settle window: this is a steady lie
         s = self.robot.state()
         self.assertTrue(s['odom_fresh'])
         self.assertFalse(s['localisation_ok'])
         self.assertFalse(s['position_ok'])
         self.assertIn('diverged', Telemetry.why_not_localised(s))
-        for call in (self.robot.takeoff, lambda: self.robot.goto(0.0, 0.0, 1.0), lambda: self.robot.rotate(1.0)):
+        for call in (
+            self.robot.takeoff,
+            lambda: self.robot.goto(0.0, 0.0, 1.0),
+            lambda: self.robot.rotate(1.0),
+        ):
             with self.assertRaises(SafetyError) as cm:
                 call()
             self.assertIn('diverged', str(cm.exception))
-        with self.assertRaises(ControlError):                # land_smooth: descent skipped, AUTO.LAND sent, then times out
+        with self.assertRaises(ControlError):  # land_smooth: descent skipped, AUTO.LAND sent, then times out
             self.robot.land_smooth(timeout_s=0.3)
-        self.assertEqual(self.spy.control_cmds()[-1], 21)   # landing is never refused: straight to AUTO.LAND even when diverged
-        self.assertNotIn(topics.ControlCmd.SETPOINT, self.spy.control_cmds())     # ... but nothing that flies a goal was sent
+        self.assertEqual(
+            self.spy.control_cmds()[-1], 21
+        )  # landing is never refused: straight to AUTO.LAND even when diverged
+        self.assertNotIn(
+            topics.ControlCmd.SETPOINT, self.spy.control_cmds()
+        )  # ... but nothing that flies a goal was sent
 
     def test_odom_jump_invalidates_for_the_settle_window_then_holds_mid_motion(self):
         self.robot.tele._max_jump_m = topics.MAX_JUMP_M
@@ -135,14 +152,14 @@ class TelemetryTest(Base):
 
         def jump_mid_flight():
             time.sleep(0.15)
-            self.spy.odom(12.0, 0.0, 1.0)                 # 12 m in one 150 ms sample: the estimate jumped
+            self.spy.odom(12.0, 0.0, 1.0)  # 12 m in one 150 ms sample: the estimate jumped
 
         threading.Thread(target=jump_mid_flight, daemon=True).start()
         with self.assertRaises(SafetyError) as cm:
             self.robot.goto(2.0, 0.0, 1.0, yaw=0.0, timeout_s=2)
         self.assertIn('jump', str(cm.exception))
         self.assertIn('holding', str(cm.exception))
-        self.assertEqual(self.spy.control_cmds()[-1], 100)   # hover() = STOP_TASK
+        self.assertEqual(self.spy.control_cmds()[-1], 100)  # hover() = STOP_TASK
         self.assertTrue(self.robot.state()['jump_recent'])
         self.assertFalse(self.robot.state()['localisation_ok'])
         time.sleep(0.35)
@@ -154,7 +171,7 @@ class TelemetryTest(Base):
         self.robot.ctrl._jumps_at_takeoff = 0
         self.robot.ctrl._ground_z = 0.0
         self.spy.odom(0.0, 0.0, 1.4)
-        self.spy.odom(1.5, 0.0, 1.4)                       # jump (0 -> 1.5 m in one sample)
+        self.spy.odom(1.5, 0.0, 1.4)  # jump (0 -> 1.5 m in one sample)
         self.assertEqual(self.robot.state()['jumps'], 1)
         self.later(0.15, lambda: self.spy.px4('POSCTL', armed=False))
         r = self.robot.land_smooth(descend_to_m=0.4, timeout_s=3)
@@ -168,12 +185,12 @@ class TelemetryTest(Base):
         self.spy.px4('POSCTL', armed=False)
         self.spy.odom(0.0, 0.0, 0.0)
         self.robot.tele._jump_settle_s = 0.05
-        time.sleep(0.1)                                    # the fixture drop from 1.0 to 0.0 was a "jump": let it settle
+        time.sleep(0.1)  # the fixture drop from 1.0 to 0.0 was a "jump": let it settle
         self.robot.ctrl.takeoff_progress_timeout_s = 0.3
         with self.assertRaises(ControlError) as cm:
             self.robot.takeoff(1.0, timeout_s=3)
         self.assertIn('progress', str(cm.exception))
-        self.assertEqual(self.spy.control_cmds()[-1], 100)   # STOP_TASK
+        self.assertEqual(self.spy.control_cmds()[-1], 100)  # STOP_TASK
 
     def test_goal_outside_world_limit_is_refused(self):
         self.robot.tele._max_jump_m = topics.MAX_JUMP_M
@@ -185,7 +202,10 @@ class TelemetryTest(Base):
     def test_health_reports_landed_state_and_divergence(self):
         self.spy.landed(2)
         h = self.robot.health()
-        self.assertEqual((h['landed_state'], h['position_ok'], h['jump_recent'], h['localisation_ok']), (2, True, False, True))
+        self.assertEqual(
+            (h['landed_state'], h['position_ok'], h['jump_recent'], h['localisation_ok']),
+            (2, True, False, True),
+        )
 
     def test_diverged_first_odom_is_not_taken_as_floor_reference(self):
         """Service started while the estimate was at the -1e6 clamp: that must not become ground_z forever."""
@@ -199,7 +219,7 @@ class TelemetryTest(Base):
             self.assertAlmostEqual(robot.tele.home_z(), -0.07)
         finally:
             robot.close()
-            fake_ros.install(self.spy)             # restore this test's spy for tearDown
+            fake_ros.install(self.spy)  # restore this test's spy for tearDown
 
 
 class ControlTest(Base):
@@ -208,10 +228,10 @@ class ControlTest(Base):
         ExtTakeOffTask (POSCTL->OFFBOARD loop) never gets past the mode switch. We must put it in POSCTL."""
         self.spy.px4('AUTO.LOITER', armed=False)
         self.spy.odom(0.0, 0.0, 0.0)
-        self.robot.tele._stale_s = 5.0                        # the real odom streams at 30+ Hz; this fixture does not
+        self.robot.tele._stale_s = 5.0  # the real odom streams at 30+ Hz; this fixture does not
 
         def climb():
-            time.sleep(1.3)                                   # after the 1 s settle inside ensure_posctl
+            time.sleep(1.3)  # after the 1 s settle inside ensure_posctl
             self.spy.px4('OFFBOARD', armed=True)
             self.spy.odom(0.0, 0.0, 1.0, vz=0.0)
 
@@ -221,7 +241,9 @@ class ControlTest(Base):
         calls = [c for c in self.spy.service_calls if c[0] == '/mavros/set_mode']
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]['custom_mode'], 'POSCTL')
-        self.assertEqual(self.spy.control_cmds()[0], topics.ControlCmd.TAKEOFF)   # TAKEOFF only after the mode switch
+        self.assertEqual(
+            self.spy.control_cmds()[0], topics.ControlCmd.TAKEOFF
+        )  # TAKEOFF only after the mode switch
 
     def test_takeoff_in_posctl_does_not_touch_set_mode(self):
         self.spy.px4('POSCTL', armed=False)
@@ -232,8 +254,8 @@ class ControlTest(Base):
 
     def test_takeoff_cmd_132_then_trims_height_with_one_goal(self):
         self.airborne(armed=False, z=0.0, mode='POSCTL')
-        self.later(0.05, lambda: self.airborne(True, 1.0))                  # Captain: OFFBOARD, armed, hover height
-        self.later(0.3, lambda: self.airborne(True, 1.5))                   # goal at 1.5 m reached
+        self.later(0.05, lambda: self.airborne(True, 1.0))  # Captain: OFFBOARD, armed, hover height
+        self.later(0.3, lambda: self.airborne(True, 1.5))  # goal at 1.5 m reached
         r = self.robot.takeoff(1.5)
         self.assertEqual(r['ok'], True)
         self.assertEqual(r['height_m'], 1.5)
@@ -242,7 +264,7 @@ class ControlTest(Base):
         goal = self.spy.last(GOAL)
         self.assertAlmostEqual(goal.pose.position.z, 1.5)
         self.assertEqual(goal.header.frame_id, 'world')
-        self.assertEqual(self.spy.count(GOAL), 1)                           # one goal, not a stream
+        self.assertEqual(self.spy.count(GOAL), 1)  # one goal, not a stream
 
     def test_goto_publishes_goal_then_135_once_and_arrives(self):
         self.later(0.3, lambda: self.airborne(True, 1.0) or self.spy.odom(3.0, 2.0, 1.0))
@@ -250,8 +272,8 @@ class ControlTest(Base):
         self.assertEqual(r['target'], [3.0, 2.0, 1.0])
         self.assertEqual(self.spy.count(GOAL), 1)
         order = self.spy.order()
-        self.assertLess(order.index(GOAL), len(order) - 1)                 # goal first ...
-        self.assertEqual(order[-1], '/control')                            # ... then the task cmd
+        self.assertLess(order.index(GOAL), len(order) - 1)  # goal first ...
+        self.assertEqual(order[-1], '/control')  # ... then the task cmd
         self.assertEqual(self.spy.control_cmds()[-1], topics.ControlCmd.SETPOINT)
         goal = self.spy.last(GOAL)
         self.assertEqual(goal.header.frame_id, 'world')
@@ -263,11 +285,11 @@ class ControlTest(Base):
         self.spy.odom(0.0, 0.0, 1.0, yaw=math.pi / 2)
         self.robot.set_goal(1.0, 1.0, 1.0)
         g = self.robot.ctrl.current_goal()
-        self.assertAlmostEqual(g['yaw'], math.pi / 2)                      # not snapped to 0
+        self.assertAlmostEqual(g['yaw'], math.pi / 2)  # not snapped to 0
         self.assertAlmostEqual(self.spy.last(GOAL).pose.orientation.z, math.sin(math.pi / 4))
         self.robot.set_goal(2.0, 2.0, 1.0, yaw=0.0, restart=False)
         self.assertEqual(self.spy.last(GOAL).header.seq, 1)
-        self.assertEqual(self.spy.control_cmds(), [topics.ControlCmd.SETPOINT])   # restart=False: goal only
+        self.assertEqual(self.spy.control_cmds(), [topics.ControlCmd.SETPOINT])  # restart=False: goal only
 
     def test_goto_refuses_when_not_airborne_or_low_battery(self):
         self.airborne(armed=False, z=0.0, mode='POSCTL')
@@ -282,7 +304,7 @@ class ControlTest(Base):
     def test_goto_timeout_holds_and_raises(self):
         with self.assertRaises(ControlError):
             self.robot.goto(5.0, 5.0, 1.0, timeout_s=0.3)
-        self.assertEqual(self.spy.control_cmds()[-1], 100)                # STOP_TASK sent
+        self.assertEqual(self.spy.control_cmds()[-1], 100)  # STOP_TASK sent
         self.assertIsNone(self.robot.ctrl.current_goal())
 
     def test_rotate_and_move_by_body_frame(self):
@@ -294,11 +316,13 @@ class ControlTest(Base):
             self.spy.odom(g['x'], g['y'], g['z'], yaw=g['yaw'] or 0.0)
 
         self.later(0.3, answer)
-        self.robot.move_by(3.0, 2.0)                                        # body: forward 3, left 2, yaw 0 -> world (3, 2)
+        self.robot.move_by(3.0, 2.0)  # body: forward 3, left 2, yaw 0 -> world (3, 2)
         self.assertAlmostEqual(seen['goal']['x'], 3.0)
         self.assertAlmostEqual(seen['goal']['y'], 2.0)
         self.spy.odom(3.0, 2.0, 1.0, yaw=math.pi / 2)
-        self.later(0.3, lambda: self.spy.odom(3.0, 3.0, 1.0, yaw=math.pi / 2))  # forward 1 at yaw 90 -> world y + 1
+        self.later(
+            0.3, lambda: self.spy.odom(3.0, 3.0, 1.0, yaw=math.pi / 2)
+        )  # forward 1 at yaw 90 -> world y + 1
         self.robot.move_by(1.0, 0.0)
         self.assertAlmostEqual(self.robot.ctrl.current_goal()['y'], 3.0)
 
@@ -310,7 +334,7 @@ class ControlTest(Base):
         self.assertEqual(self.spy.control_cmds()[-1], 100)
         self.assertIsNone(self.robot.ctrl.current_goal())
         self.assertEqual(r['ok'], True)
-        self.robot.set_goal(3.0, 3.0)                                       # a new goal restarts the task
+        self.robot.set_goal(3.0, 3.0)  # a new goal restarts the task
         self.assertEqual(self.spy.control_cmds()[-1], topics.ControlCmd.SETPOINT)
 
     def test_land_waits_for_disarm(self):
@@ -326,7 +350,7 @@ class ControlTest(Base):
         self.assertEqual(self.spy.control_cmds()[-1], 21)
 
     def test_land_smooth_descends_under_position_control_then_lands(self):
-        self.robot.ctrl._ground_z = 0.0                    # fixture floor is world z = 0
+        self.robot.ctrl._ground_z = 0.0  # fixture floor is world z = 0
         self.spy.odom(0.0, 0.0, 1.4)
 
         def answer():
@@ -344,12 +368,12 @@ class ControlTest(Base):
         self.assertTrue(r['landed'])
 
     def test_gimbal_delta_from_launch_default(self):
-        self.robot.set_gimbal(math.radians(30))                              # init_pitch is 20 deg, positive = down
+        self.robot.set_gimbal(math.radians(30))  # init_pitch is 20 deg, positive = down
         self.assertAlmostEqual(math.degrees(self.spy.last('/captain/delta_pitch').data), 10.0, places=6)
         self.robot.set_gimbal(math.radians(-10))
         self.assertAlmostEqual(math.degrees(self.spy.last('/captain/delta_pitch').data), -40.0, places=6)
         with self.assertRaises(ControlError):
-            self.robot.set_gimbal(math.radians(120))                        # outside [-20, 90] deg
+            self.robot.set_gimbal(math.radians(120))  # outside [-20, 90] deg
 
 
 class GroundReferenceTest(Base):
@@ -358,9 +382,9 @@ class GroundReferenceTest(Base):
 
     def test_takeoff_records_ground_z_and_airborne_follows_it(self):
         self.spy.px4('POSCTL', armed=False)
-        self.spy.odom(0.0, 0.0, 1.68)                       # drifted world z while sitting on the floor
-        self.robot.tele._home_z = 1.0                        # process started earlier, lower drift
-        self.assertTrue(self.robot.state()['airborne'])       # Telemetry alone still thinks "1.0 -> 1.68 = up"
+        self.spy.odom(0.0, 0.0, 1.68)  # drifted world z while sitting on the floor
+        self.robot.tele._home_z = 1.0  # process started earlier, lower drift
+        self.assertTrue(self.robot.state()['airborne'])  # Telemetry alone still thinks "1.0 -> 1.68 = up"
 
         def climb():
             time.sleep(0.1)
@@ -373,7 +397,7 @@ class GroundReferenceTest(Base):
         self.assertTrue(self.robot.state()['airborne'])
         self.spy.px4('POSCTL', armed=False)
         self.spy.odom(0.0, 0.0, 1.68)
-        self.assertFalse(self.robot.state()['airborne'])      # back on the (drifted) floor: not airborne
+        self.assertFalse(self.robot.state()['airborne'])  # back on the (drifted) floor: not airborne
 
     def test_land_smooth_targets_ground_plus_offset_not_world_zero(self):
         self.robot.ctrl._ground_z = 1.7
@@ -389,31 +413,41 @@ class GroundReferenceTest(Base):
 
         threading.Thread(target=answer, daemon=True).start()
         self.robot.land_smooth(descend_to_m=0.4, timeout_s=5)
-        self.assertAlmostEqual(seen[0]['z'], 2.1)             # 1.7 + 0.4, never 0.4 (1.3 m below the floor)
+        self.assertAlmostEqual(seen[0]['z'], 2.1)  # 1.7 + 0.4, never 0.4 (1.3 m below the floor)
 
     def test_teleop_height_limits_follow_ground_reference(self):
         from robot_sdk.teleop import Teleop
+
         self.robot.ctrl._ground_z = 1.7
         self.spy.odom(0.0, 0.0, 2.7)
         alive = threading.Event()
 
-        def refresh():                                       # keep odom fresh like the real drone does
+        def refresh():  # keep odom fresh like the real drone does
             while not alive.wait(0.1):
                 self.spy.odom(0.0, 0.0, 2.7)
 
         threading.Thread(target=refresh, daemon=True).start()
-        teleop = Teleop(self.robot, threading.Lock(), rate_hz=50.0, speed_mps=1.0, max_lead_m=0.5,
-                        max_height_m=3.0, min_height_m=0.3)
+        teleop = Teleop(
+            self.robot,
+            threading.Lock(),
+            rate_hz=50.0,
+            speed_mps=1.0,
+            max_lead_m=0.5,
+            max_height_m=3.0,
+            min_height_m=0.3,
+        )
         t_end = time.monotonic() + 1.5
         while time.monotonic() < t_end:
-            teleop.update(['f'])                              # hold "down" long enough to hit the floor limit
+            teleop.update(['f'])  # hold "down" long enough to hit the floor limit
             time.sleep(0.02)
-        self.assertAlmostEqual(teleop.status()['target']['z'], 2.0, places=1)      # 1.7 + 0.3
+        self.assertAlmostEqual(teleop.status()['target']['z'], 2.0, places=1)  # 1.7 + 0.3
         t_end = time.monotonic() + 10.0
-        while time.monotonic() < t_end and teleop.status()['target']['z'] < 4.69:   # ticks are slower than rate on Windows
-            teleop.update(['r'])                              # hold "up" long enough to hit the ceiling
+        while (
+            time.monotonic() < t_end and teleop.status()['target']['z'] < 4.69
+        ):  # ticks are slower than rate on Windows
+            teleop.update(['r'])  # hold "up" long enough to hit the ceiling
             time.sleep(0.02)
-        self.assertAlmostEqual(teleop.status()['target']['z'], 4.7, places=1)      # 1.7 + 3.0
+        self.assertAlmostEqual(teleop.status()['target']['z'], 4.7, places=1)  # 1.7 + 3.0
         teleop.stop()
         alive.set()
 
@@ -422,7 +456,7 @@ class CameraTest(Base):
     def test_grab_rgb_and_stale(self):
         self.spy.image()
         rgb, depth, meta = self.robot.camera()
-        self.assertEqual(rgb.shape[2], 3)                                   # FakeDrone streams 320x180 at 5 Hz; the 8x6 injection races it
+        self.assertEqual(rgb.shape[2], 3)  # FakeDrone streams 320x180 at 5 Hz; the 8x6 injection races it
         self.assertGreater(rgb.shape[0], 0)
         self.assertIsNone(depth)
         self.assertEqual(meta['topic'], topics.t('camera_gimbal'))
@@ -438,7 +472,10 @@ class SimHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.srv, cls.robot, cls.drone, cls.spy = run_sim.build(
-            port=0, token='secret', teleop_cfg={'rate_hz': 10.0, 'speed_mps': 1.0, 'deadman_s': 0.5, 'max_lead_m': 0.5})
+            port=0,
+            token='secret',
+            teleop_cfg={'rate_hz': 10.0, 'speed_mps': 1.0, 'deadman_s': 0.5, 'max_lead_m': 0.5},
+        )
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
@@ -481,18 +518,25 @@ class SimHttpTest(unittest.TestCase):
         self.assertAlmostEqual(s['battery_voltage'], 15.8)
         self.assertAlmostEqual(s['battery_fraction'], 0.9)
         rgb, depth, meta = c.camera()
-        self.assertEqual(rgb.shape[2], 3)                                   # FakeDrone streams 320x180 at 5 Hz; the 8x6 injection races it
+        self.assertEqual(rgb.shape[2], 3)  # FakeDrone streams 320x180 at 5 Hz; the 8x6 injection races it
         self.assertGreater(rgb.shape[0], 0)
         self.assertIsNone(depth)
         self.assertEqual(meta['topic'], topics.t('camera_gimbal'))
-        self.assertEqual([c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode'][0], 'OFFBOARD')   # native: OFFBOARD then arm
-        self.assertTrue(self.spy.service_calls[[c[0] for c in self.spy.service_calls].index('/mavros/cmd/arming')][1]['value'])
+        self.assertEqual(
+            [c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode'][0],
+            'OFFBOARD',
+        )  # native: OFFBOARD then arm
+        self.assertTrue(
+            self.spy.service_calls[[c[0] for c in self.spy.service_calls].index('/mavros/cmd/arming')][1][
+                'value'
+            ]
+        )
 
     def test_goto_over_http_moves_fake_drone(self):
         c = self.client()
         r = c.goto(0.8, 0.0, 1.0, yaw=0.0, wait=10)
         self.assertEqual(r['status'], 'done', r)
-        x, y, z = c.state()['position']                                    # arrival radius is 0.3 m
+        x, y, z = c.state()['position']  # arrival radius is 0.3 m
         self.assertAlmostEqual(x, 0.8, delta=0.35)
         self.assertAlmostEqual(y, 0.0, delta=0.1)
         self.assertAlmostEqual(z, 1.0, delta=0.1)
@@ -503,18 +547,18 @@ class SimHttpTest(unittest.TestCase):
         x0 = c.state()['position'][0]
         t0 = time.monotonic()
         st = {}
-        while time.monotonic() - t0 < 1.0:                                   # hold 'w' for 1 s at 10 Hz
+        while time.monotonic() - t0 < 1.0:  # hold 'w' for 1 s at 10 Hz
             st = c.teleop(['w'])
             time.sleep(0.1)
         self.assertTrue(st['active'])
         self.assertEqual(st['keys'], ['forward'])
         x1 = c.state()['position'][0]
-        self.assertGreater(x1 - x0, 0.6)                                     # ~1 m/s
+        self.assertGreater(x1 - x0, 0.6)  # ~1 m/s
         self.assertLess(x1 - x0, 1.6)
-        st = c.teleop([])                                                    # release -> hold at once
+        st = c.teleop([])  # release -> hold at once
         self.assertFalse(st['active'])
         self.assertEqual(st['last_stop'], 'keys released')
-        self.assertFalse(self.robot.ctrl.current_goal())                   # released -> goal cleared, reference holds
+        self.assertFalse(self.robot.ctrl.current_goal())  # released -> goal cleared, reference holds
         x2 = c.state()['position'][0]
         time.sleep(0.4)
         self.assertAlmostEqual(c.state()['position'][0], x2, delta=0.05)
@@ -534,7 +578,7 @@ class SimHttpTest(unittest.TestCase):
             c.teleop(['e'])
             time.sleep(0.1)
         c.teleop([])
-        self.assertLess(c.state()['yaw'] - yaw0, -0.2)                       # turned right = clockwise = yaw decreases
+        self.assertLess(c.state()['yaw'] - yaw0, -0.2)  # turned right = clockwise = yaw decreases
         for _ in range(4):
             c.teleop(['f'])
             time.sleep(0.1)
@@ -544,7 +588,7 @@ class SimHttpTest(unittest.TestCase):
     def test_keyboard_deadman_holds_without_updates(self):
         c = self.client()
         c.teleop(['d'])
-        time.sleep(1.2)                                                      # no updates -> deadman after 0.5 s
+        time.sleep(1.2)  # no updates -> deadman after 0.5 s
         st = self.srv.RequestHandlerClass.svc.teleop.status()
         self.assertFalse(st['active'])
         self.assertTrue(st['last_stop'].startswith('deadman'), st)
@@ -558,7 +602,7 @@ class SimHttpTest(unittest.TestCase):
         with self.assertRaises(client_mod.RobotClientError) as cm:
             c.command('goto', x=0.0, y=0.0, z=1.0)
         self.assertIn('another motion', str(cm.exception))
-        self.assertEqual(c.hover()['status'], 'done')                       # hover interrupts teleop
+        self.assertEqual(c.hover()['status'], 'done')  # hover interrupts teleop
         st = c.teleop(['w'])
         self.assertTrue(st['active'])
         with self.assertRaises(client_mod.RobotClientError):
@@ -573,7 +617,7 @@ class SimHttpTest(unittest.TestCase):
         self.assertFalse(s['armed'])
         self.assertAlmostEqual(s['position'][2], 0.0, delta=0.05)
         modes = [c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode']
-        self.assertEqual(modes[-1], 'AUTO.LAND')                            # descent under position control, then AUTO.LAND
+        self.assertEqual(modes[-1], 'AUTO.LAND')  # descent under position control, then AUTO.LAND
         self.assertEqual(self.drone.state()['mode'], 'POSCTL')
 
 
@@ -584,7 +628,7 @@ class ServiceUnitTest(Base):
         with self.assertRaises(SafetyError):
             svc.teleop.update(['w'])
         self.assertFalse(svc.teleop.active)
-        self.assertFalse(svc.motion_lock.locked())                          # lock released on failure
+        self.assertFalse(svc.motion_lock.locked())  # lock released on failure
         self.assertEqual(self.spy.count(GOAL), 0)
 
     def test_unknown_op(self):
@@ -622,7 +666,7 @@ class NativeBackendTest(unittest.TestCase):
         arms = [c[1].get('value') for c in self.spy.service_calls if c[0] == '/mavros/cmd/arming']
         self.assertEqual(calls[0], 'OFFBOARD')
         self.assertEqual(arms, [True])
-        self.assertEqual(self.spy.control_cmds(), [])                       # no Captain command at all
+        self.assertEqual(self.spy.control_cmds(), [])  # no Captain command at all
         s = self.robot.state()
         self.assertEqual(s['mode'], 'OFFBOARD')
         self.assertTrue(s['airborne'])
@@ -632,7 +676,7 @@ class NativeBackendTest(unittest.TestCase):
         # the stream must be running well before OFFBOARD is requested (PX4 needs a live setpoint stream)
         stream_at = next(ts for t, _, ts in self.spy.published if t == '/mavros/setpoint_raw/local')
         mode_at = self.spy.service_times[0]
-        self.assertGreaterEqual(mode_at - stream_at, 1.2 - 0.05)             # TJK warm-up: >= 1.2 s of stream first
+        self.assertGreaterEqual(mode_at - stream_at, 1.2 - 0.05)  # TJK warm-up: >= 1.2 s of stream first
         # every setpoint is in the mavros 'map' frame: world (x,y,z) -> (-y, x, z)
         m = self.setpoint_msgs()[-1]
         px, py, pz = self.drone.pos
@@ -640,7 +684,7 @@ class NativeBackendTest(unittest.TestCase):
         self.assertAlmostEqual(m.position.y, px, places=3)
         self.assertAlmostEqual(m.position.z, pz, delta=0.25)
         self.assertEqual(m.header.frame_id, 'map')
-        self.assertEqual(m.coordinate_frame, 1)                              # FRAME_LOCAL_NED
+        self.assertEqual(m.coordinate_frame, 1)  # FRAME_LOCAL_NED
 
     def test_hold_setpoint_yaw_is_the_vendor_map_yaw_of_the_current_heading(self):
         """Owl 2026-12-03: the yaw transform carried an extra pi (copied from TJK) and every hold became a 180 deg
@@ -652,13 +696,19 @@ class NativeBackendTest(unittest.TestCase):
         s = self.robot.state()
         self.assertAlmostEqual(m.yaw, topics.world_yaw_to_map(s['heading']), delta=math.radians(3))
         self.assertAlmostEqual(topics.map_yaw_to_world(m.yaw), s['heading'], delta=math.radians(3))
-        self.assertEqual(int(m.type_mask) & 2048, 2048)                           # IGNORE_YAW_RATE (mavros 1.17): hold, not a rate
-        self.assertEqual(topics.world_yaw_to_map(0.3), math.remainder(0.3 + math.pi / 2, 2 * math.pi))   # vendor world2Map, not +3pi/2
+        self.assertEqual(int(m.type_mask) & 2048, 2048)  # IGNORE_YAW_RATE (mavros 1.17): hold, not a rate
+        self.assertEqual(
+            topics.world_yaw_to_map(0.3), math.remainder(0.3 + math.pi / 2, 2 * math.pi)
+        )  # vendor world2Map, not +3pi/2
         self.assertAlmostEqual(topics.map_yaw_to_world(topics.world_yaw_to_map(2.9)), 2.9, places=9)
-        self.assertLess(abs(math.remainder(self.drone.yaw, 2 * math.pi)), 0.05)   # holding never turned the airframe
-        self.robot.set_velocity(0.0, 0.0, 0.0, yaw_rate=0.4, timeout_s=1.0)       # a rate command ignores yaw instead
+        self.assertLess(
+            abs(math.remainder(self.drone.yaw, 2 * math.pi)), 0.05
+        )  # holding never turned the airframe
+        self.robot.set_velocity(
+            0.0, 0.0, 0.0, yaw_rate=0.4, timeout_s=1.0
+        )  # a rate command ignores yaw instead
         time.sleep(0.3)
-        self.assertEqual(int(self.setpoint_msgs()[-1].type_mask) & 1024, 1024)    # IGNORE_YAW (mavros 1.17)
+        self.assertEqual(int(self.setpoint_msgs()[-1].type_mask) & 1024, 1024)  # IGNORE_YAW (mavros 1.17)
 
     def test_unsolicited_yaw_spin_engages_autoland(self):
         """Owl 2026-12-03: the airframe spun 7 turns and nothing in the SDK reacted. Now an unsolicited heading
@@ -669,12 +719,15 @@ class NativeBackendTest(unittest.TestCase):
 
         def spin():
             while time.time() - t0 < 5.0 and self.drone.armed:
-                self.drone.yaw += math.radians(6.0)              # ~600 deg/s injected; the SDK itself asks <= 45 deg/s
+                self.drone.yaw += math.radians(6.0)  # ~600 deg/s injected; the SDK itself asks <= 45 deg/s
                 time.sleep(0.01)
+
         threading.Thread(target=spin, daemon=True).start()
         s = self.robot.state()
         try:
-            self.robot.goto(s['position'][0] + 1.0, s['position'][1], timeout_s=10)   # a goal that takes ~1 s: the guard fires first
+            self.robot.goto(
+                s['position'][0] + 1.0, s['position'][1], timeout_s=10
+            )  # a goal that takes ~1 s: the guard fires first
         except SafetyError as exc:
             err = exc
         self.assertIsNotNone(err)
@@ -683,8 +736,11 @@ class NativeBackendTest(unittest.TestCase):
         deadline = time.time() + 15
         while self.drone.armed and time.time() < deadline:
             time.sleep(0.1)
-        self.assertFalse(self.drone.armed, 'mode=%s task=%s z=%.2f tick_errors=%r' % (
-            self.drone.mode, self.drone.task, self.drone.pos[2], self.robot.ctrl.tick_errors))   # AUTO.LAND ran to touchdown + disarm
+        self.assertFalse(
+            self.drone.armed,
+            'mode=%s task=%s z=%.2f tick_errors=%r'
+            % (self.drone.mode, self.drone.task, self.drone.pos[2], self.robot.ctrl.tick_errors),
+        )  # AUTO.LAND ran to touchdown + disarm
 
     def test_velocity_mode_holds_altitude_against_an_estimator_vz_bias(self):
         """Owl 2026-12-03: in velocity mode PX4 only holds the *estimated* vz = 0; under tilt/prop wash that estimate
@@ -692,15 +748,15 @@ class NativeBackendTest(unittest.TestCase):
         measured z while vz = 0, and leaves a commanded vz alone."""
         self.robot.takeoff(1.0, timeout_s=15)
         z0 = self.robot.state()['position'][2]
-        self.drone.vel_bias_z = 0.15                              # the FCU does not see this
+        self.drone.vel_bias_z = 0.15  # the FCU does not see this
         self.robot.set_velocity(0.3, 0.0, 0.0, timeout_s=2.0)
         time.sleep(2.2)
         s = self.robot.state()
-        self.assertGreater(s['position'][0], 0.4)                 # still flies forward
-        self.assertLess(abs(s['position'][2] - z0), 0.10)         # ...without climbing (P loop: bias/K = 0.075 m)
+        self.assertGreater(s['position'][0], 0.4)  # still flies forward
+        self.assertLess(abs(s['position'][2] - z0), 0.10)  # ...without climbing (P loop: bias/K = 0.075 m)
         self.drone.vel_bias_z = 0.0
         z1 = s['position'][2]
-        self.robot.set_velocity(0.0, 0.0, 0.2, timeout_s=1.0)     # a commanded climb is not fought by the hold
+        self.robot.set_velocity(0.0, 0.0, 0.2, timeout_s=1.0)  # a commanded climb is not fought by the hold
         time.sleep(1.2)
         self.assertGreater(self.robot.state()['position'][2] - z1, 0.12)
 
@@ -711,10 +767,12 @@ class NativeBackendTest(unittest.TestCase):
         y0 = self.drone.yaw
         self.robot.set_velocity(0.0, 0.0, 0.0, yaw_rate=0.4, timeout_s=1.0)
         time.sleep(0.5)
-        self.assertEqual(int(self.setpoint_msgs()[-1].type_mask) & 2048, 0)   # yaw rate not ignored while it is commanded
+        self.assertEqual(
+            int(self.setpoint_msgs()[-1].type_mask) & 2048, 0
+        )  # yaw rate not ignored while it is commanded
         time.sleep(0.6)
         self.robot.stop_velocity()
-        self.assertAlmostEqual(self.drone.yaw - y0, 0.4, delta=0.1)        # CCW (world yaw increases)
+        self.assertAlmostEqual(self.drone.yaw - y0, 0.4, delta=0.1)  # CCW (world yaw increases)
 
     def test_hold_mode_trims_out_a_height_loop_bias(self):
         """Owl 2026-12-03: once the airframe had moved horizontally, PX4's height loop carried a steady bias and
@@ -722,12 +780,12 @@ class NativeBackendTest(unittest.TestCase):
         reference until the measured altitude stops rising."""
         self.robot.takeoff(1.0, timeout_s=15)
         z0 = self.robot.state()['position'][2]
-        self.drone.hold_z_offset = 0.12                              # the FCU settles 12 cm above whatever it is asked
-        self.robot.set_velocity(0.25, 0.0, 0.0, timeout_s=1.0)       # one leg, then the deadman holds
+        self.drone.hold_z_offset = 0.12  # the FCU settles 12 cm above whatever it is asked
+        self.robot.set_velocity(0.25, 0.0, 0.0, timeout_s=1.0)  # one leg, then the deadman holds
         time.sleep(6.0)
         s = self.robot.state()
-        self.assertLess(abs(s['position'][2] - z0), 0.05)            # back at the pre-leg altitude
-        self.assertLess(self.robot.ctrl._z_trim, -0.08)              # ...because the reference was trimmed down
+        self.assertLess(abs(s['position'][2] - z0), 0.05)  # back at the pre-leg altitude
+        self.assertLess(self.robot.ctrl._z_trim, -0.08)  # ...because the reference was trimmed down
         self.assertGreater(s['position'][0], 0.15)
 
     def test_takeoff_reference_is_not_trimmed_while_climbing(self):
@@ -749,11 +807,13 @@ class NativeBackendTest(unittest.TestCase):
             self.robot.set_velocity(0.25, 0.0, 0.0, timeout_s=0.3)
             z_ref = self.robot.ctrl._z_lock
             self.assertIsNotNone(z_ref)
-            time.sleep(0.9)                                           # deadman fired, hold published
+            time.sleep(0.9)  # deadman fired, hold published
             self.assertAlmostEqual(self.robot.ctrl._hold['z'], z_ref, places=6)
             self.robot.hover()
             self.assertAlmostEqual(self.robot.ctrl._hold['z'], z_ref, places=6)
-        self.robot.set_velocity(0.0, 0.0, 0.3, timeout_s=0.5)         # an up leg: the altitude it reached is the reference
+        self.robot.set_velocity(
+            0.0, 0.0, 0.3, timeout_s=0.5
+        )  # an up leg: the altitude it reached is the reference
         self.assertIsNone(self.robot.ctrl._z_lock)
         time.sleep(1.2)
         self.assertAlmostEqual(self.robot.ctrl._hold['z'], self.robot.state()['position'][2], delta=0.1)
@@ -767,9 +827,9 @@ class NativeBackendTest(unittest.TestCase):
         self.assertAlmostEqual(s['position'][1], 1.0, delta=0.3)
         self.assertAlmostEqual(s['position'][2], 1.5, delta=0.3)
         self.assertAlmostEqual(s['yaw'], math.pi / 2, delta=math.radians(6))
-        self.robot.hover()                                                   # freeze the reference where it is, then it must not drift
+        self.robot.hover()  # freeze the reference where it is, then it must not drift
         pos = list(s['position'])
-        time.sleep(2.0)                                                      # settles on the goal, then the reference holds: no drift
+        time.sleep(2.0)  # settles on the goal, then the reference holds: no drift
         self.assertLess(math.dist(self.robot.state()['position'], pos), 0.1)
 
     def test_set_goal_is_non_blocking_and_rate_limited(self):
@@ -777,22 +837,22 @@ class NativeBackendTest(unittest.TestCase):
         self.robot.set_goal(3.0, 0.0, 1.0, yaw=0.0)
         time.sleep(0.5)
         s = self.robot.state()
-        self.assertGreater(s['position'][0], 0.05)                           # moving
-        self.assertLess(s['position'][0], 1.0)                               # ... but not teleported: <= 1 m/s
+        self.assertGreater(s['position'][0], 0.05)  # moving
+        self.assertLess(s['position'][0], 1.0)  # ... but not teleported: <= 1 m/s
         self.assertAlmostEqual(self.robot.ctrl.current_goal()['x'], 3.0)
 
     def test_velocity_mode_body_frame_moves_then_stop_holds(self):
         self.robot.takeoff(1.0, timeout_s=15)
-        self.robot.rotate(math.radians(90), timeout_s=10)                    # face +y
-        r = self.robot.set_velocity(0.5, 0.0, 0.0, timeout_s=None)           # body forward 0.5 m/s = world +y
+        self.robot.rotate(math.radians(90), timeout_s=10)  # face +y
+        r = self.robot.set_velocity(0.5, 0.0, 0.0, timeout_s=None)  # body forward 0.5 m/s = world +y
         self.assertAlmostEqual(r['v_world'][1], 0.5, places=2)
-        self.assertAlmostEqual(r['v_world'][0], 0.0, places=1)              # heading residual after rotate: small x leak
+        self.assertAlmostEqual(r['v_world'][0], 0.0, places=1)  # heading residual after rotate: small x leak
         time.sleep(1.0)
         s = self.robot.state()
         self.assertGreater(s['position'][1], 0.3)
         self.assertTrue(self.robot.velocity_status()['active'])
         m = self.setpoint_msgs()[-1]
-        self.assertEqual(m.type_mask & 0x7, 0x7)                            # position ignored -> pure velocity
+        self.assertEqual(m.type_mask & 0x7, 0x7)  # position ignored -> pure velocity
         self.robot.stop_velocity()
         time.sleep(0.6)
         self.assertFalse(self.robot.velocity_status()['active'])
@@ -800,7 +860,7 @@ class NativeBackendTest(unittest.TestCase):
         time.sleep(0.8)
         self.assertLess(math.dist(self.robot.state()['position'], p1), 0.15)  # holds where it stopped
         m = self.setpoint_msgs()[-1]
-        self.assertEqual(m.type_mask & 0x7, 0)                              # back to position control
+        self.assertEqual(m.type_mask & 0x7, 0)  # back to position control
 
     def test_velocity_timeout_is_a_deadman(self):
         self.robot.takeoff(1.0, timeout_s=15)
@@ -821,19 +881,21 @@ class NativeBackendTest(unittest.TestCase):
         self.assertTrue(s['vision_fresh'])
         self.assertAlmostEqual(abs(math.remainder(s['yaw'] - s['heading'], 2 * math.pi)), math.pi, delta=0.05)
         p0 = list(s['position'])
-        r = self.robot.set_velocity(0.5, 0.0, 0.0, timeout_s=None)           # body forward = world +x (true yaw 0)
+        r = self.robot.set_velocity(0.5, 0.0, 0.0, timeout_s=None)  # body forward = world +x (true yaw 0)
         self.assertAlmostEqual(r['v_world'][0], 0.5, places=2)
         self.assertAlmostEqual(r['v_world'][1], 0.0, places=2)
         time.sleep(1.0)
         self.robot.stop_velocity()
         s1 = self.robot.state()
-        self.assertGreater(s1['position'][0] - p0[0], 0.3)                   # moved +x: the nose direction
+        self.assertGreater(s1['position'][0] - p0[0], 0.3)  # moved +x: the nose direction
         self.assertLess(abs(s1['position'][1] - p0[1]), 0.1)
-        self.assertLess(abs(math.remainder(self.drone.yaw, 2 * math.pi)), 0.05)   # never spun to the flipped yaw
-        r = self.robot.move_by(0.8, 0.0, frame='body', timeout_s=5)         # move_by / set_yaw: same heading
-        self.assertGreater(r['position'][0], s1['position'][0] + 0.3)       # (goto arrives within 0.3 m)
+        self.assertLess(
+            abs(math.remainder(self.drone.yaw, 2 * math.pi)), 0.05
+        )  # never spun to the flipped yaw
+        r = self.robot.move_by(0.8, 0.0, frame='body', timeout_s=5)  # move_by / set_yaw: same heading
+        self.assertGreater(r['position'][0], s1['position'][0] + 0.3)  # (goto arrives within 0.3 m)
         self.robot.set_yaw(0.5, timeout_s=5)
-        self.assertAlmostEqual(self.drone.yaw, 0.5, delta=0.1)               # goto's yaw tolerance is 5 deg
+        self.assertAlmostEqual(self.drone.yaw, 0.5, delta=0.1)  # goto's yaw tolerance is 5 deg
         self.assertAlmostEqual(self.robot.state()['heading'], 0.5, delta=0.1)
 
     def test_velocity_clamped_to_max_vel_and_refused_on_ground(self):
@@ -855,23 +917,23 @@ class NativeBackendTest(unittest.TestCase):
         self.assertEqual(modes[-1], 'AUTO.LAND')
 
     def test_arm_refused_without_live_stream(self):
-        self.spy.armed_allowed = False                                        # PX4 refuses (e.g. no RC, SD card check): must not fly
+        self.spy.armed_allowed = False  # PX4 refuses (e.g. no RC, SD card check): must not fly
         with self.assertRaises(ControlError):
             self.robot.takeoff(1.0, timeout_s=10)
         self.assertFalse(self.robot.state()['armed'])
         modes = [c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode']
-        self.assertEqual(modes[-1], 'POSCTL')                                # put back where it was
+        self.assertEqual(modes[-1], 'POSCTL')  # put back where it was
 
     def test_conflicting_setpoint_publisher_refuses_takeoff(self):
         """A registered-but-silent vendor node is fine; a real foreign stream is not (measured before OFFBOARD)."""
         self.robot.ctrl._conflicts = {'/mavros_controller'}
-        self.spy.extra_stream = True                                   # fake: someone else publishes 30 Hz on the topic
+        self.spy.extra_stream = True  # fake: someone else publishes 30 Hz on the topic
         with self.assertRaises(SafetyError) as cm:
             self.robot.takeoff(1.0, timeout_s=5)
         self.assertIn('foreign setpoints', str(cm.exception))
         self.assertFalse(self.robot.state()['armed'])
         modes = [c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode']
-        self.assertEqual(modes, [])                                    # refused before touching the FCU
+        self.assertEqual(modes, [])  # refused before touching the FCU
 
 
 if __name__ == '__main__':

@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 
 from .free_space import FreeSpace
 
-
 Cell = tuple[int, int]
 
 
@@ -53,8 +52,11 @@ class FrontierMap:
     def boundaries(self, in_bounds: Callable[[Cell], bool]) -> list[dict[Cell, tuple[Cell, ...]]]:
         edges = {}
         for cell in self.free:
-            unknown = tuple(other for other in neighbors(cell)
-                            if other not in self.free and other not in self.occupied and in_bounds(other))
+            unknown = tuple(
+                other
+                for other in neighbors(cell)
+                if other not in self.free and other not in self.occupied and in_bounds(other)
+            )
             if unknown:
                 edges[cell] = unknown
         pending = set(edges)
@@ -78,11 +80,14 @@ class FrontierMap:
     def _visible(self, start: Cell, end: Cell) -> bool:
         dx, dy = end[0] - start[0], end[1] - start[1]
         steps = max(abs(dx), abs(dy))
-        return all((start[0] + round(dx*i/steps), start[1] + round(dy*i/steps)) in self.free
-                   for i in range(steps))
+        return all(
+            (start[0] + round(dx * i / steps), start[1] + round(dy * i / steps)) in self.free
+            for i in range(steps)
+        )
 
-    def observations(self, position: tuple, heading_deg: float, fov_deg: float,
-                     groups: list[dict[Cell, tuple[Cell, ...]]]) -> list[FrontierObservation]:
+    def observations(
+        self, position: tuple, heading_deg: float, fov_deg: float, groups: list[dict[Cell, tuple[Cell, ...]]]
+    ) -> list[FrontierObservation]:
         origin = self.cell(position)
         if origin not in self.free:
             return []
@@ -97,14 +102,21 @@ class FrontierMap:
                     continue
                 for neighbor in unknown:
                     u, v = self.center(neighbor)
-                    yaw = math.degrees(math.atan2(v-y, u-x))
+                    yaw = math.degrees(math.atan2(v - y, u - x))
                     visible.append((distance, yaw, neighbor))
             if not visible:
                 continue
-            distance, yaw, _ = min(visible, key=lambda item: (
-                item[0] + 0.002*abs(math.remainder(item[1]-heading_deg, 360)), item[2]))
-            gain = len({other for _, bearing, other in visible
-                        if abs(math.remainder(bearing-yaw, 360)) <= fov_deg/2})
+            distance, yaw, _ = min(
+                visible,
+                key=lambda item: (item[0] + 0.002 * abs(math.remainder(item[1] - heading_deg, 360)), item[2]),
+            )
+            gain = len(
+                {
+                    other
+                    for _, bearing, other in visible
+                    if abs(math.remainder(bearing - yaw, 360)) <= fov_deg / 2
+                }
+            )
             options.append(FrontierObservation(yaw, gain, distance))
         return options
 

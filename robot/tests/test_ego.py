@@ -1,4 +1,5 @@
 """Regression coverage for the OWL planner boundary, using the local fake ROS graph."""
+
 import math
 import sys
 import threading
@@ -9,16 +10,23 @@ from types import SimpleNamespace as Msg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from robot_sdk.client import RobotClient
 from robot_sdk.owl import OwlRobot, SafetyError
 from robot_sdk.owl.ego import Polynomial
-from robot_sdk.client import RobotClient
 from robot_sdk.server import serve
 from robot_sdk.sim import fake_ros
 
 
 def trajectory(identity, stamp, x, vx=0.0, ax=0.0, duration=2.0):
-    return Msg(traj_id=identity, start_time=Msg(to_sec=lambda: stamp), order=5, duration=[duration],
-               coef_x=[0, 0, 0, ax / 2, vx, x], coef_y=[0] * 6, coef_z=[0, 0, 0, 0, 0, 1])
+    return Msg(
+        traj_id=identity,
+        start_time=Msg(to_sec=lambda: stamp),
+        order=5,
+        duration=[duration],
+        coef_x=[0, 0, 0, ax / 2, vx, x],
+        coef_y=[0] * 6,
+        coef_z=[0, 0, 0, 0, 0, 1],
+    )
 
 
 class EgoTest(unittest.TestCase):
@@ -57,6 +65,34 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(v[0], 0.5)
         self.assertAlmostEqual(a[0], 0.3)
 
+    def test_motion_failure_names_the_exceeded_limit_and_logs_sample_values(self):
+        self.ctrl.max_vel = 0.6
+        cases = (
+            ('tracking_error', 0.6, 0.0, 0.0),
+            ('trajectory_speed', 0.0, 0.6002, 0.0),
+            ('trajectory_acceleration', 0.0, 0.0, 3.5),
+        )
+        for violation, x, vx, ax in cases:
+            with self.subTest(violation=violation):
+                self.pose(0.0, 0.0, vx=0.12)
+                goal = self.robot.set_goal(1.0, 0.0, 1.0)
+                self.ctrl._request.state = 'executing'
+                self.ctrl._active = Polynomial(trajectory(1, time.time() - 0.01, x, vx, ax))
+
+                with self.assertLogs('rosout.robot_sdk.ego', level='WARNING') as logs:
+                    self.ctrl._navigation_tick(self.robot.tele.snapshot(), time.monotonic())
+
+                result = self.ctrl.navigation_status()
+                self.assertEqual(result['state'], 'failed')
+                self.assertIn(f'[{violation}]', result['error'])
+                self.assertIn('tracking_error=', result['error'])
+                self.assertIn('trajectory_speed=', result['error'])
+                self.assertIn('trajectory_acceleration=', result['error'])
+                self.assertIn('odom_speed=0.120000 m/s', result['error'])
+                self.assertIn('odom_acceleration_estimate=', result['error'])
+                self.assertIn(f'EGO goal {goal["id"]} at ROS time', logs.output[0])
+                self.assertIn(result['error'], logs.output[0])
+
     def test_odometry_frame_alias_keeps_world_planner_ready(self):
         epoch = self.robot.state()['odom_epoch']
         self.spy.odom(0, 0, 1, frame='/world')
@@ -71,8 +107,11 @@ class EgoTest(unittest.TestCase):
         self.pose(0.1, 0.1, yaw=0.1)
         observed = self.robot.state()
         self.pose(0.25, 0.1, yaw=0.2)
-        kwargs = dict(frame='observation_body', observation_stamp_s=observed['odom_stamp_s'],
-                      odom_epoch=observed['odom_epoch'])
+        kwargs = dict(
+            frame='observation_body',
+            observation_stamp_s=observed['odom_stamp_s'],
+            odom_epoch=observed['odom_epoch'],
+        )
         goal = self.robot.set_goal(0.5, 0.0, **kwargs)
         self.assertAlmostEqual(goal['x'], 0.1 + 0.5 * math.cos(0.1))
         self.assertAlmostEqual(goal['y'], 0.1 + 0.5 * math.sin(0.1))
@@ -82,6 +121,20 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(message.pose.position.y, goal['y'])
         with self.assertRaises(SafetyError):
             self.robot.set_goal(0.5, 0.0, **kwargs)
+
+    def test_map_goal_rejects_an_old_sdk_session_or_odometry_epoch(self):
+        state = self.robot.state()
+        context = dict(
+            session=state['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch']
+        )
+        for stale in (dict(session='a' * 32), dict(epoch=state['odom_epoch'] + 1), dict(frame='other')):
+            with self.assertRaisesRegex(SafetyError, 'map goal'):
+                self.robot.set_goal(0.75, 0, 1.0, map_context={**context, **stale})
+        self.assertFalse(any(topic == '/planning/goal' for topic, _, _ in self.spy.published))
+        self.assertEqual(self.robot.set_goal(0.75, 0, 1.0, map_context=context)['state'], 'planning')
+        self.spy.px4('POSCTL', armed=True)
+        self.ctrl._navigation_tick(self.robot.tele.snapshot(), time.monotonic())
+        self.assertEqual(self.ctrl.navigation_status()['state'], 'cancelled')
 
     def test_interpolated_capture_and_late_stop_leave_the_replacement_active(self):
         self.pose(0.1, 0, yaw=0.1)
@@ -95,8 +148,9 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(capture['position'][0], 0.15, places=4)
         self.assertAlmostEqual(capture['heading'], 0.2, places=4)
         old = self.robot.set_goal(0.75, 0, 1.0)
-        new = self.robot.set_goal(0.95, 0, 1.0, observation_stamp_s=stamp, odom_epoch=epoch,
-                                  expected_goal_id=old['id'])
+        new = self.robot.set_goal(
+            0.95, 0, 1.0, observation_stamp_s=stamp, odom_epoch=epoch, expected_goal_id=old['id']
+        )
         self.assertFalse(self.robot.stop_navigation(old['id'])['stopped'])
         self.assertEqual(self.ctrl.current_goal()['id'], new['id'])
 
@@ -121,7 +175,9 @@ class EgoTest(unittest.TestCase):
         self.ctrl._tick()
         self.assertEqual(self.robot.state()['goal']['id'], pending_goal['id'])
         self.assertEqual(self.ctrl._active.start, start)
-        msg = next(msg for topic, msg, _ in reversed(self.spy.published) if topic == '/mavros/setpoint_raw/local')
+        msg = next(
+            msg for topic, msg, _ in reversed(self.spy.published) if topic == '/mavros/setpoint_raw/local'
+        )
         self.assertEqual(msg.type_mask, msg.IGNORE_YAW_RATE)
         self.assertGreater(msg.velocity.y, 0.14)
         self.assertAlmostEqual(msg.acceleration_or_force.y, 0.1)
@@ -172,7 +228,9 @@ class EgoTest(unittest.TestCase):
             def publish(self, message):
                 messages.append(message)
                 half_angle = math.radians(message.pitch) / 2
-                control._on_gimbal_imu(Msg(orientation=Msg(x=0, y=math.sin(half_angle), z=0, w=math.cos(half_angle))))
+                control._on_gimbal_imu(
+                    Msg(orientation=Msg(x=0, y=math.sin(half_angle), z=0, w=math.cos(half_angle)))
+                )
 
             def unregister(self):
                 pass
@@ -195,7 +253,9 @@ class EgoTest(unittest.TestCase):
     def test_swept_curve_rejects_column_outside_the_straight_leg(self):
         self.pose(0, 0, vx=0.3)
         self.robot.set_goal(0.9, 0, 1)
-        self.spy.point_cloud('/ego_planner_node/grid_map/occupancy', [(0.45, 0.58, 1.0)], stamp=Msg(to_sec=lambda: 0.0))
+        self.spy.point_cloud(
+            '/ego_planner_node/grid_map/occupancy', [(0.45, 0.58, 1.0)], stamp=Msg(to_sec=lambda: 0.0)
+        )
         msg = trajectory(1, self.new_trajectory_time(), 0, vx=0.3)
         msg.coef_y = [0, 0, 0, 0.12, 0, 0]
         self.send(msg)
@@ -222,11 +282,11 @@ class EgoTest(unittest.TestCase):
     def test_in_place_turn_near_column_includes_room_for_drift(self):
         self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(0.46, 0, 1)])
         with self.assertRaisesRegex(SafetyError, 'in-place turn clearance blocked'):
-            self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+            self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
         self.assertIsNone(self.ctrl.current_goal())
 
     def test_in_place_turn_stops_when_the_airframe_drifts(self):
-        self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+        self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
         self.ctrl._tick()
         self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
         self.pose(0.14, 0)
@@ -236,7 +296,7 @@ class EgoTest(unittest.TestCase):
         self.assertIn('horizontal drift limit', result['error'])
 
     def test_in_place_turn_runs_altitude_compensation_without_moving_hold_anchor(self):
-        self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+        self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
         self.pose(0, 0, z=1.10)
         self.ctrl._tick()
         command = self.spy.last('/mavros/setpoint_raw/local')
@@ -250,7 +310,9 @@ class EgoTest(unittest.TestCase):
         self.ctrl._request.state = 'executing'
         self.pose(0.3, 0.0, z=1.115)
         self.ctrl._tick()
-        msg = next(msg for topic, msg, _ in reversed(self.spy.published) if topic == '/mavros/setpoint_raw/local')
+        msg = next(
+            msg for topic, msg, _ in reversed(self.spy.published) if topic == '/mavros/setpoint_raw/local'
+        )
         self.assertLess(msg.position.z, 1.0)
         self.assertEqual(self.ctrl._hold['z'], 1.0)
         self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
@@ -260,8 +322,13 @@ class EgoTest(unittest.TestCase):
         self.pose(5.0, 0.0)
         self.robot.tele._last_jump_t = None
         with self.assertRaisesRegex(SafetyError, 'localization epoch'):
-            self.robot.set_goal(0.5, 0.0, frame='observation_world',
-                                observation_stamp_s=observed['odom_stamp_s'], odom_epoch=observed['odom_epoch'])
+            self.robot.set_goal(
+                0.5,
+                0.0,
+                frame='observation_world',
+                observation_stamp_s=observed['odom_stamp_s'],
+                odom_epoch=observed['odom_epoch'],
+            )
 
     def test_http_goal_endpoint_uses_observation_stamp_and_replaces_goal(self):
         server = serve(self.robot, host='127.0.0.1', port=0, token='test')
@@ -273,8 +340,13 @@ class EgoTest(unittest.TestCase):
             old = self.ctrl._request
             observed = client.state()
             self.pose(0.15, 0.0)
-            new = client.goal(0.5, 0.0, frame='observation_world', observation_stamp_s=observed['odom_stamp_s'],
-                              odom_epoch=observed['odom_epoch'])['goal']
+            new = client.goal(
+                0.5,
+                0.0,
+                frame='observation_world',
+                observation_stamp_s=observed['odom_stamp_s'],
+                odom_epoch=observed['odom_epoch'],
+            )['goal']
             self.assertEqual(old.state, 'superseded')
             self.assertAlmostEqual(new['x'], 0.5)
             self.assertAlmostEqual(new['delta_from_current_world'][0], 0.35)

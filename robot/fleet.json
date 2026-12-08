@@ -1,5 +1,5 @@
 {
-  "protected_interfaces": ["Wi-Fi"],
+  "protected_interface_macs": ["9C-67-D6-E7-A5-95"],
   "devices": [
     {
       "id": "OWL-01",
@@ -9,7 +9,7 @@
       "host": "192.168.2.20",
       "ssh_host_key": "192.168.2.20",
       "ssid": "owl3_ap-ad9b084e84861d3d",
-      "interface": "Wi-Fi 5"
+      "auto_interface": true
     },
     {
       "id": "OWL-02",
@@ -19,7 +19,7 @@
       "host": "192.168.2.20",
       "ssh_host_key": "192.168.2.20",
       "ssid": "owl3_ap-2fb24e5695e37dc9",
-      "interface": "Wi-Fi 3"
+      "auto_interface": true
     }
   ]
 }

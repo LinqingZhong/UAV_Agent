@@ -9,6 +9,7 @@
 
 Importing ``robot_sdk.owl`` does not import rospy; that happens in ``OwlRobot.start()``.
 """
+
 from . import client
 from .client import RobotClient, RobotClientError
 

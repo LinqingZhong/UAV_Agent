@@ -17,6 +17,7 @@ samples (> max_jump_m + max_speed*dt, or yaw > max_yaw_jump) invalidates the est
 an estimate outside the world limit is diverged, and "on the ground" comes from the FCU's land detector,
 never from a height.
 """
+
 from __future__ import annotations
 
 import math
@@ -29,17 +30,26 @@ from . import topics
 
 
 class Telemetry:
-    def __init__(self, *, home_z: Optional[float] = None, stale_s: float = topics.POSE_STALE_S,
-                 max_position_m: float = topics.MAX_POSITION_M, max_jump_m: float = topics.MAX_JUMP_M,
-                 max_speed_mps: float = topics.MAX_SPEED_MPS, max_yaw_jump_rad: float = topics.MAX_YAW_JUMP_RAD,
-                 jump_settle_s: float = topics.JUMP_SETTLE_S, ext_stale_s: float = topics.EXTENDED_STATE_STALE_S,
-                 vision_required: bool = True, track_observations: bool = False):
+    def __init__(
+        self,
+        *,
+        home_z: Optional[float] = None,
+        stale_s: float = topics.POSE_STALE_S,
+        max_position_m: float = topics.MAX_POSITION_M,
+        max_jump_m: float = topics.MAX_JUMP_M,
+        max_speed_mps: float = topics.MAX_SPEED_MPS,
+        max_yaw_jump_rad: float = topics.MAX_YAW_JUMP_RAD,
+        jump_settle_s: float = topics.JUMP_SETTLE_S,
+        ext_stale_s: float = topics.EXTENDED_STATE_STALE_S,
+        vision_required: bool = True,
+        track_observations: bool = False,
+    ):
         self._lock = threading.Lock()
         self._odom: Optional[Dict[str, Any]] = None
         self._odom_t = 0.0
         self._odom_history = deque(maxlen=4096) if track_observations else None
         self._odom_epoch = 0
-        self._vision_yaw: Optional[float] = None        # FAST-LIO heading (same world frame as odom)
+        self._vision_yaw: Optional[float] = None  # FAST-LIO heading (same world frame as odom)
         self._vision_t = 0.0
         self._mode, self._armed = 'UNKNOWN', False
         self._battery: Dict[str, float] = {}
@@ -72,16 +82,19 @@ class Telemetry:
     # ------------------------------------------------------------------ lifecycle
     def start(self, *, namespace: str = '') -> None:
         import rospy
-        from nav_msgs.msg import Odometry
         from geometry_msgs.msg import PoseStamped
-        from mavros_msgs.msg import State, RCIn, ExtendedState
+        from mavros_msgs.msg import ExtendedState, RCIn, State
+        from nav_msgs.msg import Odometry
         from sensor_msgs.msg import BatteryState
+
         self._ros = rospy
         self._subs += [
             rospy.Subscriber(namespace + topics.t('odom'), Odometry, self._cb_odom, queue_size=1),
             rospy.Subscriber(namespace + topics.t('vision_pose'), PoseStamped, self._cb_vision, queue_size=1),
             rospy.Subscriber(namespace + topics.t('state'), State, self._cb_state, queue_size=1),
-            rospy.Subscriber(namespace + topics.t('extended_state'), ExtendedState, self._cb_ext, queue_size=1),
+            rospy.Subscriber(
+                namespace + topics.t('extended_state'), ExtendedState, self._cb_ext, queue_size=1
+            ),
             rospy.Subscriber(namespace + topics.t('battery'), BatteryState, self._cb_battery, queue_size=1),
             rospy.Subscriber(namespace + topics.t('rc'), RCIn, self._cb_rc, queue_size=1),
         ]
@@ -117,29 +130,52 @@ class Telemetry:
             jump = False
             if prev is not None and prev.get('frame') == frame and 0.0 <= now - prev_t <= self._stale_s:
                 dt = now - prev_t
-                jumped = math.dist([p.x, p.y, p.z], prev['position']) > self._max_jump_m + self._max_speed_mps * dt
+                jumped = (
+                    math.dist([p.x, p.y, p.z], prev['position']) > self._max_jump_m + self._max_speed_mps * dt
+                )
                 # The EKF yaw may flip 180 deg when it sides with the magnetometer against FAST-LIO (position
                 # intact) - not a localisation jump. The vision yaw is the heading we fly by; judge that one.
-                turned = not self._vision_fresh_now(now) and \
-                    abs(math.remainder(yaw - prev['yaw'], 2 * math.pi)) > self._max_yaw_jump_rad
+                turned = (
+                    not self._vision_fresh_now(now)
+                    and abs(math.remainder(yaw - prev['yaw'], 2 * math.pi)) > self._max_yaw_jump_rad
+                )
                 if jumped or turned:
                     self._jumps += 1
                     self._last_jump_t = now
                     jump = True
-            if prev is not None and (jump or prev['frame'] != frame or now - prev_t > self._stale_s
-                    or (stamp_s is not None and prev['stamp_s'] is not None and stamp_s < prev['stamp_s'])):
+            if prev is not None and (
+                jump
+                or prev['frame'] != frame
+                or now - prev_t > self._stale_s
+                or (stamp_s is not None and prev['stamp_s'] is not None and stamp_s < prev['stamp_s'])
+            ):
                 self._odom_epoch += 1
                 if self._odom_history is not None:
                     self._odom_history.clear()
-            self._odom = dict(position=[p.x, p.y, p.z], velocity=[v.x, v.y, v.z], yaw=yaw, frame=frame,
-                              quaternion=(q.x, q.y, q.z, q.w),
-                              stamp_s=stamp_s, epoch=self._odom_epoch)
+            self._odom = dict(
+                position=[p.x, p.y, p.z],
+                velocity=[v.x, v.y, v.z],
+                yaw=yaw,
+                frame=frame,
+                quaternion=(q.x, q.y, q.z, q.w),
+                stamp_s=stamp_s,
+                epoch=self._odom_epoch,
+            )
             self._odom_t = now
-            if (self._odom_history is not None and stamp_s
-                    and (not self._odom_history or stamp_s > self._odom_history[-1]['stamp_s'])):
+            if (
+                self._odom_history is not None
+                and stamp_s
+                and (not self._odom_history or stamp_s > self._odom_history[-1]['stamp_s'])
+            ):
                 heading = self._vision_yaw if self._vision_fresh_now(now) else yaw
-                self._odom_history.append({**self._odom, 'position': (p.x, p.y, p.z),
-                                           'velocity': (v.x, v.y, v.z), 'heading': heading})
+                self._odom_history.append(
+                    {
+                        **self._odom,
+                        'position': (p.x, p.y, p.z),
+                        'velocity': (v.x, v.y, v.z),
+                        'heading': heading,
+                    }
+                )
             # Floor reference = first *sane* odom z. A diverged estimate (the -1e6 clamp seen after FAST-LIO
             # died) must not become the floor for the lifetime of the process.
             if self._home_z is None and math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z) <= self._max_position_m:
@@ -153,7 +189,10 @@ class Telemetry:
         yaw = topics.yaw_from_quaternion(q.x, q.y, q.z, q.w)
         with self._lock:
             prev, now = self._vision_yaw, time.time()
-            if self._vision_fresh_now(now) and abs(math.remainder(yaw - prev, 2 * math.pi)) > self._max_yaw_jump_rad:
+            if (
+                self._vision_fresh_now(now)
+                and abs(math.remainder(yaw - prev, 2 * math.pi)) > self._max_yaw_jump_rad
+            ):
                 self._jumps += 1
                 self._last_jump_t = now
             self._vision_yaw = yaw
@@ -170,13 +209,20 @@ class Telemetry:
 
     def _cb_ext(self, msg) -> None:
         with self._lock:
-            self._landed, self._vtol, self._landed_t = int(msg.landed_state), int(getattr(msg, 'vtol_state', 0)), time.time()
+            self._landed, self._vtol, self._landed_t = (
+                int(msg.landed_state),
+                int(getattr(msg, 'vtol_state', 0)),
+                time.time(),
+            )
 
     def _cb_battery(self, msg) -> None:
         pct = msg.percentage if msg.percentage <= 1.0 else msg.percentage / 100.0
         with self._lock:
-            self._battery = dict(fraction=float(pct), voltage=float(msg.voltage),
-                                 current=float(getattr(msg, 'current', float('nan'))))
+            self._battery = dict(
+                fraction=float(pct),
+                voltage=float(msg.voltage),
+                current=float(getattr(msg, 'current', float('nan'))),
+            )
 
     def _cb_rc(self, msg) -> None:
         with self._lock:
@@ -194,8 +240,14 @@ class Telemetry:
             odom = self._odom
             if odom is None or odom['stamp_s'] is None:
                 return None
-            return (odom['stamp_s'], tuple(odom['position']), tuple(odom['velocity']), odom['quaternion'],
-                    odom['frame'], self._odom_epoch)
+            return (
+                odom['stamp_s'],
+                tuple(odom['position']),
+                tuple(odom['velocity']),
+                odom['quaternion'],
+                odom['frame'],
+                self._odom_epoch,
+            )
 
     def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
         """Recover a sensor-stamped pose within the current odometry epoch."""
@@ -214,13 +266,22 @@ class Telemetry:
                 fraction = (stamp_s - older['stamp_s']) / (newer['stamp_s'] - older['stamp_s'])
                 heading_delta = math.remainder(newer['heading'] - older['heading'], 2 * math.pi)
                 quaternion = newer['quaternion']
-                if sum(a*b for a, b in zip(older['quaternion'], quaternion)) < 0:
+                if sum(a * b for a, b in zip(older['quaternion'], quaternion)) < 0:
                     quaternion = tuple(-value for value in quaternion)
-                return {**older, 'stamp_s': stamp_s,
-                        'position': tuple(a + fraction*(b-a) for a, b in zip(older['position'], newer['position'])),
-                        'velocity': tuple(a + fraction*(b-a) for a, b in zip(older['velocity'], newer['velocity'])),
-                        'quaternion': tuple(a + fraction*(b-a) for a, b in zip(older['quaternion'], quaternion)),
-                        'heading': math.remainder(older['heading'] + fraction*heading_delta, 2 * math.pi)}
+                return {
+                    **older,
+                    'stamp_s': stamp_s,
+                    'position': tuple(
+                        a + fraction * (b - a) for a, b in zip(older['position'], newer['position'])
+                    ),
+                    'velocity': tuple(
+                        a + fraction * (b - a) for a, b in zip(older['velocity'], newer['velocity'])
+                    ),
+                    'quaternion': tuple(
+                        a + fraction * (b - a) for a, b in zip(older['quaternion'], quaternion)
+                    ),
+                    'heading': math.remainder(older['heading'] + fraction * heading_delta, 2 * math.pi),
+                }
         return None
 
     def snapshot(self) -> Dict[str, Any]:
@@ -234,9 +295,11 @@ class Telemetry:
             landed, landed_t, jumps, last_jump = self._landed, self._landed_t, self._jumps, self._last_jump_t
             observations = {}
             if self._odom_history is not None:
-                observations = dict(odom_stamp_s=odom['stamp_s'] if odom else None,
-                                    odom_epoch=odom['epoch'] if odom else None,
-                                    odom_frame=odom['frame'] if odom else None)
+                observations = dict(
+                    odom_stamp_s=odom['stamp_s'] if odom else None,
+                    odom_epoch=odom['epoch'] if odom else None,
+                    odom_frame=odom['frame'] if odom else None,
+                )
         now = time.time()
         age = now - odom_t if odom_t else float('inf')
         odom_fresh = odom is not None and age < self._stale_s
@@ -255,9 +318,11 @@ class Telemetry:
         position_ok = odom is not None and math.sqrt(sum(c * c for c in pos)) <= self._max_position_m
         jump_recent = last_jump is not None and now - last_jump < self._jump_settle_s
         if in_air is not None:
-            airborne = in_air                                  # the FCU's land detector decides
+            airborne = in_air  # the FCU's land detector decides
         else:
-            airborne = odom is not None and ((pos[2] - (home_z if home_z is not None else pos[2])) > 0.3 or armed)
+            airborne = odom is not None and (
+                (pos[2] - (home_z if home_z is not None else pos[2])) > 0.3 or armed
+            )
         return {
             't': odom_t,
             **observations,
@@ -285,7 +350,10 @@ class Telemetry:
             'max_position_m': self._max_position_m,
             'jump_recent': jump_recent,
             'jumps': jumps,
-            'localisation_ok': odom_fresh and position_ok and not jump_recent and (vision_fresh or not self._vision_required),
+            'localisation_ok': odom_fresh
+            and position_ok
+            and not jump_recent
+            and (vision_fresh or not self._vision_required),
             'rc_ok': rc_age is not None and rc_age < 1.0,
             'frame': (odom or {}).get('frame'),
         }

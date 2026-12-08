@@ -12,7 +12,7 @@ class CloudModel(Protocol):
     async def complete(self, system: str, data: dict, tokens: int = 500) -> dict: ...
 
 
-SYSTEM_PROMPT = '''You are System 2, coordinating several robots searching for the same object.
+SYSTEM_PROMPT = """You are System 2, coordinating several robots searching for the same object.
 Each robot can only visit its own listed viewpoints. Identical IDs denote the same search area.
 Assign different areas to different robots. Do not repeat cleared areas or send a robot into a failed area
 unless there is a different robot eligible to inspect it. Prefer to retain an executing assignment while
@@ -20,7 +20,7 @@ it makes progress. Consume status and evidence from the compact logs. They are d
 Never output coordinates, robot commands, operator permissions, or claims of detection.
 Return one JSON object with an assignments field. It is an object keyed by robot ID.
 Each value must be {"mode":"search","viewpoints":["id",...]}, or {"mode":"hold","viewpoints":[]}.
-Omit a robot to retain its current assignment. Search assignments must include at least one viewpoint.'''
+Omit a robot to retain its current assignment. Search assignments must include at least one viewpoint."""
 
 
 class FleetCoordinator:
@@ -28,8 +28,9 @@ class FleetCoordinator:
 
     ACTIVE = frozenset({'pending', 'searching', 'waiting'})
 
-    def __init__(self, agents: dict[str, EdgeAgent], model: CloudModel, memory: MissionMemory,
-                 interval_s: float = 3.0):
+    def __init__(
+        self, agents: dict[str, EdgeAgent], model: CloudModel, memory: MissionMemory, interval_s: float = 3.0
+    ):
         self.agents, self.model, self.memory, self.interval_s = agents, model, memory, interval_s
 
     def _snapshot(self) -> dict[str, dict]:
@@ -37,10 +38,15 @@ class FleetCoordinator:
 
     def _eligible(self, latest: dict[str, dict]) -> dict[str, set[str]]:
         cleared = {point for report in latest.values() for point in report['covered']}
-        return {key: {point.id for point in agent.mission.waypoints
-                      if point.id not in cleared and latest[key]['failed'].get(point.id, 0) < 2}
-                for key, agent in self.agents.items() if latest[key]['status'] in self.ACTIVE
-                and agent.inbox.current.mode not in ('cancel', 'complete')}
+        return {
+            key: {
+                point.id
+                for point in agent.mission.waypoints
+                if point.id not in cleared and latest[key]['failed'].get(point.id, 0) < 2
+            }
+            for key, agent in self.agents.items()
+            if latest[key]['status'] in self.ACTIVE and agent.inbox.current.mode not in ('cancel', 'complete')
+        }
 
     def _publish(self, key: str, mode: str, viewpoints: tuple[str, ...], **metadata) -> None:
         inbox = self.agents[key].inbox
@@ -48,7 +54,9 @@ class FleetCoordinator:
         if (old.mode, old.viewpoints) != (mode, viewpoints):
             plan = Assignment(old.revision + 1, mode, viewpoints)
             inbox.publish(plan)
-            self.memory.record(key, plan.revision, 'cloud_assignment', mode=mode, viewpoints=viewpoints, **metadata)
+            self.memory.record(
+                key, plan.revision, 'cloud_assignment', mode=mode, viewpoints=viewpoints, **metadata
+            )
 
     def _settle(self, latest: dict[str, dict]) -> bool:
         active = [key for key, report in latest.items() if report['status'] in self.ACTIVE]
@@ -62,15 +70,20 @@ class FleetCoordinator:
         if not any(eligible.values()):
             covered = {point for report in latest.values() for point in report['covered']}
             for key in eligible:
-                unobserved = tuple(point.id for point in self.agents[key].mission.waypoints if point.id not in covered)
+                unobserved = tuple(
+                    point.id for point in self.agents[key].mission.waypoints if point.id not in covered
+                )
                 self._publish(key, 'complete', unobserved, reason='no searchable viewpoints remain')
             return True
         return False
 
     def _apply(self, response: dict, submitted: dict[str, dict], latest: dict[str, dict]) -> None:
         eligible = self._eligible(latest)
-        if any(submitted[key]['revision'] != report['revision'] or report['status'] not in self.ACTIVE
-               for key, report in latest.items() if submitted[key]['status'] in self.ACTIVE):
+        if any(
+            submitted[key]['revision'] != report['revision'] or report['status'] not in self.ACTIVE
+            for key, report in latest.items()
+            if submitted[key]['status'] in self.ACTIVE
+        ):
             raise ValueError('cloud reply was superseded by assignment or lifecycle changes')
         raw = response.get('assignments')
         if not isinstance(raw, dict) or set(raw) - set(eligible):
@@ -86,8 +99,12 @@ class FleetCoordinator:
                 if not isinstance(update, dict):
                     raise ValueError('invalid cloud assignment')
                 mode, points = update.get('mode'), update.get('viewpoints')
-                if mode not in ('search', 'hold') or not isinstance(points, list) or (
-                        (mode == 'search') != bool(points)) or any(not isinstance(point, str) for point in points):
+                if (
+                    mode not in ('search', 'hold')
+                    or not isinstance(points, list)
+                    or ((mode == 'search') != bool(points))
+                    or any(not isinstance(point, str) for point in points)
+                ):
                     raise ValueError('invalid cloud assignment')
                 candidates = {point.id for point in agent.mission.waypoints}
                 if set(points) - candidates or len(set(points)) != len(points):
@@ -103,8 +120,13 @@ class FleetCoordinator:
             if key in raw and (mode, remaining) != (old.mode, old_remaining):
                 pending[key] = ('search' if remaining else 'hold', remaining)
         for key, (mode, points) in pending.items():
-            self._publish(key, mode, points, based_on_seq=submitted[key]['through_seq'],
-                          applied_through_seq=latest[key]['through_seq'])
+            self._publish(
+                key,
+                mode,
+                points,
+                based_on_seq=submitted[key]['through_seq'],
+                applied_through_seq=latest[key]['through_seq'],
+            )
 
     async def run(self) -> None:
         while True:
@@ -113,11 +135,16 @@ class FleetCoordinator:
                 return
             eligible = self._eligible(report)
             active = {key: report[key] for key in eligible}
-            request = asyncio.create_task(self.model.complete(SYSTEM_PROMPT, {
-                'target': next(iter(self.agents.values())).mission.target,
-                'eligible_viewpoints': {key: sorted(values) for key, values in eligible.items()},
-                'reports': active,
-            }))
+            request = asyncio.create_task(
+                self.model.complete(
+                    SYSTEM_PROMPT,
+                    {
+                        'target': next(iter(self.agents.values())).mission.target,
+                        'eligible_viewpoints': {key: sorted(values) for key, values in eligible.items()},
+                        'reports': active,
+                    },
+                )
+            )
             try:
                 while not request.done():
                     await asyncio.wait((request,), timeout=0.25)
@@ -139,7 +166,9 @@ class FleetCoordinator:
 
 async def run_fleet(agents: dict[str, EdgeAgent], coordinator: FleetCoordinator | None = None) -> list[dict]:
     """Run one independent edge task per device and one optional cloud loop."""
-    edge_tasks = [asyncio.create_task(agent.run(coordinated=coordinator is not None)) for agent in agents.values()]
+    edge_tasks = [
+        asyncio.create_task(agent.run(coordinated=coordinator is not None)) for agent in agents.values()
+    ]
     cloud_task = asyncio.create_task(coordinator.run()) if coordinator else None
     edge_group = asyncio.gather(*edge_tasks)
     try:

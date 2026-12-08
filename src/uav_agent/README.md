@@ -46,9 +46,55 @@ The cloud simulation uses two independent simulated robots and a shared list of 
 
 ## Single robot instruction
 
+Saved maps can be used by the single-robot instruction agent. See
+[the saved-map profile](../../examples/harness_saved_map_search.json). Set `saved_maps.directory`
+relative to the mission JSON file. `saved_maps.initial` optionally loads a map before the instruction;
+otherwise request `load map <name>` / `加载地图 <名称>` as a step. Names refer to `.uavmap` files in that
+directory, including maps produced by the fleet console. File paths are configured by the operator;
+the model supplies a map name rather than a generated path.
+
+The instruction compiler exposes three map skills: `load_map`, `start_mapping`, and `save_map`.
+For example, `开始建图，然后巡检三个视点，然后保存地图为 corridor，最后返回起点并降落`
+captures registered scans during ordinary mission steps. `save map corridor` / `保存地图为 corridor`
+finishes that capture; when a map is already loaded it exports another copy. Existing files are retained.
+With no `--execute`, the harness validates map names and instructions without executing these steps.
+An explicit `saved_maps.initial` performs read-only localization during preflight.
+
+After loading, independent current scans must confirm registration. The saved free-space topology
+adds a distance-to-unsearched-region score to candidate views and the 1B model receives that score
+and a compact map summary. Candidates and dispatched waypoints still pass the current local-map
+checks. Session changes, invalid alignment or expired verification block map-guided motion. Historical
+free cells are never substituted for fresh LiDAR corridor evidence. The saved file currently contains
+geometry, not persistent object labels; it does not tell the model where a bottle was previously seen.
+This integration supports one instruction agent. Independent multi-device relocalization has synthetic
+tests; simultaneous real multi-aircraft search and inter-aircraft avoidance require separate validation.
+
+Read-only localization validation does not load the language model or send motion commands:
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+python -m uav_agent.map_check --device OWL-01 --directory maps/survey --map 20261208-113248 --samples 3 --output outputs/map_validation/owl01-ground.json
+python -m uav_agent run --config examples/harness_saved_map_search.json
+```
+
+The map check reports scan-to-map fitness, residual RMSE and registration repeatability. These are
+consistency measurements. Use `--reference-position X Y Z` with an independently measured position
+in the saved map to report a reference position error. The search profile's map name, target and bounds
+must match the actual environment before execution.
+
+Python in `src/`, `robot/robot_sdk/` and their tests follows the root Ruff configuration: Python 3.10,
+110 columns, single quotes, sorted imports, four-space indentation and LF endings. Legacy AirSim
+experiments in `agent/` and `analysis/` remain a separate execution environment.
+
+```powershell
+python -m pip install ".[survey,dev]"
+python -m ruff check src robot/robot_sdk tests robot/tests
+python -m ruff format --check src robot/robot_sdk tests robot/tests
+```
+
 Connect the target OWL and start its deployed SDK using the fleet CLI or the [fleet console](http://127.0.0.1:8770/multi.html). The example profiles require `backend: ego_planner`. Check EGO control ownership as described in [the robot SDK documentation](../../robot/README.md). Copy [the example](../../examples/harness_search.json), set `robots[].id` to the target in [fleet.json](../../robot/fleet.json), fill in the instruction and check the allowed flight volume before executing. Search and survey generate viewpoints during the mission.
 
-For robots without `host` in the mission file, the harness uses the same inventory as the console. It verifies the configured hotspot and opens its own SSH tunnel through the assigned adapter, reading the SDK credentials from that robot. Use `--fleet-config <path>` if the console was started with a custom inventory. Direct SDK profiles can still supply `host`, optional `port` and `token_env`.
+For robots without `host` in the mission file, the harness uses the same inventory as the console. On Windows, connect to the OWL's hotspot first. The default inventory selects the adapter currently connected to that SSID, and the harness opens its SSH tunnel through that adapter to read the robot's SDK credentials. Use `--fleet-config <path>` if the console was started with a custom inventory. Direct SDK profiles can still supply `host`, optional `port` and `token_env`.
 
 ```powershell
 conda activate uav_agent
