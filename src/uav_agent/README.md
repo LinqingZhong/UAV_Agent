@@ -2,7 +2,7 @@
 
 System 1 interprets an `instruction` into robot skills such as exploring, inspecting, moving, turning, checking status, returning and landing. Autonomous exploration generates candidate views using the current pose, local occupancy and observed coverage. System 0 exposes the existing robot SDK contract. An OWL must expose the EGO Planner backend for the stock live profile. Ground robots can use the same waypoint, status, camera and map interfaces with a profile that omits `flight`.
 
-System 2 continues to coordinate the legacy multi-robot search mode, which uses named search areas and revisioned assignments. Natural-language instruction runs currently use one local System 1 agent.
+System 2 continues to coordinate the legacy multi-robot search mode, which uses named search areas and revisioned assignments. Each natural-language instruction runs on one local System 1 agent. The console can run several devices concurrently. The new cooperative harness assigns registered, separated regions to these existing agents; see [multi-robot architecture and validation](../../docs/MULTI_ROBOT.md).
 
 See [mission.py](mission.py) for the coordinate and revision contract, [robot.py](robot.py) for the skill catalog, [edge.py](edge.py) for execution, [cloud.py](cloud.py) for reassignment and [memory.py](memory.py) for events and evidence. The local model and WRP model are instantiated separately. Multiple local agents can share loaded weights on one GPU, with separate state, memory records and assignments per device.
 

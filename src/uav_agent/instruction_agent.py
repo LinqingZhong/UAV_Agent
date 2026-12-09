@@ -1375,8 +1375,8 @@ class InstructionAgent(EdgeAgent):
         lookahead=None,
         on_handover=None,
     ) -> None:
-        track_return_route = self.mission.map_limited or math.isinf(self.deadline)
-        if track_return_route and not self._return_route:
+        # Bounded instructions also need a verified route home after a detour.
+        if not self._return_route:
             self._return_route.append(
                 (0.0, 0.0, self.mission.takeoff_height if self.skills.flight_owned else 0.0)
             )
@@ -1399,7 +1399,7 @@ class InstructionAgent(EdgeAgent):
         except RobotUnavailable:
             raise
         except SkillError:
-            if track_return_route and self.skills.waypoints_dispatched > dispatches:
+            if self.skills.waypoints_dispatched > dispatches:
                 state = await self._current(self.skills.check_hold(), plan)
                 reached = self.skills.frame.to_local(point3(state['position'], 'position'))
                 if math.dist(self._return_route[-1], reached) > 0.05:
@@ -1408,7 +1408,7 @@ class InstructionAgent(EdgeAgent):
                         'partial_waypoint_reached', plan.revision, waypoint=self.active or waypoint.id, offset_m=reached
                     )
             raise
-        if track_return_route and not turn_only:
+        if not turn_only:
             offset = (
                 self.skills.frame.to_local(point3(self.last_state['position'], 'position'))
                 if self.last_state.get('reached_view_pose') or redirect or transit
@@ -1425,7 +1425,7 @@ class InstructionAgent(EdgeAgent):
 
     def _remember_replaced_leg(self, preview, state: dict) -> bool:
         recorded = super()._remember_replaced_leg(preview, state)
-        if recorded and self.mission.map_limited:
+        if recorded:
             self._remember_return_waypoint(
                 self.skills.frame.to_local(point3(state['position'], 'redirect origin'))
             )
@@ -1544,8 +1544,7 @@ class InstructionAgent(EdgeAgent):
     async def _move(self, plan: Assignment, index: int, step: Step) -> dict:
         if step.skill == 'return_home':
             self.last_state = await self._current(self.skills.get_state(), plan)
-            if self.mission.map_limited or self.last_state.get('backend') == 'ego_planner':
-                return await self._return_home(plan)
+            return await self._return_home(plan)
         await self._takeoff_if_needed(plan)
         frame = self.skills.frame
         self.last_state = await self._current(self.skills.get_state(), plan)

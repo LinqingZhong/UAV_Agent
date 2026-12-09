@@ -8,7 +8,7 @@ import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.request import Request, urlopen
 
 from robot_sdk.agent_console import AgentConsole, Clarification, resolve_instruction
@@ -19,6 +19,7 @@ from robot_sdk.owl import ControlError, SafetyError
 from robot_sdk.server import Handler, Service
 
 from uav_agent.cli import _run_owned_flights
+from uav_agent.fleet_worker import SdkInstructionWorker
 from uav_agent.memory import MissionMemory
 from uav_agent.robot import SdkRobot
 from uav_agent.web_mission import WebProfile
@@ -192,6 +193,77 @@ class FlightConsoleTest(unittest.TestCase):
         self.assertIsNone(self.sdk.operator.owner)
         self.assertIsNone(robot.client.agent_run)
 
+    def second_sdk(self):
+        aircraft = ScriptedAircraft()
+        service = Service(aircraft, 'fixture-second')
+        handler = type('SecondSdkHandler', (Handler,), {'svc': service})
+        server = self.server(ThreadingHTTPServer(('127.0.0.1', 0), handler))
+        link = self.fleet.devices['OWL-02'].link
+        link.port, link.token = server.server_port, 'fixture-second'
+        return aircraft, service
+
+    def test_partitioned_worker_reuses_sdk_owner_and_does_not_release_another_owner(self):
+        def worker_and_prepared(name):
+            worker = SdkInstructionWorker.__new__(SdkInstructionWorker)
+            link = self.fleet.devices['OWL-01'].link
+            worker.robot = SdkRobot('127.0.0.1', link.port, link.token)
+            worker.profile = SimpleNamespace(id='OWL-01')
+            prepared = SimpleNamespace(
+                fleet_owner_attempted=False,
+                memory=Mock(),
+                fleet_owner_file=self.root / f'{name}-owner.json',
+                skills=SimpleNamespace(close_maps=AsyncMock()),
+            )
+            return worker, prepared
+
+        async def exercise():
+            first, prepared = worker_and_prepared('first')
+            second, other = worker_and_prepared('second')
+            await first.acquire(prepared)
+            owner = first.robot.client.agent_run
+            self.assertEqual(self.sdk.operator.owner, owner)
+            with self.assertRaises(RobotClientError):
+                await second.acquire(other)
+            await second.discard(other)
+            self.assertEqual(self.sdk.operator.owner, owner)
+            await first.discard(prepared)
+            self.assertIsNone(self.sdk.operator.owner)
+            self.assertEqual(json.loads(prepared.fleet_owner_file.read_text())['status'], 'released')
+
+        asyncio.run(exercise())
+
+    def test_two_devices_run_concurrently_and_operator_stop_is_isolated(self):
+        second, service = self.second_sdk()
+        first_run = self.submit('起飞', 'OWL-01')
+        second_run = self.submit('起飞', 'OWL-02')
+        until(lambda: self.aircraft.airborne and second.airborne)
+        self.assertEqual(len(self.request('/api/agent')['active_runs']), 2)
+        self.request('/api/agent/runs/' + first_run['id'] + '/land', {})
+        self.status(first_run, 'cancelled')
+        self.assertEqual(service.operator.owner, second_run['id'])
+        self.status(second_run, 'completed')
+        self.assertFalse(second.airborne)
+        self.assertIsNone(service.operator.owner)
+
+    def test_batch_validation_idempotency_and_independent_preflight_cancellation(self):
+        self.second_sdk()
+        self.compile_gate.clear()
+        path = '/api/agent/sessions/' + self.session['id'] + '/batch'
+        body = {'request_id': uuid.uuid4().hex, 'instructions': {'OWL-01': '查看状态', 'OWL-02': '查看状态'}}
+        response = self.request(path, body)
+        until(lambda: len(self.compiles) == 2)
+        self.assertEqual(
+            [run['id'] for run in response['runs']], [run['id'] for run in self.request(path, body)['runs']]
+        )
+        first = next(run for run in response['runs'] if run['device'] == 'OWL-01')
+        second = next(run for run in response['runs'] if run['device'] == 'OWL-02')
+        self.request('/api/agent/runs/' + first['id'] + '/stop', {})
+        self.compile_gate.set()
+        self.status(first, 'cancelled')
+        self.status(second, 'completed')
+        with self.assertRaises(ValueError):
+            self.console.submit_many(self.session['id'], {'OWL-01': '起飞'}, body['request_id'])
+
     def server(self, server):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -320,6 +392,24 @@ class FlightConsoleTest(unittest.TestCase):
 
 
 class HistoryAndResolutionTest(unittest.TestCase):
+    def test_restart_recovers_all_owners_and_subject_memory_is_per_device(self):
+        with tempfile.TemporaryDirectory() as temp:
+            history = AgentHistory(Path(temp))
+            session = history.create_session(['a', 'b'])
+            for key, subject in (('a', 'red tree'), ('b', 'blue bottle')):
+                run = history.add_run(session['id'], uuid.uuid4().hex, key, 'find')
+                history.update(run['id'], status='completed', subjects=json.dumps([subject]))
+                self.assertEqual(history.latest_subjects(session['id'], key), [subject])
+                active = history.add_run(session['id'], uuid.uuid4().hex, key, 'takeoff')
+                history.update(active['id'], acquired=1, status='running')
+            history.close()
+            restored = AgentHistory(Path(temp))
+            try:
+                self.assertEqual({run['device'] for run in restored.actives()}, {'a', 'b'})
+                self.assertTrue(all(run['status'] == 'unverified' for run in restored.actives()))
+            finally:
+                restored.close()
+
     def test_restart_retains_selected_devices_and_marks_active_run_unverified(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

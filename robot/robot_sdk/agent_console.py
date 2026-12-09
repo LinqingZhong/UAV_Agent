@@ -1,12 +1,13 @@
-"""Run one live Harness mission at a time from the local fleet console."""
+"""Run independent Harness missions with per-device ownership and recovery."""
 
 import asyncio
 import json
 import re
 import sqlite3
 import threading
+import uuid
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from urllib.parse import parse_qs
 
 from .agent_history import AgentHistory
@@ -40,7 +41,7 @@ def resolve_instruction(instruction, subjects, device_id, devices):
         if re.search(rf'(?<![\w-]){re.escape(device)}(?![\w-])', instruction, re.I | re.ASCII)
     }
     if len(mentioned) > 1 or MULTI.search(instruction):
-        raise Clarification('当前执行器每次运行一台无人机。请选择单台设备并提交该机的指令。')
+        raise Clarification('此指令入口对应一台设备；请分别提交各机指令，或使用多机批量任务接口。')
     if mentioned and device_id not in mentioned:
         raise Clarification('指令中的无人机与所选执行设备不一致。')
     if not REFERENCE.search(instruction):
@@ -52,6 +53,15 @@ def resolve_instruction(instruction, subjects, device_id, devices):
         raise Clarification('请在本条指令中明确写出目标名称。')
     resolved = REFERENCE.sub(lambda _: subjects[0], instruction)
     return PHOTO_REFERENCE.sub(lambda match: f'拍摄{match[1]}', resolved)
+
+
+@dataclass
+class RunControl:
+    worker: threading.Thread | None = None
+    recovery: threading.Thread | None = None
+    sent: tuple | None = None
+    unknown: threading.Event = field(default_factory=threading.Event)
+    stop_requested: threading.Event = field(default_factory=threading.Event)
 
 
 class AgentConsole:
@@ -70,17 +80,18 @@ class AgentConsole:
                 raise ValueError(f'{profile.device} 必须是设备清单中的 OWL，且只能配置一次')
             self.profiles[profile.device] = profile
         self.client_factory = client_factory
+        from uav_agent.fleet_frames import FleetFrames
+
+        self.frames = FleetFrames()
         self.history = AgentHistory(root)
         self.lock = threading.RLock()
-        self.worker = None
-        self.sent = None
-        self.unknown = threading.Event()
-        self.stop_requested = threading.Event()
+        self.controls = {}
         self.wake = threading.Event()
         self.closing = threading.Event()
-        active = self.history.active()
-        if active and active['device'] in fleet.devices:
-            fleet.devices[active['device']].agent_run = active['id']
+        for active in self.history.actives():
+            self.controls[active['id']] = RunControl()
+            if active['device'] in fleet.devices:
+                fleet.devices[active['device']].agent_run = active['id']
         self.monitor = threading.Thread(target=self._monitor, daemon=True, name='agent-recovery')
         self.monitor.start()
 
@@ -90,6 +101,7 @@ class AgentConsole:
                 'devices': sorted(self.profiles),
                 'sessions': self.history.sessions(),
                 'active': self.history.active(),
+                'active_runs': self.history.actives(),
             }
 
     def create(self, devices):
@@ -125,14 +137,19 @@ class AgentConsole:
                 if existing['device'] != device_id or existing['instruction'] != instruction.strip():
                     raise ValueError('请求编号已用于另一条指令')
                 return existing
-            if self.closing.is_set() or self.history.active() or (self.worker and self.worker.is_alive()):
-                raise ValueError('当前任务尚未结束或仍未确认落地')
+            if self.closing.is_set() or self.history.active(device_id):
+                raise ValueError('该设备任务尚未结束或仍未确认落地')
+            if any(
+                control.worker and control.worker.is_alive() and self.history.run(key)['device'] == device_id
+                for key, control in self.controls.items()
+            ):
+                raise ValueError('该设备执行线程尚未退出')
             run = self.history.add_run(session_id, request_id, device_id, instruction.strip())
-            self.sent = None
-            self.unknown.clear()
-            self.stop_requested.clear()
-            self.worker = threading.Thread(target=self._run, args=(run,), daemon=True, name='agent-mission')
-            self.worker.start()
+            control = self.controls[run['id']] = RunControl()
+            control.worker = threading.Thread(
+                target=self._run, args=(run,), daemon=True, name=f'agent-{device_id}'
+            )
+            control.worker.start()
             return run
 
     def interrupt(self, run_id, intent):
@@ -140,17 +157,54 @@ class AgentConsole:
             raise ValueError('未知的任务控制请求')
         with self.lock:
             run = self.history.run(run_id)
-            if run != self.history.active():
+            if run != self.history.active(run['device']):
                 return run
             if run['intent'] == 'land' or (run['intent'] == 'stop' and intent == 'stop'):
                 if run['status'] == 'unverified':
-                    self.sent = None
+                    self.controls[run_id].sent = None
                     self.wake.set()
                 return run
             self.history.update(run_id, intent=intent, status='landing' if intent == 'land' else 'stopping')
-            self.stop_requested.set()
+            self.controls[run_id].stop_requested.set()
             self.wake.set()
             return self.history.run(run_id)
+
+    def submit_many(self, session_id, instructions, request_id):
+        if not isinstance(instructions, dict) or not instructions:
+            raise ValueError('instructions 必须按设备 ID 给出指令')
+        if not isinstance(request_id, str) or not re.fullmatch('[0-9a-f-]{32,36}', request_id):
+            raise ValueError('无效的请求编号')
+        with self.lock:
+            session = self.history.session(session_id)
+            previous = self.history.batch(session_id, request_id)
+            if previous:
+                if previous[0] != instructions:
+                    raise ValueError('请求编号已用于另一组指令')
+                return {'request_id': request_id, 'runs': [self.history.run(key) for key in previous[1]]}
+            if self.closing.is_set():
+                raise ValueError('控制台正在关闭')
+            for device, instruction in instructions.items():
+                if device not in session['devices'] or device not in self.profiles:
+                    raise ValueError('批量任务包含未配置的会话设备')
+                if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 1600:
+                    raise ValueError('请输入 1–1600 字符的指令')
+                if self.history.active(device) or any(
+                    control.worker and control.worker.is_alive() and self.history.run(key)['device'] == device
+                    for key, control in self.controls.items()
+                ):
+                    raise ValueError(f'{device} 的任务尚未结束')
+            # Child request IDs make retries safe even if persistence fails after submission.
+            runs = []
+            try:
+                for device, instruction in instructions.items():
+                    child = uuid.uuid5(uuid.NAMESPACE_URL, f'{session_id}:{request_id}:{device}').hex
+                    runs.append(self.submit(session_id, device, instruction, child))
+                self.history.save_batch(session_id, request_id, instructions, [run['id'] for run in runs])
+            except Exception:
+                for run in runs:
+                    self.interrupt(run['id'], 'stop')
+                raise
+            return {'request_id': request_id, 'runs': runs}
 
     def _endpoint(self, run, *, reserve=False):
         device = self.fleet.devices[run['device']]
@@ -207,11 +261,12 @@ class AgentConsole:
         from uav_agent.web_mission import prepare
 
         run_id, device_id = run['id'], run['device']
+        control = self.controls[run_id]
         endpoint, sdk_minimum = self._endpoint(run, reserve=True)
         profile = self.profiles[device_id]
         agent = profile.agent(endpoint, run_id, instruction, memory)
         client = agent.skills.robot.client
-        client.agent_interrupted = lambda: self.stop_requested.is_set() or self.unknown.is_set()
+        client.agent_interrupted = lambda: control.stop_requested.is_set() or control.unknown.is_set()
         minimum = max(profile.profile.min_battery, sdk_minimum if sdk_minimum is not None else 0.30)
         try:
             await asyncio.to_thread(verify_operator_api, client)
@@ -249,7 +304,7 @@ class AgentConsole:
             try:
                 while not task.done():
                     await asyncio.wait((task,), timeout=0.15)
-                    if not task.done() and (self._updated_run(run_id)['intent'] or self.unknown.is_set()):
+                    if not task.done() and (self._updated_run(run_id)['intent'] or control.unknown.is_set()):
                         agent.operator_interrupted = True
                         task.cancel()
                         break
@@ -274,7 +329,7 @@ class AgentConsole:
             memory = MissionMemory(self.history.directory(run_id))
             memory.record(device, 0, 'web_preflight_started')
             with self.lock:
-                subjects = self.history.latest_subjects(run['session_id'])
+                subjects = self.history.latest_subjects(run['session_id'], device)
             instruction = resolve_instruction(run['instruction'], subjects, device, self.fleet.devices)
             self._update(run_id, resolved=instruction)
             memory.record(device, 0, 'web_instruction_resolved', instruction=instruction)
@@ -326,22 +381,36 @@ class AgentConsole:
             self.wake.wait(0.5)
             self.wake.clear()
             with self.lock:
-                run = self.history.active()
-                executing = self.worker and self.worker.is_alive()
-            if not run or not run['acquired'] or (run['status'] not in RECOVERY and not run['intent']):
-                continue
-            try:
-                self._reconcile(run, executing)
-            except (FleetError, RobotClientError, OSError, ValueError, KeyError) as exc:
-                self.unknown.set()
-                self._update(run['id'], status='unverified', error=f'状态未确认 · {exc}')
+                runs = self.history.actives()
+            for run in runs:
+                control = self.controls[run['id']]
+                executing = control.worker and control.worker.is_alive()
+                if not run['acquired'] or (run['status'] not in RECOVERY and not run['intent']):
+                    continue
+                if control.recovery and control.recovery.is_alive():
+                    continue
+                control.recovery = threading.Thread(
+                    target=self._recover_run,
+                    args=(run, executing),
+                    daemon=True,
+                    name=f'agent-recovery-{run["device"]}',
+                )
+                control.recovery.start()
+
+    def _recover_run(self, run, executing):
+        try:
+            self._reconcile(run, executing)
+        except (FleetError, RobotClientError, OSError, ValueError, KeyError) as exc:
+            self.controls[run['id']].unknown.set()
+            self._update(run['id'], status='unverified', error=f'状态未确认 · {exc}')
 
     def _reconcile(self, run, executing):
         client = self._client(run)
+        control = self.controls[run['id']]
         request = (run['id'], run['intent'])
-        if run['intent'] and request != self.sent:
+        if run['intent'] and request != control.sent:
             remote = client.operator(run['intent'])
-            self.sent = request
+            control.sent = request
             self._operator_event(run, 'web_operator_requested', action=run['intent'])
         else:
             remote = client.operator('status')
@@ -369,16 +438,63 @@ class AgentConsole:
         with suppress(sqlite3.Error):
             self.history.append_event(run, kind, **data)
 
+    def frame_view(self):
+        from uav_agent.fleet_frames import localization_context
+
+        with self.lock:
+            for key, device in self.fleet.devices.items():
+                with device.lock:
+                    device._poll(force=True)
+                    state = dict(device.state or {})
+                try:
+                    self.frames.update(key, state)
+                    if key not in self.frames.registrations and device.transform is not None:
+                        self.frames.register(
+                            key,
+                            device.transform,
+                            context=localization_context(state),
+                            source='fleet.json map_pose',
+                        )
+                except ValueError:
+                    self.frames.invalid[key] = 'localization unavailable'
+            return {'frame': 'fleet', 'devices': self.frames.snapshot()}
+
     def api(self, method, path, query, body):
         parts = path.strip('/').split('/')[2:]
         if method == 'GET' and not parts:
             return self.view()
+        if method == 'GET' and parts == ['frames']:
+            return self.frame_view()
+        if method == 'POST' and parts == ['frames', 'register']:
+            self.frame_view()
+            with self.lock:
+                device = self.fleet.devices.get(body.get('device'))
+                if device is None:
+                    raise ValueError('unknown device')
+                with device.lock:
+                    if device.agent_run or not OperatorControl.grounded(device.state or {}):
+                        raise ValueError('registration requires an idle, grounded device')
+                    self.frames.register(
+                        device.id,
+                        body.get('map_pose'),
+                        context=body.get('context', ()),
+                        uncertainty_m=body.get('uncertainty_m', 0),
+                        source='operator',
+                    )
+                return {'frame': 'fleet', 'devices': self.frames.snapshot()}
+        if method == 'GET' and parts == ['frames', 'relative']:
+            self.frame_view()
+            values = parse_qs(query)
+            with self.lock:
+                return self.frames.relative(values['observer'][0], values['target'][0])
         if method == 'POST' and parts == ['sessions']:
             return self.create(body.get('devices'))
         if len(parts) == 2 and parts[0] == 'sessions' and method == 'GET':
             return self.session(parts[1])
         if len(parts) == 3 and parts[0] == 'sessions' and parts[2] == 'runs' and method == 'POST':
             return self.submit(parts[1], body.get('device'), body.get('instruction'), body.get('request_id'))
+        if len(parts) == 3 and parts[0] == 'sessions' and parts[2] == 'batch' and method == 'POST':
+            return self.submit_many(parts[1], body.get('instructions'), body.get('request_id'))
         if len(parts) >= 3 and parts[0] == 'runs':
             with self.lock:
                 run = self.history.run(parts[1])
@@ -394,21 +510,27 @@ class AgentConsole:
         raise ValueError('找不到 Agent 接口')
 
     def close(self):
-        # An existing operator landing continues on the aircraft. Stop active mission
-        # dispatch before the SDK tunnel is closed, and keep unresolved state on disk.
+        # Persist every unresolved owner before shutting down its transport.
         with self.lock:
-            active = self.history.active()
-            if active and not active['intent']:
-                self.interrupt(active['id'], 'stop')
-            if active:
-                active = self.history.run(active['id'])
-        if active and active['acquired'] and active['intent']:
-            with suppress(FleetError, RobotClientError, OSError, ValueError, KeyError):
-                self._client(active).operator(active['intent'])
+            runs = self.history.actives()
+            for run in runs:
+                if not run['intent']:
+                    self.interrupt(run['id'], 'stop')
+            runs = self.history.actives()
+        for run in runs:
+            if run['acquired'] and run['intent']:
+                with suppress(FleetError, RobotClientError, OSError, ValueError, KeyError):
+                    self._client(run).operator(run['intent'])
         self.closing.set()
         self.wake.set()
         self.monitor.join(timeout=4)
-        if self.worker:
-            self.worker.join(timeout=4)
-        if not self.monitor.is_alive() and not (self.worker and self.worker.is_alive()):
+        workers = [
+            thread
+            for control in self.controls.values()
+            for thread in (control.worker, control.recovery)
+            if thread
+        ]
+        for worker in workers:
+            worker.join(timeout=4)
+        if not self.monitor.is_alive() and not any(worker.is_alive() for worker in workers):
             self.history.close()

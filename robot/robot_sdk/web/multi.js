@@ -244,7 +244,7 @@ function makeControls(scope) {
     clearInputs();
     perform("waypoint", members(scope).map(device => device.id), { offset: values });
   });
-  return { root, refresh };
+  return { root, refresh, offset };
 }
 
 async function perform(action, ids, fields = {}) {
@@ -535,6 +535,7 @@ async function pollMaps() {
 }
 
 function render() {
+  $("#group-individual-waypoints").disabled = members("group").length < 2;
   const linked = devices.filter(device => device.linked);
   const controlled = devices.filter(device => device.enabled && device.online && !device.agent_busy);
   const mapKey = linked.map(device => `${device.id}:${device.online}`).join("|");
@@ -703,3 +704,25 @@ setInterval(pollMaps, 1200);
 renderMaps();
 pollMaps();
 poll();
+
+// Send the independently configured panels in one validated batch.
+$("#group-individual-waypoints").addEventListener("click", async () => {
+  const commands = members("group").map(device => ({
+    action: "waypoint", ids: [device.id], offset: individualCards.get(device.id)?.controls.offset(),
+  })).filter(command => command.offset?.some(Boolean));
+  if (!commands.length || commands.some(command => pending.has(command.ids[0]))) return;
+  clearInputs();
+  for (const command of commands) pending.add(command.ids[0]);
+  try {
+    const { results } = await request("/api/action", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ commands }),
+    });
+    const failures = results.filter(result => !result.ok);
+    if (failures.length) throw new Error(failures.map(result => `${result.id} · ${result.error}`).join("；"));
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    for (const command of commands) pending.delete(command.ids[0]);
+    poll();
+  }
+});

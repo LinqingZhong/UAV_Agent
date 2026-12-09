@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from .map_skills import MapSkills
-from .mission import InstructionMission, SearchMission, point3
+from .mission import InstructionMission, MissionFrame, SearchMission, point3
 from .models import Detection
 from .robot import Observation, RobotProfile, RobotSkills, SkillError
 
@@ -139,14 +139,17 @@ class RoomRobot:
         step_s: float = 0.027,
         start=(0.0, 0.0, 0.0),
         scene: RoomScene | None = None,
+        motion_guard=None,
     ):
         self.mission, self.step_s = mission, step_s
+        self.motion_guard = motion_guard
         self.scene = scene or ROOM
         if scene is not None:
             self.OBSTACLES, self.TARGET = scene.obstacles, scene.target
         self.home = point3(start, 'sim start')
         self.position = self.home
         self.heading = 0.0
+        self.mission_frame = MissionFrame(self.home, self.heading, 1)
         self.airborne = False
         self.armed = False
         self.navigation: dict = {}
@@ -162,6 +165,7 @@ class RoomRobot:
 
     def configure_mission(self, mission: InstructionMission) -> None:
         self.mission = mission
+        self.mission_frame = MissionFrame(self.position, self.heading, 1)
 
     async def state(self) -> dict:
         return {
@@ -186,7 +190,7 @@ class RoomRobot:
         point = x, y, z
         return (
             self._in_scene(point)
-            and self.mission.contains(tuple(v - o for v, o in zip(point, self.home)))
+            and self.mission.contains(self.mission_frame.to_local(point))
             and not any(obstacle.overlaps(x, y, z, 0.28) for obstacle in self.OBSTACLES)
         )
 
@@ -207,11 +211,11 @@ class RoomRobot:
             and not any(obstacle.intersects(start, end, 0.28) for obstacle in self.OBSTACLES)
         )
 
-    def _path(self, destination: tuple[float, float, float]) -> list[tuple[float, float, float]]:
+    def _path(self, destination: tuple[float, float, float], *, origin=None) -> list[tuple[float, float, float]]:
         x, y, z = destination
         if not self.clear(*destination):
             raise SkillError('sim destination obstructed')
-        origin = self.position
+        origin = self.position if origin is None else origin
         if self._clear_segment(origin, destination):
             return [destination]
         start = tuple(round(v / self.CELL) for v in origin[:2])
@@ -267,6 +271,8 @@ class RoomRobot:
             for endpoint in path:
                 for point in self._segment_points(self.position, endpoint, self.CELL):
                     await asyncio.sleep(self.step_s)
+                    if self.motion_guard:
+                        self.motion_guard(self.position, point)
                     route['path_m'] += math.dist(self.position, point)
                     self.position = point
                     self.history.append(point)
@@ -326,8 +332,11 @@ class RoomRobot:
         id_ = uuid.uuid4().hex[:12]
         if op == 'takeoff':
             await asyncio.sleep(0.1)
+            destination = (*self.position[:2], self.home[2] + params['height_m'])
+            if self.motion_guard:
+                self.motion_guard(self.position, destination)
             self.airborne = self.armed = True
-            self.position = (*self.position[:2], self.home[2] + params['height_m'])
+            self.position = destination
             self.history.append(self.position)
         elif op == 'land':
             await self.hold()

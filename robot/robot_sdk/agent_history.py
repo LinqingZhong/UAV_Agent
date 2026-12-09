@@ -36,6 +36,11 @@ class AgentHistory:
                 UNIQUE (session_id, request_id)
             );
             CREATE INDEX IF NOT EXISTS runs_by_session ON runs (session_id, created);
+            CREATE TABLE IF NOT EXISTS batches (
+                session_id TEXT NOT NULL REFERENCES sessions(id), request_id TEXT NOT NULL,
+                instructions TEXT NOT NULL, runs TEXT NOT NULL,
+                PRIMARY KEY (session_id, request_id)
+            );
             """)
         with self.db:
             self.db.execute("""UPDATE runs SET status = 'unverified', intent = COALESCE(intent, 'stop'),
@@ -107,6 +112,20 @@ class AgentHistory:
         ).fetchone()
         return self.run_view(row) if row is not None else None
 
+    def batch(self, session_id, request_id):
+        row = self.db.execute(
+            'SELECT instructions, runs FROM batches WHERE session_id=? AND request_id=?',
+            (session_id, request_id),
+        ).fetchone()
+        return (json.loads(row['instructions']), json.loads(row['runs'])) if row else None
+
+    def save_batch(self, session_id, request_id, instructions, runs):
+        with self.db:
+            self.db.execute(
+                'INSERT INTO batches VALUES (?, ?, ?, ?)',
+                (session_id, request_id, json.dumps(instructions), json.dumps(runs)),
+            )
+
     def add_run(self, session_id, request_id, device, instruction):
         run_id, now = uuid.uuid4().hex, time.time()
         with self.db:
@@ -122,24 +141,29 @@ class AgentHistory:
             )
         return self.run(run_id)
 
-    def active(self):
-        row = self.db.execute(
+    def actives(self, device=None):
+        rows = self.db.execute(
             """SELECT * FROM runs WHERE acquired = 1 OR status IN ('preflight', 'stopping', 'landing')
-               ORDER BY acquired DESC, created DESC LIMIT 1"""
-        ).fetchone()
-        return self.run_view(row) if row is not None else None
+               ORDER BY acquired DESC, created DESC"""
+        ).fetchall()
+        return [self.run_view(row) for row in rows if device is None or row['device'] == device]
+
+    def active(self, device=None):
+        """Keep the original single-run view for older console clients."""
+        return next(iter(self.actives(device)), None)
 
     def update(self, run_id, **values):
         fields = ', '.join(f'{field} = ?' for field in values)
         with self.db:
             self.db.execute(f'UPDATE runs SET {fields} WHERE id = ?', (*values.values(), run_id))
 
-    def latest_subjects(self, session_id):
+    def latest_subjects(self, session_id, device=None):
         row = self.db.execute(
             """SELECT subjects FROM runs WHERE session_id = ? AND subjects IS NOT NULL
                AND status IN ('completed', 'found', 'not_found', 'inconclusive')
+               AND (? IS NULL OR device = ?)
                ORDER BY created DESC LIMIT 1""",
-            (session_id,),
+            (session_id, device, device),
         ).fetchone()
         return json.loads(row['subjects']) if row else []
 

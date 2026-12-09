@@ -2,7 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  configured: [], sessions: [], devices: new Map(), turns: new Map(), active: null,
+  configured: [], sessions: [], devices: new Map(), turns: new Map(), active: null, activeRuns: [],
   selected: null, session: null, camera: null, pending: false, connected: false,
   request: null, refreshing: false, commandPending: false, deviceFingerprint: null,
 };
@@ -93,19 +93,37 @@ function renderSessions() {
 
 function updateComposer() {
   const selectedId = $('run-device').value;
-  const device = state.devices.get(selectedId);
+  const targets = selectedId === '*' ? (state.session?.devices || []) : [selectedId];
   const unavailable = !state.connected || !state.session || state.pending;
   $('new-session').disabled = !state.connected || !state.configured.length;
   $('instruction').disabled = unavailable;
   $('run-device').disabled = unavailable;
-  $('submit-run').disabled = unavailable || !device?.online || Boolean(state.active)
-    || !state.configured.includes(selectedId) || !$('instruction').value.trim();
-  $('composer-help').textContent = state.active
-    ? state.active.device + ' · ' + (phases[state.active.status] || state.active.status)
-    : selectedId && !device?.online ? '请在集群控制台连接设备并启动机上 SDK。' : '真机通过预检后自动执行。';
+  const busy = state.activeRuns.find(run => targets.includes(run.device));
+  const offline = targets.some(id => !state.devices.get(id)?.online || !state.configured.includes(id));
+  $('submit-run').disabled = unavailable || !targets.length || offline || Boolean(busy)
+    || !$('instruction').value.trim();
+  $('composer-help').textContent = busy
+    ? busy.device + ' · ' + (phases[busy.status] || busy.status)
+    : offline ? '请在集群控制台连接设备并启动机上 SDK。'
+      : selectedId === '*' ? '各机独立预检并执行同一指令；不会自动分区或避让。'
+        : '真机通过预检后自动执行；不同设备可并行运行。';
 }
 
 function renderOperator() {
+  const selector = $('operator-run');
+  const previous = selector.value || state.active?.id;
+  const signature = JSON.stringify(state.activeRuns.map(run => [run.id, run.device]));
+  if (selector.dataset.signature !== signature) {
+    selector.replaceChildren(...state.activeRuns.map(run => {
+      const option = element('option', '', run.device);
+      option.value = run.id;
+      return option;
+    }));
+    if (state.activeRuns.some(run => run.id === previous)) selector.value = previous;
+    selector.dataset.signature = signature;
+  }
+  selector.disabled = state.commandPending || !state.activeRuns.length;
+  state.active = state.activeRuns.find(run => run.id === selector.value) || null;
   const active = state.active;
   const status = active
     ? active.device + ' · ' + (phases[active.status] || active.status)
@@ -123,7 +141,7 @@ function renderDevices() {
   const devices = state.session?.devices || [];
   if (!devices.includes(state.camera)) state.camera = devices[0] || null;
   const cards = devices.map((id) => [id, deviceSummary(state.devices.get(id))]);
-  const fingerprint = JSON.stringify([cards, state.camera, state.active?.device]);
+  const fingerprint = JSON.stringify([cards, state.camera, state.activeRuns.map(run => run.device)]);
   if (fingerprint !== state.deviceFingerprint) {
     state.deviceFingerprint = fingerprint;
     const content = cards.map(([id, summary]) => {
@@ -133,7 +151,7 @@ function renderDevices() {
       button.setAttribute('aria-pressed', String(id === state.camera));
       const title = element('span', 'agent-device-header');
       title.append(element('strong', '', id));
-      if (state.active?.device === id) title.append(element('span', 'pill', '任务设备'));
+      if (state.activeRuns.some(run => run.device === id)) title.append(element('span', 'pill', '任务设备'));
       button.append(title, element('span', 'muted', summary));
       return button;
     });
@@ -168,6 +186,7 @@ function renderSession(session) {
   if (select.dataset.session !== session.id) {
     const placeholder = new Option('请选择', '');
     select.replaceChildren(placeholder, ...session.devices.map((id) => new Option(id, id)));
+    if (session.devices.length > 1) select.append(new Option('全部关联设备（同指令）', '*'));
     if (session.devices.length === 1) select.value = session.devices[0];
     select.dataset.session = session.id;
   }
@@ -202,7 +221,7 @@ function renderSession(session) {
     turn.resolved.textContent = turn.resolved.hidden ? '' : '已解析为 ' + run.resolved;
     turn.error.hidden = !run.error;
     turn.error.textContent = run.error || '';
-    if (run.id === state.active?.id || turn.loadedStatus !== run.status) loadEvents(run, turn);
+    if (state.activeRuns.some(active => active.id === run.id) || turn.loadedStatus !== run.status) loadEvents(run, turn);
   }
   if (follow) viewport.scrollTop = viewport.scrollHeight;
 }
@@ -266,7 +285,7 @@ async function refresh() {
     const changed = JSON.stringify(root.sessions) !== JSON.stringify(state.sessions);
     state.sessions = root.sessions;
     state.configured = root.devices;
-    state.active = root.active;
+    state.activeRuns = root.active_runs || (root.active ? [root.active] : []);
     state.devices = new Map(fleet.devices.map((device) => [device.id, device]));
     state.connected = true;
     if (!state.selected && state.sessions.length) selectSession(root.active?.session_id || state.sessions[0].id);
@@ -362,7 +381,7 @@ $('new-form').addEventListener('submit', async (event) => {
 
 $('instruction').addEventListener('input', updateComposer);
 $('run-device').addEventListener('change', () => {
-  if ($('run-device').value) state.camera = $('run-device').value;
+  if ($('run-device').value && $('run-device').value !== '*') state.camera = $('run-device').value;
   renderDevices();
   updateComposer();
 });
@@ -386,7 +405,15 @@ $('composer').addEventListener('submit', async (event) => {
   updateComposer();
   notify();
   try {
-    state.active = await api('/api/agent/sessions/' + sessionId + '/runs', state.request);
+    const runs = device === '*'
+      ? (await api('/api/agent/sessions/' + sessionId + '/batch', {
+          request_id: state.request.request_id,
+          instructions: Object.fromEntries(state.session.devices.map(id => [id, instruction])),
+        })).runs
+      : [await api('/api/agent/sessions/' + sessionId + '/runs', state.request)];
+    const ids = new Set(runs.map(run => run.id));
+    state.activeRuns = [...state.activeRuns.filter(run => !ids.has(run.id)), ...runs];
+    state.active = runs[0];
     if (state.selected === sessionId) {
       $('instruction').value = '';
       state.request = null;
@@ -407,6 +434,7 @@ async function operator(action) {
   renderOperator();
   try {
     state.active = await api('/api/agent/runs/' + state.active.id + '/' + action, {});
+    state.activeRuns = state.activeRuns.map(run => run.id === state.active.id ? state.active : run);
     notify();
   } catch (error) {
     notify(error.message);
@@ -416,6 +444,7 @@ async function operator(action) {
     refresh();
   }
 }
+$('operator-run').addEventListener('change', renderOperator);
 $('stop-run').addEventListener('click', () => operator('stop'));
 $('land-run').addEventListener('click', () => operator('land'));
 

@@ -2,6 +2,8 @@
 
 基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供本地 1B 单机搜索、WRP 云端编排和室内仿真入口。
 
+OWL SDK 多机接入、协同建图、相对定位与仿真验证见 [多机 Harness 说明](docs/MULTI_ROBOT.md)。下方 `agent/` 章节描述原有 AirSim 研究执行链，当前 OWL 控制与技能执行使用 `src/uav_agent/` 和 `robot/robot_sdk/`。
+
 本仓库是当前最新版的完整代码，不包含历史版本。
 
 一句话概括：**云端大模型负责理解任务、做判断，确定性执行器负责计算与控制，边缘小模型负责感知。**系统在 AirSim/UE4 仿真（Town01 小镇、热带海岛）中，用自然语言任务驱动 4 架无人机和 1 辆车。

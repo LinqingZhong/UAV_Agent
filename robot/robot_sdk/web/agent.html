@@ -74,6 +74,8 @@
       </figure>
       <section class="panel agent-operator" aria-labelledby="operator-heading">
         <h3 id="operator-heading">人工控制</h3>
+        <label for="operator-run">任务设备</label>
+        <select id="operator-run" aria-label="人工控制的任务设备"></select>
         <p id="operator-status" class="muted" aria-live="polite">暂无执行中的任务</p>
         <div class="agent-operator-actions">
           <button class="button stop" type="button" id="stop-run" disabled>中止任务</button>
@@ -86,7 +88,7 @@
   <dialog id="new-dialog" aria-labelledby="dialog-heading">
     <form id="new-form" method="dialog">
       <h2 id="dialog-heading">新建会话</h2>
-      <p class="muted">选择要关联的无人机，每条任务选择其中一台执行。</p>
+      <p class="muted">选择要关联的无人机，每条任务选择一台执行，不同设备可并行运行。</p>
       <fieldset id="new-devices"><legend>无人机</legend></fieldset>
       <p class="device-note" id="new-error" role="status" hidden></p>
       <div class="agent-dialog-actions">

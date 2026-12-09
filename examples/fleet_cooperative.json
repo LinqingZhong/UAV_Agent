@@ -1,0 +1,16 @@
+{
+  "profiles": ["harness_owl01.json", "harness_search.json"],
+  "phase": "map",
+  "target": "red tree",
+  "separation_m": 0.8,
+  "operating_bounds": {"min_m": [-1, -2, -0.3], "max_m": [5.5, 2, 1.4]},
+  "regions": {
+    "west": {"min_m": [-0.8, -1.6, -0.3], "max_m": [1.4, 1.6, 1.4]},
+    "east": {"min_m": [2.4, -1.6, -0.3], "max_m": [5.2, 1.6, 1.4]}
+  },
+  "registrations": {
+    "OWL-01": {"map_pose": null, "context": null, "uncertainty_m": 0.05},
+    "OWL-02": {"map_pose": null, "context": null, "uncertainty_m": 0.05}
+  },
+  "cloud": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"}
+}

@@ -473,7 +473,7 @@ class Fleet:
     def state(self):
         return list(self.pool.map(lambda device: device.view(), self.devices.values()))
 
-    def batch(self, data):
+    def _parse_action(self, data):
         action, ids = data.get('action'), data.get('ids')
         if (
             action not in ACTIONS
@@ -520,13 +520,36 @@ class Fleet:
         else:
             params = {}
 
-        targets = [self.devices[i] for i in ids]
-        if len(targets) > 1 and action in ('jog', 'waypoint', 'takeoff'):
-            for device in targets:
+        return action, ids, params
+
+    def batch(self, data):
+        # The legacy envelope broadcasts one command. The commands envelope allows
+        # different commands while validating every member before the first dispatch.
+        if 'commands' in data:
+            if set(data) != {'commands'} or not isinstance(data['commands'], list):
+                raise FleetError('commands 必须为动作列表，不能与广播字段混用')
+            if not 1 <= len(data['commands']) <= len(self.devices):
+                raise FleetError('每台设备最多一个批量动作')
+            parsed = []
+            for command in data['commands']:
+                if not isinstance(command, dict):
+                    raise FleetError('每个动作必须为 JSON 对象')
+                action, ids, params = self._parse_action(command)
+                if len(ids) != 1 or action in LIFECYCLE or action == 'set_backend':
+                    raise FleetError('差异化批量动作只接受单台设备的运动指令')
+                parsed.append((self.devices[ids[0]], action, params))
+            if len({device.id for device, _, _ in parsed}) != len(parsed):
+                raise FleetError('批量动作不能重复设备')
+        else:
+            action, ids, params = self._parse_action(data)
+            parsed = [(self.devices[key], action, params) for key in ids]
+        if len(parsed) > 1:
+            for device, action, params in parsed:
+                if action not in ('jog', 'waypoint', 'takeoff'):
+                    continue
                 with device.lock:
                     try:
-                        if action == 'takeoff':
-                            device._poll(force=True)
+                        device._poll(force=True)
                         device.check_motion(action)
                         if action == 'jog':
                             device.check_axes(params[1], ('x', 'y', 'z', 'yaw'))
@@ -535,7 +558,8 @@ class Fleet:
                     except FleetError as exc:
                         raise FleetError(f'{device.id} · {exc}') from exc
 
-        def dispatch(device):
+        def dispatch(command):
+            device, action, params = command
             try:
                 with device.lock:
                     device.act(action, params)
@@ -548,7 +572,7 @@ class Fleet:
                     device.note = str(exc)
                 return {'id': device.id, 'ok': False, 'error': str(exc)}
 
-        return list(self.pool.map(dispatch, targets))
+        return list(self.pool.map(dispatch, parsed))
 
     def close(self):
         self.map_stop.set()

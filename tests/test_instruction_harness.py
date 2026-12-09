@@ -89,7 +89,8 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'found')
         self.assertEqual(result['cleanup'], 'grounded')
         self.assertEqual(robot.position, robot.home)
-        self.assertGreater(robot.metrics()['detours'], 0)
+        self.assertTrue(any(event['data'].get('waypoint', '').startswith('home_leg_')
+                            for event in self.memory.context('SIM', 1000)['recent']))
         self.assertEqual(robot.metrics()['clearance_violations'], 0)
         checked = [
             event['data']['waypoint']
