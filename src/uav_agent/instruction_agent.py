@@ -5,6 +5,7 @@ import hashlib
 import math
 import time
 from collections import Counter, OrderedDict
+from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 
@@ -20,11 +21,11 @@ from .instructions import (
     parse_steps,
 )
 from .memory import MissionMemory
-from .mission import Assignment, PlanInbox, Waypoint, point3
+from .mission import Assignment, InstructionMission, PlanInbox, Waypoint, parse_bounds, point3
 from .models import Detection
 from .open_vocabulary import OpenVocabularyDetector
 from .photo_range import PhotoRange, estimate_photo_range, horizontal_angle, photo_approach_distance
-from .robot import Observation, RobotSkills, RobotUnavailable, SkillError, UnconfirmedCorridor
+from .robot import Observation, RobotSkills, RobotUnavailable, SdkRobot, SkillError, UnconfirmedCorridor
 
 
 def approach_bearing(
@@ -51,14 +52,19 @@ class InstructionAgent(EdgeAgent):
     ):
         super().__init__(skills, model, inbox, memory)
         self.exploration = ExplorationMap(self.mission, skills.profile.camera_horizontal_fov_deg)
+        self._profile_mission = self.mission
+        self.map_area_call: dict | None = None
         self.steps: tuple[Step, ...] = ()
         self.results: list[dict] = []
         self.captures: list[dict] = []
         self.actions = 0
+        self._continuous_actions = 0
+        self._frontier_passed_cells: set[tuple[int, int]] = set()
         self._step_waypoints: dict[int, Waypoint] = {}
         self._view_failures = 0
         self._current_attempts: Counter[str] = Counter()
         self._exploration_step: int | None = None
+        self._continuous_map_key: tuple | None = None
         self._exploration_limit = self.mission.max_actions
         self._captures_before = 0
         self._search_height: float | None = None
@@ -72,6 +78,7 @@ class InstructionAgent(EdgeAgent):
         self._semantic_attempts: Counter[str] = Counter()
         self._semantic_index: asyncio.Task | None = None
         self._return_reason: str | None = None
+        self._deferred_map_save: int | None = None
         self._failed_step: int | None = None
         self.open_detector = open_detector
         self._detector_misses: Counter[tuple[str, str | None, bool]] = Counter()
@@ -88,12 +95,55 @@ class InstructionAgent(EdgeAgent):
             'steps': [asdict(step) for step in self.steps],
             'results': self.results,
             'captures': self.captures,
-            'exploration_actions': self.actions,
+            'exploration_actions': self.actions + self._continuous_actions,
             'saved_map': self.skills.maps.summary() if self.skills.maps else None,
+            **({'map_area': self.map_area_call} if self.map_area_call else {}),
         }
+
+    def _mapping_mission(self, bounds: int | dict | None) -> InstructionMission:
+        mission = self._profile_mission
+        if bounds is None:
+            if mission.map_limited:
+                raise SkillError('请指定建图范围，或明确选择全局建图（bounds: 0）')
+            lower, upper = mission.lower, mission.upper
+        elif bounds == 0:
+            lower = upper = None
+        else:
+            z = None if mission.map_limited else (mission.lower[2], mission.upper[2])
+            lower, upper = parse_bounds(bounds, inherited_z=z)
+            if any(hi - lo > 25 for lo, hi in zip(lower, upper)):
+                raise ValueError('instruction mission bounds span at most 25 m per axis')
+        return replace(
+            mission, lower=lower, upper=upper, exploration_strategy='frontier', require_observed_free=True
+        )
 
     async def compile(self) -> tuple[Step, ...]:
         steps = parse_steps(await self.model.compile_instruction(self.mission.instruction))
+        mission = self._profile_mission
+        map_area_call = None
+        if any(step.skill == 'map_area' for step in steps):
+            if len(steps) != 1:
+                raise SkillError('map_area 已包含保存、返航和降落，请作为一条建图任务发送')
+            call = steps[0]
+            mission = self._mapping_mission(call.bounds)
+            if not mission.contains((0, 0, 0)) or not mission.contains((0, 0, mission.takeoff_height)):
+                raise SkillError('建图范围必须包含起飞位置和起飞高度')
+            map_area_call = dict(
+                skill='map_area',
+                map_name=call.map_name,
+                bounds=0 if mission.map_limited else dict(min_m=mission.lower, max_m=mission.upper),
+            )
+            steps = (
+                Step('start_mapping'),
+                Step('continuous_survey'),
+                Step('save_map', map_name=call.map_name),
+                Step('return_home'),
+                Step('land'),
+            )
+        if any(step.skill == 'continuous_survey' for step in steps) and (
+            (map_area_call is None and mission.map_limited) or mission.exploration_strategy != 'frontier'
+        ):
+            raise SkillError('持续探索需要配置飞行边界并使用 frontier 策略')
         planned_maps = set()
         for step in steps:
             if step.skill in SAVED_MAP_SKILLS:
@@ -111,24 +161,39 @@ class InstructionAgent(EdgeAgent):
                 self.skills.require('map3d')
             if step.skill in ('takeoff', 'land'):
                 self.skills.require('flight')
-            if step.skill == 'move' and math.hypot(*step.offset) > self.mission.max_leg_m:
+            if step.skill == 'move' and math.hypot(*step.offset) > mission.max_leg_m:
                 raise SkillError('the requested move exceeds the configured maximum leg')
         heights = {step.height_m for step in steps if step.skill == 'takeoff' and step.height_m is not None}
         if len(heights) > 1:
             raise SkillError('the instruction requests conflicting takeoff heights')
         if heights:
             (height,) = heights
-            if not self.mission.contains((0, 0, height)):
+            if not mission.contains((0, 0, height)):
                 raise SkillError('the requested takeoff height is outside the mission bounds')
-            self.mission = self.skills.mission = replace(self.mission, takeoff_height=height)
+            mission = replace(mission, takeoff_height=height)
+        self.mission = self.skills.mission = mission
+        self.skills.limit_global_survey_height = map_area_call is not None and mission.map_limited
+        if isinstance(self.skills.robot, SdkRobot):
+            self.skills.robot.include_free = mission.require_observed_free
+        elif configure := getattr(self.skills.robot, 'configure_mission', None):
+            configure(mission)
+        self.map_area_call = map_area_call
         self.steps = steps
         return self.steps
 
     async def _choose_view(
-        self, plan: Assignment, views: list[CandidateView], objective: str, trace: dict | None = None
+        self,
+        plan: Assignment,
+        views: list[CandidateView],
+        objective: str,
+        trace: dict | None = None,
+        *,
+        ranked_only: bool = False,
     ) -> CandidateView:
         if len(views) == 1:
             candidate, source = views[0], 'only_eligible'
+        elif ranked_only:
+            candidate, source = views[0], 'frontier_priority'
         else:
             choices = [view.context() for view in views]
             context = {
@@ -760,7 +825,7 @@ class InstructionAgent(EdgeAgent):
                 return None
             frame = self.skills.frame
             offset = frame.to_local(target)
-            if not self.mission.contains(offset):
+            if not self.exploration.contains_view(offset):
                 return None
             retry_at = clock.time() + 0.65
             sampling['steering_proposals'] += 1
@@ -814,6 +879,223 @@ class InstructionAgent(EdgeAgent):
                 if not photo.done():
                     photo.cancel()
                 await asyncio.gather(photo, return_exceptions=True)
+
+    async def _frontier_successor(
+        self, waypoint: Waypoint, state: dict, height: float, endpoint_margin_m: float
+    ) -> tuple[Waypoint, dict] | None:
+        if self.skills.motion_battery(state) <= self.skills.profile.return_battery_threshold + 1e-7:
+            return None
+        if self.skills.maps.capture.stop_reason:
+            return None
+        local_map = await self.skills.read_map()
+        if (
+            local_map.get('status') != 'ready'
+            or local_map.get('free_status') != 'ready'
+            or local_map.get('frame_id') != state['odom_frame']
+            or (local_map.get('epoch'), local_map.get('free_voxel_m', local_map.get('voxel_m')))
+            != self._continuous_map_key
+        ):
+            return None
+        scout = deepcopy(self.exploration)
+        scout.visited.update(self._frontier_passed_cells)
+        scout.visited.add(scout.cell(waypoint.offset))
+        frame = self.skills.frame
+        expected = {**state, 'position': list(frame.to_world(waypoint.offset))}
+        views = await asyncio.to_thread(
+            scout.candidates, frame, expected, local_map, height,
+            continuous=True, endpoint_margin_m=endpoint_margin_m,
+        )
+        # The accumulated slice comes from the received map. The predicted pose only ranks its viewpoints.
+        self.exploration.frontier = scout.frontier
+        self.exploration.frontier_groups = scout.frontier_groups
+        self.exploration.frontier_unknown_cells = scout.frontier_unknown_cells
+        return next(((view.waypoint, local_map) for view in views if not view.transit), None)
+
+    def _record_frontier_passage(self, waypoint: Waypoint, state: dict) -> None:
+        position = self.skills.frame.to_local(point3(state['position'], 'position'))
+        self._remember_return_waypoint(position)
+        self._frontier_passed_cells.add(self.exploration.cell(waypoint.offset))
+        self._continuous_actions += 1
+
+    async def _explore_continuously(self, plan: Assignment) -> dict:
+        frame = self.skills.frame
+        height = None
+        error = None
+        empty_scans = duplicate_scans = 0
+        last_empty_stamp = None
+        robot = self.skills.robot
+        enable_transit = self.mission.continuous_transit
+        if enable_transit is None:
+            enable_transit = self.mission.map_limited
+        transit = bool(
+            self.map_area_call and enable_transit
+            and isinstance(robot, SdkRobot) and await self._current(robot.supports_transit(), plan)
+        )
+        endpoint_margin_m = 0.20 if transit and not self.mission.map_limited else 0.0
+        settled_for_finish = False
+        self._frontier_passed_cells.clear()
+
+        while True:
+            try:
+                if not self.skills.flight_owned:
+                    await self._current(self.skills.verify_map(), plan)
+                    await self._takeoff_if_needed(plan)
+                    frame = self.skills.frame
+                self.last_state = await self._current(self.skills.get_state(), plan)
+                battery = self.skills.motion_battery(self.last_state)
+                threshold = self.skills.profile.return_battery_threshold
+                if battery <= threshold + 1e-7:
+                    reason = 'return_battery_reserve_reached'
+                    break
+                if (
+                    self.last_state.get('localisation_ok') is not True
+                    or self.last_state.get('odom_epoch') != frame.epoch
+                ):
+                    raise RobotUnavailable(
+                        'robot localization unavailable or epoch changed', reason='localization_unavailable'
+                    )
+                if self.map_area_call and self.skills.maps.capture.stop_reason:
+                    reason, error = 'mapping_capture_stopped', self.skills.maps.capture.stop_reason
+                    break
+                position = frame.to_local(point3(self.last_state['position'], 'position'))
+                if height is None:
+                    if self.skills.height_reference is not None or self.skills.limit_global_survey_height:
+                        height = self.mission.takeoff_height
+                    else:
+                        height = position[2]
+                try:
+                    local_map = await self._current(self.skills.read_exploration_map(), plan)
+                except RobotUnavailable:
+                    raise
+                except (OSError, RuntimeError) as exc:
+                    raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
+                map_key = local_map.get('epoch'), local_map.get('free_voxel_m', local_map.get('voxel_m'))
+                if local_map.get('status') == 'ready' and local_map.get('free_status') == 'ready':
+                    if self._continuous_map_key is not None and map_key != self._continuous_map_key:
+                        raise RobotUnavailable(
+                            'exploration map epoch or resolution changed',
+                            reason='exploration_map_unavailable',
+                        )
+                    self._continuous_map_key = map_key
+                heading = math.degrees(self.last_state['heading'] - frame.heading)
+                cell = self.exploration.cell(position)
+                if cell not in self.exploration.visited:
+                    # Reuse transit legs to reach new branches, but keep failures for this map evidence.
+                    self.exploration.attempted_frontier_legs.intersection_update(
+                        self.exploration.failed_frontier_legs
+                    )
+                    self.exploration.mark_observed(position, heading, frame, local_map)
+                    self._continuous_actions += 1
+                    self.record('view_checked', plan.revision, waypoint=f'frontier_view_{cell[0]}_{cell[1]}')
+                blocked_details = {}
+                trace = {'actions': self._continuous_actions} if self.view_traces is not None else None
+                views = self.exploration.candidates(
+                    frame,
+                    self.last_state,
+                    local_map,
+                    height,
+                    continuous=True,
+                    endpoint_margin_m=endpoint_margin_m,
+                    blocked_details=blocked_details,
+                    trace=trace,
+                )
+                if trace is not None:
+                    self.view_traces.append(trace)
+                if not views:
+                    if self.map_area_call:
+                        if transit and not settled_for_finish:
+                            await self._current(self.skills.wait_until_settled(), plan)
+                            settled_for_finish = True
+                            continue
+                        stamp = local_map.get('free_stamp_s')
+                        if stamp is not None and last_empty_stamp is not None and stamp <= last_empty_stamp:
+                            duplicate_scans += 1
+                            if duplicate_scans >= 3:
+                                raise RobotUnavailable(
+                                    'no fresh LiDAR map to confirm that frontiers are exhausted',
+                                    reason='exploration_map_unavailable',
+                                )
+                        else:
+                            last_empty_stamp = stamp
+                            duplicate_scans = 0
+                            empty_scans += 1
+                        if empty_scans < 3:
+                            await self._current(asyncio.sleep(0.2), plan)
+                            continue
+                        if not self.exploration.frontier.free:
+                            raise RobotUnavailable(
+                                'no observed free cells at the exploration height',
+                                reason='exploration_map_unavailable',
+                            )
+                    reason = (
+                        'frontiers_blocked' if self.exploration.frontier_groups else 'frontiers_exhausted'
+                    )
+                    if reason == 'frontiers_blocked':
+                        self.record(
+                            'frontier_waypoints_blocked', plan.revision, reason=reason, **blocked_details
+                        )
+                    break
+                empty_scans = duplicate_scans = 0
+                last_empty_stamp = None
+                settled_for_finish = False
+                view = await self._choose_view(
+                    plan, views, 'Explore reachable frontiers', trace, ranked_only=True
+                )
+                self.active = view.waypoint.id
+                self._continuous_actions += 1
+                leg = cell, view.cell
+                self.exploration.attempted_frontier_legs.add(leg)
+                try:
+                    if transit:
+                        await self._navigate_waypoint(
+                            plan, view.waypoint, transit=True,
+                            lookahead=partial(
+                                self._frontier_successor, height=height, endpoint_margin_m=endpoint_margin_m
+                            ),
+                            on_handover=self._record_frontier_passage,
+                        )
+                    else:
+                        await self._navigate_waypoint(plan, view.waypoint)
+                except RobotUnavailable:
+                    raise
+                except SkillError as exc:
+                    detail = str(exc)[:240]
+                    self.exploration.failed_frontier_legs[leg] = detail
+                    self.record('skill_failed', plan.revision, waypoint=self.active, error=detail)
+            except (OSError, RuntimeError) as exc:
+                if height is None and self.map_area_call is None:
+                    raise
+                reason = exc.reason if isinstance(exc, RobotUnavailable) else 'exploration_interrupted'
+                error = str(exc)[:240]
+                break
+
+        if height is None:
+            height = self.mission.takeoff_height
+        global_scope = self.mission.map_limited
+        unknown = (
+            self.exploration.frontier_unknown_cells
+            if global_scope
+            else self.exploration.unknown_cells(frame, height)
+        )
+        complete = reason == 'frontiers_exhausted' and unknown == 0
+        save_before_return = self.map_area_call and reason in ('frontiers_exhausted', 'frontiers_blocked')
+        if not complete and not save_before_return:
+            self._return_reason = reason
+            await self.skills.close_maps()
+        result = dict(
+            status='completed' if complete else 'inconclusive',
+            reason=reason,
+            coverage_complete=complete,
+            remaining_frontier_groups=self.exploration.frontier_groups,
+            coverage_scope='lidar_connected_slice' if global_scope else 'task_bounds_slice',
+            search_height_m=height,
+            view_count=len(self.exploration.visited),
+        )
+        result['remaining_frontier_unknown_cells' if global_scope else 'remaining_unknown_cells'] = unknown
+        if error:
+            result['error'] = error
+        self.record('frontier_exploration_finished', plan.revision, **result)
+        return result
 
     async def _explore(self, plan: Assignment, step: Step, index: int) -> dict:
         initial_map = await self._current(self.skills.read_exploration_map(), plan)
@@ -1084,44 +1366,52 @@ class InstructionAgent(EdgeAgent):
         turn_only: bool = False,
         on_approach=None,
         returning: bool = False,
+        recent_reverse: bool = False,
         view_pose: bool = False,
         redirect=None,
         on_redirect=None,
         view_height_tolerance_m: float = 0.15,
+        transit: bool = False,
+        lookahead=None,
+        on_handover=None,
     ) -> None:
-        if self.mission.map_limited and not self._return_route:
+        track_return_route = self.mission.map_limited or math.isinf(self.deadline)
+        if track_return_route and not self._return_route:
             self._return_route.append(
                 (0.0, 0.0, self.mission.takeoff_height if self.skills.flight_owned else 0.0)
             )
         dispatches = self.skills.waypoints_dispatched
         try:
+            transit_options = {'transit': True, 'lookahead': lookahead, 'on_handover': on_handover} if transit else {}
             await super()._navigate_waypoint(
                 plan,
                 waypoint,
                 turn_only=turn_only,
                 on_approach=on_approach,
                 returning=returning,
+                recent_reverse=recent_reverse,
                 view_pose=view_pose,
                 redirect=redirect,
                 on_redirect=on_redirect,
                 view_height_tolerance_m=view_height_tolerance_m,
+                **transit_options,
             )
         except RobotUnavailable:
             raise
         except SkillError:
-            if self.mission.map_limited and self.skills.waypoints_dispatched > dispatches:
+            if track_return_route and self.skills.waypoints_dispatched > dispatches:
                 state = await self._current(self.skills.check_hold(), plan)
                 reached = self.skills.frame.to_local(point3(state['position'], 'position'))
                 if math.dist(self._return_route[-1], reached) > 0.05:
                     self._remember_return_waypoint(reached)
                     self.record(
-                        'partial_waypoint_reached', plan.revision, waypoint=waypoint.id, offset_m=reached
+                        'partial_waypoint_reached', plan.revision, waypoint=self.active or waypoint.id, offset_m=reached
                     )
             raise
-        if self.mission.map_limited and not turn_only:
+        if track_return_route and not turn_only:
             offset = (
                 self.skills.frame.to_local(point3(self.last_state['position'], 'position'))
-                if self.last_state.get('reached_view_pose') or redirect
+                if self.last_state.get('reached_view_pose') or redirect or transit
                 else waypoint.offset
             )
             self._remember_return_waypoint(offset)
@@ -1206,20 +1496,50 @@ class InstructionAgent(EdgeAgent):
                     partial_legs = 0
                     recovery_rechecked = False
 
+    async def _return_by_live_corridor(self, plan: Assignment, home: Waypoint) -> bool:
+        position = self.skills.frame.to_local(point3(self.last_state['position'], 'position'))
+        distance = math.dist(position, home.offset)
+        if distance <= self.skills.profile.arrival_m:
+            return True
+        try:
+            # Check the full corridor before leaving the recorded route.
+            await self._current(self.skills.preview(home), plan)
+            max_leg = self.mission.max_leg_m
+            tracking_margin = min(self.skills.profile.arrival_m, max_leg / 4)
+            leg_count = math.ceil(distance / (max_leg - tracking_margin))
+            self.record('return_live_corridor', plan.revision, distance_m=distance, legs=leg_count)
+            for leg in range(1, leg_count + 1):
+                waypoint = home
+                if leg < leg_count:
+                    offset = tuple(a + (b - a) * leg / leg_count for a, b in zip(position, home.offset))
+                    waypoint = Waypoint(f'home_direct_{leg}', offset, home.yaw_deg)
+                self.active = waypoint.id
+                # Recheck each leg against the latest map before the SDK plans it.
+                await self._navigate_waypoint(plan, waypoint)
+        except RobotUnavailable:
+            raise
+        except SkillError as exc:
+            self.record('return_live_corridor_unavailable', plan.revision, error=str(exc)[:240])
+            return False
+        return True
+
     async def _return_home(self, plan: Assignment) -> dict:
         ego_return = self.last_state.get('backend') == 'ego_planner'
-        if not ego_return:
-            await self._follow_return_route(plan)
         z = self.mission.takeoff_height if self.last_state.get('airborne') else 0.0
-        home = (0.0, 0.0, z)
+        home = Waypoint('home', (0.0, 0.0, z))
+        if ego_return and self.map_area_call and self.mission.map_limited and self.last_state.get('airborne'):
+            if await self._return_by_live_corridor(plan, home):
+                return {'status': 'completed', 'waypoint': home.id, 'state': self.last_state}
+        if not ego_return or (self.map_area_call and self.mission.map_limited):
+            await self._follow_return_route(plan)
         position = self.skills.frame.to_local(point3(self.last_state['position'], 'position'))
-        distance = math.dist(position, home)
+        distance = math.dist(position, home.offset)
         if distance > self.skills.profile.arrival_m:
             if not ego_return and distance > self.mission.max_leg_m:
                 raise SkillError('no known short leg from the current position to the start')
-            self.active = 'home'
-            await self._navigate_waypoint(plan, Waypoint('home', home), returning=ego_return)
-        return {'status': 'completed', 'waypoint': 'home', 'state': self.last_state}
+            self.active = home.id
+            await self._navigate_waypoint(plan, home, returning=ego_return)
+        return {'status': 'completed', 'waypoint': home.id, 'state': self.last_state}
 
     async def _move(self, plan: Assignment, index: int, step: Step) -> dict:
         if step.skill == 'return_home':
@@ -1229,7 +1549,7 @@ class InstructionAgent(EdgeAgent):
         await self._takeoff_if_needed(plan)
         frame = self.skills.frame
         self.last_state = await self._current(self.skills.get_state(), plan)
-        current = frame.to_local(point3(self.last_state['position'], 'position'))
+        current = frame.to_local(self.skills.navigation_position(self.last_state))
         heading = self.last_state['heading'] - frame.heading
         if index not in self._step_waypoints:
             if step.skill == 'return_home':
@@ -1246,7 +1566,21 @@ class InstructionAgent(EdgeAgent):
                 )
         waypoint = self._step_waypoints[index]
         self.active = waypoint.id
-        await self._navigate_waypoint(plan, waypoint, turn_only=step.skill == 'move' and not any(step.offset))
+        robot = self.skills.robot
+        following = self.steps[index + 1] if index + 1 < len(self.steps) else None
+        transit = bool(
+            step.transit and following and following.skill == 'move' and any(following.offset[:2])
+            and not following.offset[2] and not following.yaw_deg
+            and isinstance(robot, SdkRobot) and await self._current(robot.supports_transit(), plan)
+        )
+        transit_options = {'transit': True} if transit else {}
+        await self._navigate_waypoint(
+            plan,
+            waypoint,
+            turn_only=step.skill == 'move' and not any(step.offset),
+            recent_reverse=step.skill == 'move',
+            **transit_options,
+        )
         return {'status': 'completed', 'waypoint': waypoint.id, 'state': self.last_state}
 
     async def _execute_step(self, plan: Assignment, index: int, step: Step) -> dict:
@@ -1256,10 +1590,31 @@ class InstructionAgent(EdgeAgent):
                 'reason': 'prerequisite_not_completed',
                 'blocked_by_step': self._failed_step,
             }
+        continuous = math.isinf(self.deadline)
         if self._return_reason and step.skill not in ('return_home', 'land'):
+            if (
+                continuous
+                and step.skill == 'save_map'
+                and self._deferred_map_save is None
+                and self.skills.maps is not None
+                and self.skills.maps.capture is not None
+            ):
+                self._deferred_map_save = index
+                return {'status': 'deferred'}
             return {'status': 'inconclusive', 'reason': self._return_reason}
+        if step.skill == 'continuous_survey':
+            if self._exploration_step != index:
+                self.exploration = ExplorationMap(self.mission, self.skills.profile.camera_horizontal_fov_deg)
+                self._continuous_map_key = None
+                self._exploration_step = index
+            return await self._explore_continuously(plan)
         if step.skill in SAVED_MAP_SKILLS:
-            return await self._current(self.skills.map_skill(step.skill, step.map_name), plan)
+            try:
+                return await self._current(self.skills.map_skill(step.skill, step.map_name), plan)
+            except SkillError as exc:
+                if continuous and step.skill == 'save_map':
+                    return {'status': 'inconclusive', 'reason': 'map_save_failed', 'error': str(exc)[:240]}
+                raise
         if step.skill in EXPLORATION_SKILLS:
             if self._exploration_step != index:
                 self.exploration = ExplorationMap(self.mission, self.skills.profile.camera_horizontal_fov_deg)
@@ -1268,11 +1623,28 @@ class InstructionAgent(EdgeAgent):
                 self._exploration_step = index
                 self._captures_before = len(self.captures)
                 self.evidence = []
-                remaining = sum(item.skill in EXPLORATION_SKILLS for item in self.steps[index:])
+                remaining = sum(
+                    item.skill in EXPLORATION_SKILLS and item.skill != 'continuous_survey'
+                    for item in self.steps[index:]
+                )
                 budget = self.mission.max_actions - self.actions
                 self._exploration_limit = self.actions + budget // remaining
             return await self._explore(plan, step, index)
         if step.skill in ('move', 'return_home'):
+            if continuous and step.skill == 'return_home':
+                try:
+                    self.last_state = await self._current(self.skills.get_state(), plan)
+                    if self.last_state.get('grounded') is True:
+                        return {'status': 'completed', 'state': self.last_state}
+                    self.skills.motion_battery(self.last_state)
+                    return await self._return_home(plan)
+                except (OSError, RuntimeError) as exc:
+                    return {
+                        'status': 'inconclusive',
+                        'reason': 'return_home_failed',
+                        'error': str(exc)[:240],
+                        **({'cause': exc.reason} if isinstance(exc, RobotUnavailable) else {}),
+                    }
             return await self._move(plan, index, step)
         if step.skill == 'inspect':
             return {'status': 'completed', **await self._describe(plan, step.text, f'inspect_{index + 1}')}
@@ -1295,6 +1667,11 @@ class InstructionAgent(EdgeAgent):
         self.last_state = await self._current(self.skills.get_state(), plan)
         return {'status': 'completed', 'state': self.last_state}
 
+    async def _initialize_for_run(self) -> None:
+        if not self.steps:
+            await self._current(self.compile(), self.inbox.current)
+        await super()._initialize_for_run()
+
     async def _search(self, *, coordinated: bool) -> None:
         try:
             await self._execute_instruction()
@@ -1306,6 +1683,10 @@ class InstructionAgent(EdgeAgent):
     async def _execute_instruction(self) -> None:
         if not self.steps:
             await self._current(self.compile(), self.inbox.current)
+        if any(step.skill == 'continuous_survey' for step in self.steps):
+            self.deadline = math.inf
+        if self.map_area_call:
+            self.record('map_area_planned', **self.map_area_call)
         self.record('instruction_planned', steps=[asdict(step) for step in self.steps])
         while len(self.results) < len(self.steps):
             plan = self.inbox.current
@@ -1335,7 +1716,8 @@ class InstructionAgent(EdgeAgent):
                 ):
                     self._failed_step = index + 1
                 self.results.append({'skill': step.skill, **result})
-                self.record('instruction_step', plan.revision, step=index + 1, skill=step.skill, **result)
+                if result['status'] != 'deferred':
+                    self.record('instruction_step', plan.revision, step=index + 1, skill=step.skill, **result)
             except PlanChanged:
                 self.record(
                     'assignment_superseded',
@@ -1348,4 +1730,23 @@ class InstructionAgent(EdgeAgent):
         statuses = {result['status'] for result in self.results}
         self.status = next(
             status for status in ('inconclusive', 'not_found', 'found', 'completed') if status in statuses
+        )
+
+    async def _finalize_after_flight(self) -> None:
+        index = self._deferred_map_save
+        plan = self.inbox.current
+        if index is None or self.operator_interrupted or self.status == 'cancelled' or plan.mode == 'cancel':
+            return
+        try:
+            state = await self._current(self.skills.get_state(), plan)
+            if state.get('grounded') is not True or state.get('armed') is not False:
+                raise SkillError('landing is unconfirmed')
+            result = await self._current(self.skills.map_skill('save_map', self.steps[index].map_name), plan)
+        except PlanChanged:
+            return
+        except (OSError, RuntimeError) as exc:
+            result = {'status': 'inconclusive', 'reason': 'map_save_failed', 'error': str(exc)[:240]}
+        self.results[index] = {'skill': 'save_map', **result}
+        self.record(
+            'instruction_step', plan.revision, step=index + 1, skill='save_map', partial_map=True, **result
         )

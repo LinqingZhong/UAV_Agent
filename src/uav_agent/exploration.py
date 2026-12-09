@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import math
 import time
-from collections import deque
+from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
 import numpy as np
 
 from .free_space import FreeSpace
-from .frontier import FrontierMap
+from .frontier import Cell, FrontierMap
 from .mission import InstructionMission, MissionFrame, Waypoint, point3
-from .robot import SkillError, segment_distance
+from .robot import RobotUnavailable, SkillError, segment_distance
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,10 @@ class ExplorationMap:
     scanned_sectors: set[tuple[int, int]] = field(default_factory=set)
     observed_neighbors: dict[tuple[int, int], tuple[tuple[int, int], ...]] = field(default_factory=dict)
     frontier: FrontierMap = field(default_factory=FrontierMap)
+    frontier_groups: int = 0
+    frontier_unknown_cells: int = 0
+    attempted_frontier_legs: set[tuple[Cell, Cell]] = field(default_factory=set)
+    failed_frontier_legs: dict[tuple[Cell, Cell], str] = field(default_factory=dict)
 
     def cell(self, position: tuple[float, float, float]) -> tuple[int, int]:
         return tuple(round(pos / self.mission.spacing_m) for pos in position[:2])
@@ -88,6 +93,17 @@ class ExplorationMap:
         if frame and local_map and local_map.get('status') == 'ready':
             obstacles = self._obstacles(frame, local_map)
             self.seen.update(self._camera_footprint(position, heading_deg, obstacles))
+
+    def contains_view(self, offset: tuple[float, float, float]) -> bool:
+        if not self.mission.contains(offset):
+            return False
+        if self.mission.map_limited:
+            return True
+        for value, low, high in zip(offset[:2], self.mission.lower[:2], self.mission.upper[:2]):
+            margin = min(0.10, (high - low) / 4)
+            if not low + margin <= value <= high - margin:
+                return False
+        return True
 
     def subject_view(
         self,
@@ -125,7 +141,7 @@ class ExplorationMap:
         for distance, angle in candidates:
             yaw = math.radians(angle)
             offset = local[0] + distance * math.cos(yaw), local[1] + distance * math.sin(yaw), height_m
-            if not self.mission.contains(offset):
+            if not self.contains_view(offset):
                 continue
             end = frame.to_world(offset)
             if free_space and not free_space.supports_leg(start, end, clearance_m=self.mission.clearance_m):
@@ -174,6 +190,64 @@ class ExplorationMap:
                     seen.add((x, y))
         return seen
 
+    def unknown_cells(self, frame: MissionFrame, height: float) -> int:
+        low, high = self.mission.lower, self.mission.upper
+        corners = [
+            self.frontier.cell(frame.to_world((x, y, height)))
+            for x in (low[0], high[0])
+            for y in (low[1], high[1])
+        ]
+        world_z = frame.to_world((0, 0, height))[2]
+        xs, ys = zip(*corners)
+        unknown = 0
+        for x in range(min(xs), max(xs) + 1):
+            for y in range(min(ys), max(ys) + 1):
+                cell = x, y
+                if cell not in self.frontier.free and cell not in self.frontier.occupied:
+                    unknown += self.mission.contains(frame.to_local((*self.frontier.center(cell), world_z)))
+        return unknown
+
+    def _frontier_backtrack(
+        self, current: Cell, near: list[Cell], distance: Callable[[Cell], float]
+    ) -> Cell | None:
+        """Find a first hop toward an unvisited view through previously observed corridors."""
+        pending = deque((grid, grid) for grid in near)
+        seen = {current, *near}
+        while pending:
+            grid, first_hop = pending.popleft()
+            if grid not in self.visited and math.isfinite(distance(grid)):
+                return first_hop
+            for neighbor in self.observed_neighbors.get(grid, ()):
+                if neighbor in seen or (grid, neighbor) in self.attempted_frontier_legs:
+                    continue
+                seen.add(neighbor)
+                pending.append((neighbor, first_hop))
+        return None
+
+    def _frontier_group_summary(
+        self,
+        groups: list[dict[Cell, tuple[Cell, ...]]],
+        frame: MissionFrame,
+        current: tuple[float, float, float],
+        world_z: float,
+    ) -> list[dict]:
+        summaries = []
+        for group_id, group in enumerate(groups, start=1):
+            boundary = [frame.to_local((*self.frontier.center(edge), world_z))[:2] for edge in group]
+            xs, ys = zip(*boundary)
+            closest = min(boundary, key=lambda point: math.dist(point, current[:2]))
+            summaries.append(
+                dict(
+                    id=group_id,
+                    nearest_boundary_xy_m=[round(value, 3) for value in closest],
+                    min_xy_m=[round(min(xs), 3), round(min(ys), 3)],
+                    max_xy_m=[round(max(xs), 3), round(max(ys), 3)],
+                    boundary_cells=len(group),
+                    unknown_cells=len({cell for neighbors in group.values() for cell in neighbors}),
+                )
+            )
+        return summaries
+
     def candidates(
         self,
         frame: MissionFrame,
@@ -185,15 +259,23 @@ class ExplorationMap:
         subject_bearing_deg: float | None = None,
         retreat_from_subject: bool = False,
         map_guidance=None,
+        continuous: bool = False,
+        blocked_details: dict | None = None,
+        endpoint_margin_m: float = 0.0,
     ) -> list[CandidateView]:
         if local_map.get('status') != 'ready':
-            raise SkillError('a fresh occupancy map is required for autonomous exploration')
+            raise RobotUnavailable(
+                'a fresh occupancy map is required for autonomous exploration',
+                reason='exploration_map_unavailable',
+            )
         if state.get('odom_frame') and local_map.get('frame_id') != state['odom_frame']:
-            raise SkillError('the occupancy map and odometry frames differ')
+            raise RobotUnavailable(
+                'the occupancy map and odometry frames differ', reason='exploration_map_unavailable'
+            )
         try:
             free_space = FreeSpace(local_map) if self.mission.require_observed_free else None
         except ValueError as exc:
-            raise SkillError(str(exc)) from exc
+            raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
         current = frame.to_local(point3(state['position'], 'position'))
         now = time.monotonic()
         if not self.mission.contains(current):
@@ -202,17 +284,27 @@ class ExplorationMap:
         cell = self.cell(current)
         height = round(current[2] if search_height is None else search_height, 3)
         obstacles = self._obstacles(frame, local_map)
+        min_leg_m = 0.25
         search_radius = math.ceil(self.mission.max_leg_m / step) + 1
         grid_trace = [] if trace is not None else None
+        checks = {} if blocked_details is not None else None
         score_trace = {}
+        contains_endpoint = self.mission.contains if continuous else self.contains_view
 
         def position(grid: tuple[int, int]) -> tuple[float, float, float]:
-            return round(grid[0] * step, 4), round(grid[1] * step, 4), height
+            point = round(grid[0] * step, 4), round(grid[1] * step, 4), height
+            if endpoint_margin_m and self.mission.lower is not None and self.mission.contains(point):
+                xy = []
+                for value, low, high in zip(point[:2], self.mission.lower[:2], self.mission.upper[:2]):
+                    margin = min(endpoint_margin_m, (high - low) / 4, 0.45 * step)
+                    xy.append(min(high - margin, max(low + margin, value)))
+                return (*xy, height)
+            return point
 
         @lru_cache(maxsize=None)
         def clear(grid: tuple[int, int]) -> tuple[bool, float | None]:
             endpoint = position(grid)
-            if grid in self.unreachable or not self.mission.contains(endpoint):
+            if grid in self.unreachable or not contains_endpoint(endpoint):
                 return False, None
             if not len(obstacles):
                 return True, None
@@ -227,11 +319,12 @@ class ExplorationMap:
                     grid = x, y
                     endpoint = position(grid)
                     distance = math.dist(endpoint, origin)
+                    detail = None
                     if grid == start:
                         reason = 'current'
-                    elif not self.mission.contains(endpoint):
+                    elif not contains_endpoint(endpoint):
                         reason = 'bounds'
-                    elif not 0.25 <= distance <= self.mission.max_leg_m:
+                    elif not min_leg_m <= distance <= self.mission.max_leg_m:
                         reason = 'range'
                     elif grid in self.unreachable:
                         reason = 'unreachable'
@@ -239,14 +332,25 @@ class ExplorationMap:
                         reason = 'awaiting_rescan'
                     elif not clear(grid)[0]:
                         reason = 'occupied'
-                    elif free_space and not free_space.supports_leg(
-                        world_origin, frame.to_world(endpoint), clearance_m=self.mission.clearance_m
-                    ):
-                        reason = 'unconfirmed'
                     else:
                         reason = 'visited' if grid in self.visited else 'eligible'
+                        if free_space:
+                            detail = free_space.corridor_issue(
+                                world_origin, frame.to_world(endpoint), clearance_m=self.mission.clearance_m
+                            )
+                            if detail is not None:
+                                reason = 'unconfirmed'
                     if diagnostics is not None:
                         diagnostics.append([*endpoint[:2], reason])
+                    if checks is not None and origin == current:
+                        check = dict(
+                            cell=grid, offset_m=endpoint, distance_m=round(distance, 3), reason=reason
+                        )
+                        if detail:
+                            check['detail'] = detail
+                        if reason == 'occupied':
+                            check['endpoint_clearance_m'] = clear(grid)[1]
+                        checks[grid] = check
                     if reason in ('visited', 'eligible'):
                         yield grid
 
@@ -359,26 +463,56 @@ class ExplorationMap:
         exploring_frontiers = self.mission.exploration_strategy == 'frontier' and subject_bearing_deg is None
         if self.mission.exploration_strategy == 'frontier' and free_space is not None:
             world_z = frame.to_world((0, 0, height))[2]
-            self.frontier.integrate(
-                free_space, world_z, (local_map['frame_id'], frame.epoch, local_map.get('epoch'))
+
+            def in_bounds(edge):
+                return self.mission.contains(frame.to_local((*self.frontier.center(edge), world_z)))
+
+            evidence_changed = self.frontier.integrate(
+                free_space,
+                world_z,
+                (local_map['frame_id'], frame.epoch, local_map.get('epoch')),
+                in_bounds=in_bounds if continuous else None,
             )
             if exploring_frontiers:
-                groups = self.frontier.boundaries(
-                    lambda edge: self.mission.contains(frame.to_local((*self.frontier.center(edge), world_z)))
-                )
+                groups = self.frontier.boundaries(in_bounds)
+                if continuous:
+                    self.frontier_groups = len(groups)
+                    if self.mission.map_limited:
+                        self.frontier_unknown_cells = len(
+                            {cell for group in groups for neighbors in group.values() for cell in neighbors}
+                        )
+                    if evidence_changed:
+                        self.attempted_frontier_legs.clear()
+                        self.failed_frontier_legs.clear()
+                    if checks is not None:
+                        for grid in near:
+                            leg = cell, grid
+                            if leg in self.failed_frontier_legs:
+                                checks[grid].update(
+                                    reason='previous_leg_failed', detail=self.failed_frontier_legs[leg]
+                                )
+                            elif leg in self.attempted_frontier_legs:
+                                checks[grid]['reason'] = 'already_attempted'
+                    near = [grid for grid in near if (cell, grid) not in self.attempted_frontier_legs]
                 frame_heading = math.degrees(frame.heading)
                 frontier_views = []
                 unvisited = [grid for grid in near if grid not in self.visited]
                 for grid in unvisited:
                     endpoint = position(grid)
                     distance = math.dist(endpoint, current)
+                    rejected_groups = {} if checks is not None else None
                     options = self.frontier.observations(
                         frame.to_world(endpoint),
                         heading + frame_heading,
                         self.camera_horizontal_fov_deg,
                         groups,
+                        rejected_groups=rejected_groups,
                     )
                     if not options:
+                        if checks is not None:
+                            checks[grid].update(
+                                reason='no_frontier_view', rejected_frontier_groups=rejected_groups
+                            )
                         continue
 
                     @lru_cache(maxsize=None)
@@ -459,14 +593,53 @@ class ExplorationMap:
                     distances = self.frontier.distances(groups)
                     origin = self.frontier.cell(frame.to_world(current))
                     remaining = distances.get(origin, math.inf)
-                    advances = [
-                        (distances.get(self.frontier.cell(frame.to_world(position(grid))), math.inf), grid)
-                        for grid in near
-                    ]
-                    if advances:
-                        best, grid = min(advances)
+
+                    def frontier_distance(grid):
+                        return distances.get(self.frontier.cell(frame.to_world(position(grid))), math.inf)
+
+                    if near:
+                        best, grid = min((frontier_distance(grid), grid) for grid in near)
                         if best < remaining:
                             return finish([view(grid, transit=True)], 'frontier_transit')
+                    if (
+                        continuous
+                        and (hop := self._frontier_backtrack(cell, near, frontier_distance)) is not None
+                    ):
+                        return finish([view(hop, transit=True)], 'frontier_backtrack')
+                    if blocked_details is not None:
+                        for grid in near:
+                            distance = frontier_distance(grid)
+                            checks[grid]['transit_rejection'] = (
+                                'does_not_reduce_frontier_distance'
+                                if math.isfinite(distance)
+                                else 'no_known_connection_to_frontier'
+                            )
+                            if math.isfinite(distance):
+                                checks[grid]['frontier_distance_m'] = round(distance * self.frontier.voxel, 3)
+                        blocked_details.update(
+                            pose_offset_m=[round(value, 3) for value in current],
+                            map_frame=local_map['frame_id'],
+                            map_epoch=local_map.get('epoch'),
+                            free_stamp_s=local_map.get('free_stamp_s'),
+                            search_height_m=height,
+                            bounds_m=dict(min=self.mission.lower, max=self.mission.upper),
+                            spacing_m=step,
+                            min_leg_m=min_leg_m,
+                            max_leg_m=self.mission.max_leg_m,
+                            required_clearance_m=self.mission.clearance_m,
+                            frontier_voxel_m=self.frontier.voxel,
+                            backtrack_rejection='no_route_to_an_unvisited_frontier_view',
+                            pose_frontier_distance_m=(
+                                round(remaining * self.frontier.voxel, 3)
+                                if math.isfinite(remaining)
+                                else None
+                            ),
+                            frontiers=self._frontier_group_summary(groups, frame, current, world_z),
+                            reason_counts=dict(Counter(check['reason'] for check in checks.values())),
+                            candidates=sorted(checks.values(), key=lambda check: check['distance_m']),
+                        )
+                if continuous:
+                    return finish([], 'frontier_blocked' if groups else 'frontier_exhausted')
 
         candidates = [view(grid) for grid in near if grid not in self.visited]
         if exploring_frontiers:

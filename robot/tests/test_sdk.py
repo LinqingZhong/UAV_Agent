@@ -13,12 +13,13 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sdk import client as client_mod
-from robot_sdk.owl import CameraError, ControlError, OwlRobot, SafetyError, topics
+from robot_sdk.owl import CameraError, ControlError, OwlRobot, SafetyError, native, topics
 from robot_sdk.owl.telemetry import Telemetry
 from robot_sdk.server import Service
 from robot_sdk.sim import fake_ros, run_sim
@@ -636,6 +637,148 @@ class ServiceUnitTest(Base):
         svc = Service(self.robot, 't')
         with self.assertRaises(ControlError):
             svc.submit('dance', {})
+
+    def test_agent_can_confirm_px4_autoland_but_cannot_start_a_smooth_descent(self):
+        self.airborne(mode='AUTO.LAND')
+        svc = Service(self.robot, 't')
+        owner = 'b' * 32
+        svc.operator.owner, svc.operator.phase = owner, 'running'
+        with self.assertRaisesRegex(SafetyError, 'left OFFBOARD'):
+            svc.submit('land_smooth', {}, owner=owner)
+        with patch.object(self.robot, 'land', return_value={'landed': True}) as land:
+            job = svc.submit('land', {}, owner=owner)
+            svc.wait(job, 2)
+        self.assertEqual(job.status, 'done')
+        self.assertIs(svc.operator.landing_job, job)
+        land.assert_called_once()
+
+
+class TakeoffStabilityTest(unittest.TestCase):
+    def replay(self, motion, *, timeout_s=16, frozen_odometry=False, vision=False, target=0.9,
+               control_options=None):
+        clock = SimpleNamespace(now=0.0, armed_at=None, mode='POSCTL')
+        self.takeoff_commands = []
+
+        def sleep(seconds):
+            if control._hold is not None:
+                self.takeoff_commands.append((clock.now, control._hold['z'], snapshot()['position'][2]))
+            clock.now += seconds
+
+        def snapshot():
+            armed = clock.armed_at is not None
+            altitude, vertical_speed = motion(clock.now - clock.armed_at) if armed else (0.0, 0.0)
+            state = {
+                'position': (0.0, 0.0, altitude if not vision else max(0.09, altitude - 0.07)),
+                'velocity': (0.0, 0.0, vertical_speed),
+                'mode': clock.mode,
+                'armed': armed,
+                't': 1.0 if frozen_odometry else clock.now,
+                'heading': 0.0,
+                'localisation_ok': True,
+                'in_air': altitude > 0.3,
+            }
+            if vision:
+                state['vision_height'] = {
+                    'z': altitude - 0.07, 'frame': 'world', 'epoch': 1,
+                    'stamp_s': 1.0 + clock.now, 'stable_z': -0.07, 'vz_mps': vertical_speed,
+                }
+            return state
+
+        control = native.NativeControl(
+            SimpleNamespace(snapshot=snapshot), flight_height_reference='vision' if vision else 'odometry',
+            **(control_options or {}),
+        )
+        self.control, self.clock = control, clock
+
+        def set_mode(mode, **_):
+            clock.mode = mode
+
+        def arm(value):
+            clock.armed_at = clock.now if value else None
+
+        with (
+            patch.object(native, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)),
+            patch.object(control, '_guard'),
+            patch.object(control, '_warm', return_value=True),
+            patch.object(control, '_foreign_stream_during', return_value=0),
+            patch.object(control, '_set_mode', side_effect=set_mode),
+            patch.object(control, '_arm', side_effect=arm),
+        ):
+            return control.takeoff(target, timeout_s=timeout_s)
+
+    def test_measured_overshoot_hands_control_to_px4_landing(self):
+        with self.assertRaisesRegex(SafetyError, r'altitude overshoot: .*0\.90 m target.*AUTO\.LAND engaged'):
+            self.replay(lambda t: (min(1.42, 0.4 * t), 0.0))
+        self.assertEqual(self.clock.mode, 'AUTO.LAND')
+        self.assertTrue(self.control._landing)
+        self.assertLessEqual(self.control._hold['z'], 0.9)
+
+    def test_target_must_be_stable_before_takeoff_succeeds(self):
+        def motion(t):
+            if t < 3.0:
+                return min(0.9, 0.3 * t), 0.3
+            if 3.2 <= t < 3.5:
+                return 0.96, 0.0
+            return 0.90, 0.0
+
+        self.assertEqual(self.replay(motion)['height_m'], 0.9)
+        self.assertGreaterEqual(self.clock.now - self.clock.armed_at, 3.8)
+
+    def test_reaching_target_with_nonzero_vertical_speed_times_out_while_settling(self):
+        with self.assertRaisesRegex(ControlError, 'settling at takeoff altitude.*vz -0.12 m/s'):
+            self.replay(lambda t: (min(0.9, 0.3 * t), -0.12))
+
+    def test_one_odometry_sample_cannot_confirm_a_stable_hover(self):
+        with self.assertRaisesRegex(ControlError, 'settling at takeoff altitude'):
+            self.replay(lambda t: (min(0.9, 0.3 * t), 0.0), timeout_s=5, frozen_odometry=True)
+
+    def test_no_progress_before_reaching_target_still_fails(self):
+        with self.assertRaisesRegex(ControlError, 'no measured upward progress'):
+            self.replay(lambda _: (0.0, 0.0))
+
+    def test_vision_takeoff_uses_the_same_ground_datum_despite_odometry_bias(self):
+        result = self.replay(lambda t: (min(0.75, 0.3 * t), 0.0), vision=True, target=0.75)
+        self.assertEqual(result['height_m'], 0.75)
+        self.assertEqual(result['height_reference']['ground_z_m'], -0.07)
+        self.assertAlmostEqual(self.control._z_lock, 0.68)
+
+    def test_vision_overshoot_lands_even_when_the_legacy_height_is_below_its_limit(self):
+        with self.assertRaisesRegex(SafetyError, r'altitude overshoot: .*0\.75 m target.*AUTO\.LAND engaged'):
+            self.replay(lambda t: (min(0.92, 0.4 * t), 0.4), vision=True, target=0.75)
+        self.assertEqual(self.clock.mode, 'AUTO.LAND')
+
+    def test_reduced_takeoff_speed_and_lead_bound_the_reference(self):
+        result = self.replay(lambda t: (min(0.9, 0.12 * t), 0.12 if t < 7.5 else 0.0),
+                             control_options={'takeoff_speed_mps': 0.15, 'takeoff_lead_m': 0.08})
+        self.assertEqual(result['height_m'], 0.9)
+        samples = self.takeoff_commands
+        self.assertTrue(samples)
+        self.assertLessEqual(max(reference - measured for _, reference, measured in samples), 0.080001)
+        for previous, current in zip(samples, samples[1:]):
+            dt = current[0] - previous[0]
+            if dt > 0:
+                self.assertLessEqual(current[1] - previous[1], 0.15 * dt + 1e-6)
+
+    def test_custom_takeoff_profile_preserves_overshoot_landing(self):
+        with self.assertRaisesRegex(SafetyError, 'altitude overshoot'):
+            self.replay(lambda t: (min(0.92, 0.4 * t), 0.4), vision=True, target=0.75,
+                        control_options={'takeoff_speed_mps': 0.15, 'takeoff_lead_m': 0.08})
+        self.assertEqual(self.clock.mode, 'AUTO.LAND')
+
+    def test_takeoff_profile_rejects_invalid_or_more_aggressive_limits(self):
+        for name, maximum in [('takeoff_speed_mps', 0.3), ('takeoff_lead_m', 0.2)]:
+            for value in (0, -0.1, float('nan'), float('inf'), maximum + 0.01):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    native.NativeControl(SimpleNamespace(), **{name: value})
+
+    def test_both_sdk_backends_receive_custom_takeoff_limits(self):
+        for backend in ('native', 'ego_planner'):
+            with self.subTest(backend=backend):
+                robot = OwlRobot(backend=backend, takeoff_speed_mps=0.15, takeoff_lead_m=0.08)
+                self.assertEqual(robot.ctrl.takeoff_speed_mps, 0.15)
+                self.assertEqual(robot.ctrl.takeoff_lead_m, 0.08)
+        with self.assertRaisesRegex(ValueError, 'captain does not support'):
+            OwlRobot(backend='captain', takeoff_speed_mps=0.15)
 
 
 class NativeBackendTest(unittest.TestCase):

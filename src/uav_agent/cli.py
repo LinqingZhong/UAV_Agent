@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 import time
 import uuid
@@ -22,7 +23,13 @@ from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox, SearchMission, label, number
 from .models import CloudChat, InternVL
 from .open_vocabulary import OpenVocabularyDetector
-from .robot import DEFAULT_BATTERY_FRACTION, RobotProfile, RobotSkills, SdkRobot
+from .robot import (
+    DEFAULT_BATTERY_FRACTION,
+    DEFAULT_RETURN_BATTERY_RESERVE,
+    RobotProfile,
+    RobotSkills,
+    SdkRobot,
+)
 
 
 def read_json(path: Path) -> dict:
@@ -43,7 +50,7 @@ def _profile(raw: dict) -> RobotProfile:
     if not backends or any(not isinstance(value, str) for value in backends):
         raise ValueError(f'{device} has invalid allowed_backends')
     battery = number(raw.get('min_battery', DEFAULT_BATTERY_FRACTION), 'min_battery')
-    threshold = max(battery, DEFAULT_BATTERY_FRACTION)
+    threshold = min(1.0, round(battery + DEFAULT_RETURN_BATTERY_RESERVE, 12))
     if 'return_battery_threshold' in raw:
         threshold = number(raw['return_battery_threshold'], 'return_battery_threshold')
     elif 'return_battery_reserve' in raw:
@@ -51,8 +58,10 @@ def _profile(raw: dict) -> RobotProfile:
         threshold = battery + reserve
     timeout = number(raw.get('waypoint_timeout_s', 25), 'waypoint_timeout_s')
     field_of_view = number(raw.get('camera_horizontal_fov_deg', 72), 'camera_horizontal_fov_deg')
-    if not 0 < battery <= threshold <= 1 or not 1 <= timeout <= 120:
-        raise ValueError('battery limits or waypoint_timeout_s are out of range')
+    if not 0 < battery < threshold <= 1:
+        raise ValueError('expected 0 < min_battery < return_battery_threshold <= 1')
+    if not 1 <= timeout <= 120:
+        raise ValueError('waypoint_timeout_s must be between 1 and 120')
     if not 1 <= field_of_view < 180:
         raise ValueError('camera_horizontal_fov_deg must be at least 1 and less than 180')
     return RobotProfile(
@@ -158,6 +167,50 @@ async def _run_with_watch(
             await asyncio.gather(watch, return_exceptions=True)
 
 
+async def _run_owned_flights(agents, coordinator, assignments, memory):
+    from robot_sdk.client import RobotClientError
+    from robot_sdk.flight_ownership import recover_flight, verify_operator_api
+
+    attempts = {}
+    reports = []
+    try:
+        for device, agent in agents.items():
+            if 'flight' not in agent.skills.profile.capabilities:
+                continue
+            client = agent.skills.robot.client
+            health = await asyncio.to_thread(verify_operator_api, client)
+            if agent.mission.lower is not None and health.get('trajectory_bounds_api') != 1:
+                raise ValueError('更新机上 SDK 后才能执行带轨迹边界的航点')
+            client.agent_run = uuid.uuid4().hex
+            attempts[device] = client
+            memory.record(device, 0, 'flight_ownership_requested', run_id=client.agent_run)
+            try:
+                await asyncio.to_thread(client.operator, 'acquire')
+            except RobotClientError as exc:
+                if exc.status == 400:
+                    attempts.pop(device)
+                raise
+        reports = await _run_with_watch(agents, coordinator, assignments, memory)
+    finally:
+        for device, client in attempts.items():
+            try:
+                await asyncio.to_thread(recover_flight, client)
+            except (OSError, ValueError, RobotClientError) as exc:
+                error = (
+                    f'飞行控制权释放未确认 ({device}, {client.agent_run}): {exc}。'
+                    f'恢复连接后可用 --recover-ownership {client.agent_run}。'
+                )
+                memory.record(device, 0, 'flight_ownership_unverified', run_id=client.agent_run, error=error)
+                print(error, file=sys.stderr)
+                for report in reports:
+                    if report['device'] == device:
+                        report.update(cleanup='unverified', error=error)
+            else:
+                memory.record(device, 0, 'flight_ownership_released', run_id=client.agent_run)
+                client.agent_run = None
+    return reports
+
+
 async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]:
     with ExitStack() as connections:
         map_sessions = []
@@ -176,6 +229,19 @@ async def _run_mission(
     map_sessions: list | None = None,
 ) -> list[dict]:
     cfg = read_json(args.config)
+    if run_id := getattr(args, 'recover_ownership', None):
+        from robot_sdk.flight_ownership import recover_flight, verify_operator_api
+
+        if not re.fullmatch('[0-9a-f]{32}', run_id) or len(cfg['robots']) != 1:
+            raise ValueError('恢复控制权需要任务 ID 和仅包含目标设备的档案')
+        raw = cfg['robots'][0]
+        specs = {} if 'host' in raw else _fleet_specs(args.fleet_config)
+        robot = SdkRobot(*_sdk_endpoint(raw, specs, connections, execute=True))
+        robot.client.agent_run = run_id
+        await asyncio.to_thread(verify_operator_api, robot.client)
+        await asyncio.to_thread(recover_flight, robot.client)
+        memory.record(raw['id'], 0, 'flight_ownership_released', run_id=run_id)
+        return [{'device': raw['id'], 'status': 'completed', 'ownership': 'released'}]
     mission_config = cfg['mission'].copy()
     if args.instruction:
         mission_config['instruction'] = args.instruction
@@ -248,10 +314,11 @@ async def _run_mission(
     if not args.execute:
         reports = []
         for key, agent in agents.items():
+            if instruction_mode:
+                await agent.compile()
             await agent.skills.initialize()
             state = await agent.skills.get_state()
             if instruction_mode:
-                await agent.compile()
                 if any(step.skill in MAP_SKILLS for step in agent.steps):
                     await agent.skills.verify_map()
                 clearance = await agent.skills.verify_takeoff_clearance(state)
@@ -278,7 +345,7 @@ async def _run_mission(
             agent.open_detector.prepare_targets(visual_targets)
             await agent.skills.initialize()
             await agent.open_detector.detect(visual_targets[0], await agent.skills.observe())
-        return await _run_with_watch(agents, None, args.assignments, memory)
+        return await _run_owned_flights(agents, None, args.assignments, memory)
     if len(agents) > 1 and not args.coordinated:
         raise ValueError('multi-robot execution requires --coordinated')
     coordinator = FleetCoordinator(agents, _cloud(cfg['cloud']), memory) if args.coordinated else None
@@ -289,11 +356,11 @@ async def _run_mission(
         except ValueError:
             pass  # an invalid choice is recoverable; failures loading the model are not
     _initial(agents)
-    return await _run_with_watch(agents, coordinator, args.assignments, memory)
+    return await _run_owned_flights(agents, coordinator, args.assignments, memory)
 
 
 async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dict]:
-    from .simulation import SCENES, FixtureModel, RoomRobot, sample_mission
+    from .simulation import SCENES, FixtureModel, RoomRobot, sample_mission, simulation_skills
 
     mission = sample_mission()
     scene = SCENES[args.scene]
@@ -302,8 +369,8 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
     ) and not args.instruction:
         raise ValueError('select an instruction for the requested scene')
     if args.instruction:
-        if not args.edge_model or args.cloud_url:
-            raise ValueError('instruction simulation requires --edge-model and one local robot')
+        if args.cloud_url:
+            raise ValueError('instruction simulation requires one local robot')
         spec = {
             'instruction': args.instruction,
             'exploration': {'max_actions': args.max_actions, 'strategy': args.exploration_strategy},
@@ -318,13 +385,10 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
     for index in range(2 if args.cloud_url else 1):
         id_ = f'SIM-0{index + 1}'
         robots[id_] = RoomRobot(mission, scene=scene)
-        profile = RobotProfile(
-            id_, frozenset({'waypoint', 'camera', 'flight', 'map3d'}), frozenset({'room_sim'})
-        )
         agent_class = InstructionAgent if args.instruction else EdgeAgent
         initial = Assignment(1, 'execute') if args.instruction else Assignment(0, 'hold')
         agents[id_] = agent_class(
-            RobotSkills(robots[id_], profile, mission), model, PlanInbox(initial), memory
+            simulation_skills(robots[id_], id_, memory.directory), model, PlanInbox(initial), memory
         )
     coordinator = (
         FleetCoordinator(agents, CloudChat(args.cloud_url, args.cloud_model), memory, interval_s=1)
@@ -381,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     simulate.add_argument('--device', default='cuda:0')
     simulate.add_argument('--cloud-url', help='use System 2 to coordinate two independent simulated rooms')
     simulate.add_argument('--cloud-model', default='qwen3.8-27b')
-    simulate.add_argument('--instruction', help='run a free-form instruction using the local edge model')
+    simulate.add_argument('--instruction', help='run a local model instruction or a fixture map_area request')
     simulate.add_argument('--scene', choices=('room', 'dense', 'dense-empty', 'doorway'), default='room')
     simulate.add_argument(
         '--map-limited', action='store_true', help='omit mission bounds and use observed free space'
@@ -405,6 +469,9 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument('--target', help='override the visual target phrase')
     search.add_argument('--instruction', help='override the mission instruction')
     search.add_argument('--execute', action='store_true', help='send motion commands after preflight checks')
+    search.add_argument(
+        '--recover-ownership', metavar='RUN_ID', help='land if needed and release a previous run'
+    )
     search.add_argument('--coordinated', action='store_true', help='enable asynchronous System 2 planning')
     for command in (search, simulate):
         command.add_argument('--output', type=Path, default=Path('outputs/harness'))

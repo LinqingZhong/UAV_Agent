@@ -65,7 +65,9 @@ class EdgeAgent:
         try:
             remaining = max(0.0, self.deadline - asyncio.get_running_loop().time())
             finished, _ = await asyncio.wait(
-                (work, update), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                (work, update),
+                timeout=remaining if math.isfinite(remaining) else None,
+                return_when=asyncio.FIRST_COMPLETED,
             )
             self._assert_current(plan)
             if work not in finished:
@@ -137,15 +139,22 @@ class EdgeAgent:
         turn_only: bool = False,
         on_approach=None,
         returning: bool = False,
+        recent_reverse: bool = False,
         view_pose: bool = False,
         redirect=None,
         on_redirect=None,
         view_height_tolerance_m: float = 0.15,
+        transit: bool = False,
+        lookahead=None,
+        on_handover=None,
     ) -> None:
         if turn_only:
             await self._current(self.skills.wait_until_settled(), plan)
         preview = await self._current(
-            self.skills.preview(waypoint, turn_only=turn_only, returning=returning), plan
+            self.skills.preview(
+                waypoint, turn_only=turn_only, returning=returning, recent_reverse=recent_reverse
+            ),
+            plan,
         )
         self._assert_current(plan)
 
@@ -159,11 +168,66 @@ class EdgeAgent:
                 goal_id=goal.get('id'),
                 map_status=preview.map_status,
                 direct_clearance_m=preview.direct_clearance_m,
+                arrival_mode=goal.get('arrival_mode', 'precise'),
             )
 
         active_goal = None
         stop = getattr(self.skills.robot, 'stop_navigation', None)
         replace_goal = getattr(self.skills.robot, 'replace_goal', None)
+        queued = None
+        next_waypoint = None
+        considered = False
+        queue_attempts = 0
+
+        async def handover(goal, state):
+            nonlocal active_goal, queued, next_waypoint, considered, queue_attempts, preview, waypoint
+            navigation = state.get('navigation') or {}
+            if queued is not None:
+                successor, candidate, next_preview = queued
+                if navigation.get('id') != successor['id'] or navigation.get('previous_goal_id') != goal['id']:
+                    return None
+                self.skills.remember_flown_corridor(preview, state, partial=True)
+                self.record(
+                    'waypoint_passed', plan.revision, waypoint=waypoint.id, goal_id=goal['id'],
+                    next_waypoint=candidate.id, position=state['position'],
+                    velocity=state.get('linear_velocity'), goal_distance_m=math.dist(state['position'], preview.position),
+                )
+                if on_handover:
+                    on_handover(waypoint, state)
+                active_goal, preview, waypoint = successor['id'], next_preview, candidate
+                self.active = waypoint.id
+                log_submission(successor)
+                queued, next_waypoint, considered, queue_attempts = None, None, False, 0
+                return successor, preview.position, preview.yaw
+            if navigation.get('id') != goal['id'] or navigation.get('state') != 'executing':
+                return None
+            distance = math.dist(state['position'], preview.position)
+            if not considered and distance <= 0.95:
+                considered = True
+                next_waypoint = await lookahead(waypoint, state)
+            if next_waypoint is None or distance > 0.45 or queue_attempts >= 2:
+                return None
+            candidate, earlier = next_waypoint
+            queue_attempts += 1
+            self._assert_current(plan)
+            try:
+                next_preview, context = await self.skills.validate_transit_successor(candidate, earlier)
+                self._assert_current(plan)
+                successor = await self._finish_dispatch(
+                    self.skills.robot.queue_transit_goal(next_preview, context, goal['id'])
+                )
+            except RobotUnavailable:
+                raise
+            except SkillError as exc:
+                self.record('waypoint_successor_rejected', plan.revision, waypoint=candidate.id, reason=str(exc))
+                return None
+            queued = successor, candidate, next_preview
+            self.skills.waypoints_dispatched += 1
+            self.record(
+                'waypoint_successor_queued', plan.revision, waypoint=candidate.id,
+                current_goal_id=goal['id'], goal_id=successor['id'],
+            )
+            return None
 
         async def reconsider(goal, state):
             nonlocal active_goal, preview, waypoint
@@ -224,7 +288,10 @@ class EdgeAgent:
         # Only the task waiting on a goal can submit its successor.
         async def submit_initial():
             nonlocal active_goal
-            accepted = await self.skills.start_waypoint(preview.position, preview.yaw, turn_only=turn_only)
+            options = {'transit': True} if transit else {}
+            accepted = await self.skills.start_waypoint(
+                preview.position, preview.yaw, turn_only=turn_only, **options
+            )
             active_goal = accepted.get('id')
             return accepted
 
@@ -241,6 +308,7 @@ class EdgeAgent:
             timeout_s = None
             if waypoint.id == 'home' and preview.map_status == 'ego_live_return':
                 timeout_s = min(120.0, self.deadline - asyncio.get_running_loop().time())
+            handover_options = {'handover': handover} if lookahead is not None else {}
             self.last_state = await self._current(
                 self.skills.wait_waypoint(
                     goal,
@@ -251,6 +319,7 @@ class EdgeAgent:
                     timeout_s=timeout_s,
                     view_height_tolerance_m=view_height_tolerance_m,
                     reconsider=reconsider if redirect and replace_goal and not returning else None,
+                    **handover_options,
                 ),
                 plan,
             )
@@ -260,6 +329,11 @@ class EdgeAgent:
             else:
                 await self.skills.hold()
             raise
+        if queued:
+            self.record(
+                'waypoint_successor_not_used', plan.revision, waypoint=queued[1].id,
+                reason=(self.last_state.get('navigation') or {}).get('trajectory_rejection'),
+            )
         self.skills.remember_flown_corridor(preview, self.last_state)
         event = 'view_pose_ready' if self.last_state.get('reached_view_pose') else 'waypoint_arrived'
         self.record(event, plan.revision, waypoint=waypoint.id, state=self.last_state)
@@ -428,12 +502,18 @@ class EdgeAgent:
     def _mission_started(self) -> dict:
         return {'target': self.mission.target}
 
+    async def _finalize_after_flight(self) -> None:
+        pass
+
+    async def _initialize_for_run(self) -> None:
+        await self.skills.initialize()
+
     async def run(self, *, coordinated: bool = False, initialized: bool = False) -> dict:
         self.deadline = asyncio.get_running_loop().time() + self.mission.timeout_s
         self.record('mission_started', **self._mission_started())
         try:
             if not initialized:
-                await self.skills.initialize()
+                await self._initialize_for_run()
             await self._search(coordinated=coordinated)
         except asyncio.CancelledError:
             self.status = 'cancelled'
@@ -441,7 +521,11 @@ class EdgeAgent:
         except Exception as exc:
             self.status = 'blocked'
             self.error = str(exc)[:240]
-            self.record('mission_blocked', error=self.error)
+            self.record(
+                'mission_blocked',
+                error=self.error,
+                **({'reason': exc.reason} if isinstance(exc, RobotUnavailable) else {}),
+            )
         finally:
             if self.operator_interrupted:
                 self.status = 'cancelled'
@@ -471,6 +555,9 @@ class EdgeAgent:
                     self.record('cleanup_failed', error=str(exc)[:240])
             with suppress(Exception):
                 self.last_state = await self.skills.get_state()
-            await self.skills.close_maps()
+            try:
+                await self._finalize_after_flight()
+            finally:
+                await self.skills.close_maps()
             self.record('mission_finished', status=self.status, cleanup=self.cleanup)
         return self.report()

@@ -5,6 +5,9 @@ SDK 跑在**机上**（`visbot@192.168.2.20`），把无人机包成三样东西
 
 ## 1. 控制链（默认 `backend="native"`，参考 TJK-UAV owl_ego）
 
+
+```
+
 ```
                  ┌─ 20 Hz setpoint 流 ─────────────────────────────┐
                  │ /mavros/setpoint_raw/local (PositionTarget, map) │
@@ -15,6 +18,11 @@ OwlRobot ──► NativeControl ──► /mavros/set_mode(OFFBOARD) ──► 
 起飞序列（TJK `software_takeoff.py` 的顺序）：setpoint 流持续 ≥1.2 s → `set_mode(OFFBOARD)` → `arm` → 参考高度以 0.3 m/s 爬升、
 领先测量高度 ≤0.2 m → 到达。10 s 内测量 z 没涨 3 cm → 悬停并报错。降落一律 `set_mode(AUTO.LAND)`，飞控自己负责接地。
 所有运动只是移动**参考点**（限速滑向目标），PX4 位置环负责实际飞行；参考点始终 = 无人机"应该在哪"，所以任何中断后它就悬停在那。
+
+`native` 和 `ego_planner` 可在 `robot.json` 中设置 `takeoff_speed_mps`（默认 `0.3`）和
+`takeoff_lead_m`（默认 `0.2`）。参数只允许有限正数且不超过默认值，用于减缓起飞参考的推进；
+例如 `0.15` 和 `0.08`。它们约束的是参考轨迹，不保证实际机体速度；原有进度检查、定位检查、
+稳定确认、单次起飞超时和超高自动降落保护均保留。`captain` 不支持自定义这两个参数。
 
 **为什么不用 Captain 的 cmd id**（2026-12-03 真机排查）：机上 `libcaptain_plugin.so` 注册的是内建 `TakeOffTask`（cmd 20），
 而源码树/文档是 Ext 版（cmd 132）；Captain 切 OFFBOARD 后 10 ms 就 arm，没有自己的 setpoint 流；mavros_controller 只在 POSCTL 才发流。
@@ -45,6 +53,38 @@ OwlRobot ──► NativeControl ──► /mavros/set_mode(OFFBOARD) ──► 
 | `/stereo_cam/left/image_raw`, `/stereo_cam/depth` | `sensor_msgs/Image` | 双目 + 深度（`camera='stereo'` 时） |
 
 单位：米、弧度。偏航右手系（z 向上），正 = 逆时针（左转）。
+
+### 可选的 FAST-LIO 外部速度输入
+
+**试验补丁，尚未通过实机悬停稳定性验收。** 2026-12-10 的锁桨抬升验证了垂直速度方向和幅度，
+但后续悬停出现横向晃动，机上已回退该试验。`EKF2_EV_CTRL` 的速度开关同时作用于三个方向，
+不能用单轴抬升结果代替横向速度、时延、协方差和姿态稳定性验收。以下是试验接入方法，不是默认部署方案。
+
+`fast_lio_external_odometry.patch` 和 `fast_lio_external_odometry.hpp` 补齐厂商 FAST-LIO 的
+`nav_msgs/Odometry` 输出；`mavros_external_odometry.patch` 为 MAVROS 增加对应启动参数。
+两边的 `external_odometry` 默认均为 `false`，保留旧的位姿输入。仅在地面、锁桨、SDK 任务停止时切换。
+
+启用时将头文件复制到 FAST-LIO 的 `include/`，分别在 FAST-LIO 和 MAVROS 包目录应用补丁并重新编译
+FAST-LIO。先只启动 `mapping_mid360.launch external_odometry:=true`，验证 `/fast_lio/odometry` 的
+速度、时间戳和协方差，再启动 `px4_visquad.launch external_odometry:=true`。后者将外部里程计接入
+MAVROS 的 `odometry/out` 订阅，同时将其旧位姿订阅移到未使用的话题，避免向 PX4 重复输入同一份位置。
+`/mavros/vision_pose/pose` 仍供 SDK 和其他原有消费者读取。
+
+位置采用 FAST-LIO 的 IMU 状态位置，已经包含现有雷达—IMU 外参处理；不要再叠加雷达安装高度。
+速度采用滤波器状态中的速度并旋转到 `base_link`，时间戳沿用雷达帧结束时间；位置、姿态和速度协方差
+随坐标一起转换，并在发布前填入消息。使用本机 MAVROS 的静态 TF 保留厂商 `world → map → map_ned`
+及 `base_link → base_link_frd` 转换。补丁不新增动态 TF 发布者。
+
+地面验收需确认速度方向与位姿变化一致、静止时速度接近零、数据持续更新，并确认飞控实际收到有效速度。
+`EKF2_EV_CTRL=11` 是水平位置、高度和航向融合，**不含速度**；`15` 才增加速度融合。
+只有输入链路通过验收后才单独测试这一参数，不能用参数开关代替缺失的速度数据。
+保留每台设备原参数、源码、二进制和启动文件备份；回退时恢复原参数并让两边启动参数同时回到 `false`。
+
+转换数学测试可在有 Eigen 的 Linux 环境运行：
+
+```bash
+g++ -std=c++14 -O1 -I/usr/include/eigen3 tools/test_external_odometry.cpp -o /tmp/test_external_odometry
+/tmp/test_external_odometry
 
 ## 2. 本机体验（无无人机）
 

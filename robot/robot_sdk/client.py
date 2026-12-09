@@ -155,6 +155,9 @@ class RobotClient:
         turn_only: bool = False,
         expected_goal_id: Optional[str] = None,
         map_context: Optional[dict] = None,
+        trajectory_bounds: Optional[dict] = None,
+        arrival_mode: str = 'precise',
+        queue_successor: bool = False,
     ) -> Dict[str, Any]:
         body = {'x': x, 'y': y, 'z': z, 'yaw': yaw}
         if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
@@ -165,6 +168,12 @@ class RobotClient:
             body['expected_goal_id'] = expected_goal_id
         if map_context is not None:
             body['map_context'] = map_context
+        if trajectory_bounds is not None:
+            body['trajectory_bounds'] = trajectory_bounds
+        if arrival_mode != 'precise':
+            body['arrival_mode'] = arrival_mode
+        if queue_successor:
+            body['queue_successor'] = True
         return self._json('POST', '/goal', body)
 
     def stop_goal(self, *, expected_goal_id: Optional[str] = None) -> Dict[str, Any]:

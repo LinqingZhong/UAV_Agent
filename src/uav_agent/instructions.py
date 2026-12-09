@@ -41,10 +41,42 @@ CURRENT_SCENE = re.compile(
     re.I,
 )
 VISUAL_TARGET_SKILLS = frozenset({'find', 'photograph_object'})
-EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey'}
+EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey', 'continuous_survey'}
 MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
 SAVED_MAP_SKILLS = frozenset({'load_map', 'start_mapping', 'save_map'})
 WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
+MAP_AREA_INSTRUCTION = re.compile(
+    r'(?:请\s*)?(?P<area>全局|在(?P<directions>.+?)范围(?:内)?)?建图\s*[,，]?\s*'
+    r'(?:然后|接着|并)?\s*保存(?:地图)?为\s*(?P<name>.+)'
+)
+MAP_AREA_WITHOUT_NAME = re.compile(r'(?:请\s*)?(?:全局|在.+?范围(?:内)?)?建图')
+MAP_AREA_DIRECTION = re.compile(r'(前方|后方|左侧|右侧)\s*(\d+(?:\.\d+)?)\s*米')
+
+
+def map_area_action(clause: str) -> dict | None:
+    match = MAP_AREA_INSTRUCTION.fullmatch(clause)
+    if match is None:
+        if MAP_AREA_WITHOUT_NAME.fullmatch(clause):
+            raise ValueError('自主建图需要地图名称，例如「全局建图，保存为 corridor」')
+        return None
+    action = {'skill': 'map_area', 'map_name': match['name'].strip(' \'"“”「」')}
+    if match['area'] == '全局':
+        action['bounds'] = 0
+    elif match['directions'] is not None:
+        parts = re.split(r'\s*[、，,]\s*', match['directions'].strip())
+        directions = {}
+        for part in parts:
+            direction = MAP_AREA_DIRECTION.fullmatch(part)
+            if direction is None or direction[1] in directions:
+                raise ValueError('指定建图范围时，请分别填写前方、后方、左侧、右侧的米数')
+            directions[direction[1]] = float(direction[2])
+        if len(directions) != 4:
+            raise ValueError('指定建图范围时，请分别填写前方、后方、左侧、右侧的米数')
+        action['bounds'] = {
+            'min_m': [-directions['后方'], -directions['右侧']],
+            'max_m': [directions['前方'], directions['左侧']],
+        }
+    return action
 
 
 def map_action(clause: str) -> dict | None:
@@ -234,7 +266,10 @@ def motion_arguments(clause: str) -> dict:
     index = matched[0]
     offset = [0.0, 0.0, 0.0]
     offset[index // 2] = meters * (-1 if index % 2 else 1)
-    return {'offset_m': offset, 'yaw_deg': 0.0}
+    result = {'offset_m': offset, 'yaw_deg': 0.0}
+    if re.search(r'不停留|不中途停|\bwithout stopping\b', clause, re.I):
+        result['transit'] = True
+    return result
 
 
 def requested_takeoff_height(clause: str) -> float | None:
@@ -265,10 +300,23 @@ class Step:
     require_full_outline: bool = True
     height_m: float | None = None
     map_name: str = ''
+    bounds: int | dict | None = None
+    transit: bool = False
 
     @classmethod
     def parse(cls, raw: dict) -> Step:
         skill = raw.get('skill')
+        if skill == 'map_area':
+            bounds = raw.get('bounds')
+            if 'bounds' in raw and not (
+                isinstance(bounds, dict) or (type(bounds) in (int, float) and bounds == 0)
+            ):
+                raise ValueError('map_area bounds must be 0 or a min_m/max_m object')
+            return cls(
+                skill,
+                map_name=label(raw.get('map_name'), 'map name', 67),
+                bounds=0 if bounds == 0 else bounds,
+            )
         if skill in SAVED_MAP_SKILLS:
             if skill == 'start_mapping':
                 return cls(skill)
@@ -292,12 +340,17 @@ class Step:
             if type(count) is not int or not 1 <= count <= 12:
                 raise ValueError('survey views must be between 1 and 12')
             return cls(skill, text=question, count=count)
+        if skill == 'continuous_survey':
+            return cls(skill)
         if skill == 'move':
             offset = point3(raw.get('offset_m', [0, 0, 0]), 'offset_m')
             yaw = number(raw.get('yaw_deg', 0), 'yaw_deg')
             if abs(yaw) > 180 or (not any(offset) and not yaw):
                 raise ValueError('move requires a displacement or a turn of at most 180 degrees')
-            return cls(skill, offset=offset, yaw_deg=yaw)
+            transit = raw.get('transit', False)
+            if type(transit) is not bool or (transit and (offset[2] or yaw or not any(offset[:2]))):
+                raise ValueError('transit is only available for horizontal translation')
+            return cls(skill, offset=offset, yaw_deg=yaw, transit=transit)
         if skill == 'wait':
             seconds = number(raw.get('seconds'), 'seconds')
             if not 0.1 <= seconds <= 30:
@@ -326,6 +379,12 @@ def parse_steps(value: dict) -> tuple[Step, ...]:
     steps = tuple(Step.parse(raw) for raw in entries)
     if any(step.skill == 'land' for step in steps[:-1]):
         raise ValueError('landing must be the final requested skill')
+    if any(step.skill == 'continuous_survey' for step in steps):
+        if steps[-1].skill == 'land':
+            steps = steps[:-1]
+        if steps[-1].skill != 'return_home':
+            steps += (Step('return_home'),)
+        steps += (Step('land'),)
     return steps
 
 

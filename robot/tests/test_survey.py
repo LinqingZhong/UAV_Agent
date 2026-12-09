@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from robot_sdk.survey import Survey
-from robot_sdk.survey_map import SavedMap
+from robot_sdk.survey_map import Capture, SavedMap, Scan, cell_keys
 from robot_sdk.survey_registration import Registrar, apply, heading
 
 
@@ -67,6 +67,43 @@ def device(id_, session):
         link=link,
         _poll=Mock(),
     )
+
+
+class SurveyEvidenceTest(unittest.TestCase):
+    def test_dense_capture_compacts_without_dropping_occupied_or_free_cells(self):
+        capture = Capture('SIM')
+        context = ('a' * 32, 'world', 1)
+        origin = np.zeros(3)
+        before = np.asarray([[0.03, 0.03, 0.03], [0.09, 0.03, 0.03]])
+        added = np.asarray([[0.17, 0.03, 0.03], [0.24, 0.03, 0.03]])
+        with (
+            patch('robot_sdk.survey_map.POINT_LIMIT', 3),
+            patch('robot_sdk.survey_map.observed_free_voxels', return_value=[[0.5, 0.5, 0.5]]),
+        ):
+            capture.ingest(Scan(context, 1, (0, 0, 0), 0.0, origin, before))
+            capture.ingest(Scan(context, 2, (0, 0, 0), 0.0, origin, added))
+            capture.ingest(Scan(context, 3, (0, 0, 0), 0.0, origin, np.asarray([[0.44, 0.03, 0.03]])))
+        self.assertIsNone(capture.stop_reason)
+        self.assertEqual(capture.count, 3)
+        self.assertEqual(
+            set(map(tuple, cell_keys(list(capture.points.values())))), {(0, 0, 0), (1, 0, 0), (2, 0, 0)}
+        )
+        self.assertEqual(capture.free, {(2, 2, 2)})
+
+    def test_relocalization_rejects_an_alternative_wholly_inside_observed_empty_space(self):
+        points = np.asarray([(0.2 * x + 0.1, 0.2 * y + 0.1, 0.1) for x in range(11) for y in range(11)])
+        empty = frozenset((x, y, z) for x in range(19, 32) for y in range(-1, 12) for z in (-1, 0, 1))
+        correct = np.eye(4)
+        ambiguous = np.eye(4)
+        ambiguous[0, 3] = 4.0
+        candidates = [(correct, 0.80), (ambiguous, 0.79)]
+        transform, _ = Registrar(points, free=empty)._select_candidate(
+            candidates, points, points.mean(axis=0)
+        )
+        np.testing.assert_array_equal(transform, correct)
+        transform, message = Registrar(points)._select_candidate(candidates, points, points.mean(axis=0))
+        self.assertIsNone(transform)
+        self.assertIn('多个相似位置', message)
 
 
 class SurveyTest(unittest.TestCase):

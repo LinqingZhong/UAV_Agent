@@ -12,6 +12,8 @@ from .free_space import FreeSpace
 from .mission import InstructionMission, MissionFrame, SearchMission, Waypoint, number, point3
 
 DEFAULT_BATTERY_FRACTION = 0.20
+DEFAULT_RETURN_BATTERY_RESERVE = 0.10
+GLOBAL_SURVEY_HEIGHT_MARGIN_M = 0.15
 
 
 class SkillError(RuntimeError):
@@ -20,6 +22,10 @@ class SkillError(RuntimeError):
 
 class RobotUnavailable(SkillError):
     """A failure of motion authority or sensing that a different waypoint cannot fix."""
+
+    def __init__(self, message: str, *, reason: str = 'robot_unavailable'):
+        super().__init__(message)
+        self.reason = reason
 
 
 class UnconfirmedCorridor(SkillError):
@@ -39,7 +45,7 @@ class RobotProfile:
     min_battery: float = DEFAULT_BATTERY_FRACTION
     timeout_s: float = 25.0
     arrival_m: float = 0.08
-    return_battery_threshold: float = DEFAULT_BATTERY_FRACTION
+    return_battery_threshold: float = 0.30
     camera_horizontal_fov_deg: float = 72.0
 
 
@@ -131,6 +137,9 @@ class SdkRobot:
         self.client = RobotClient(host, port, token=token, timeout_s=2.0)
         self.include_free = include_free
         self.include_range = include_range
+        self.trajectory_bounds: dict | None = None
+        self._trajectory_bounds_apis: tuple[int | None, int | None] | None = None
+        self._transit_supported: bool | None = None
 
     async def state(self) -> dict:
         return await asyncio.to_thread(self.client.state)
@@ -144,6 +153,26 @@ class SdkRobot:
     async def survey_scan(self) -> dict:
         return await asyncio.to_thread(self.client.survey_scan)
 
+    async def verify_trajectory_bounds(self) -> None:
+        if self.trajectory_bounds is None:
+            return
+        if self._trajectory_bounds_apis is None:
+            health = await asyncio.to_thread(self.client.health)
+            self._trajectory_bounds_apis = (
+                health.get('trajectory_bounds_api'), health.get('trajectory_height_bounds_api'),
+            )
+        bounds_api, height_api = self._trajectory_bounds_apis
+        if self.trajectory_bounds['min_m'][0] is None and height_api != 1:
+            raise RobotUnavailable('更新机上 SDK 后才能校验全局建图航高', reason='trajectory_bounds_unsupported')
+        if bounds_api != 1:
+            raise RobotUnavailable('更新机上 SDK 后才能执行带轨迹边界的航点', reason='trajectory_bounds_unsupported')
+
+    async def supports_transit(self) -> bool:
+        if self._transit_supported is None:
+            health = await asyncio.to_thread(self.client.health)
+            self._transit_supported = health.get('transit_goal_api') == 1
+        return self._transit_supported
+
     async def goal(
         self,
         position: tuple[float, float, float],
@@ -151,12 +180,20 @@ class SdkRobot:
         *,
         turn_only: bool = False,
         map_context: dict | None = None,
+        arrival_mode: str = 'precise',
     ) -> dict:
         from robot_sdk.client import RobotClientError
 
+        await self.verify_trajectory_bounds()
         try:
             result = await asyncio.to_thread(
-                self.client.goal, *position, yaw=yaw, turn_only=turn_only, map_context=map_context
+                self.client.goal,
+                *position,
+                yaw=yaw,
+                turn_only=turn_only,
+                map_context=map_context,
+                trajectory_bounds=self.trajectory_bounds,
+                arrival_mode=arrival_mode,
             )
         except RobotClientError as exc:
             if exc.status == 400 or exc.status == 409:
@@ -167,6 +204,7 @@ class SdkRobot:
         return result.get('goal') or {}
 
     async def replace_goal(self, position, yaw, observation: Observation, expected_goal_id: str) -> dict:
+        await self.verify_trajectory_bounds()
         result = await asyncio.to_thread(
             self.client.goal,
             *position,
@@ -174,7 +212,28 @@ class SdkRobot:
             observation_stamp_s=observation.camera_stamp,
             odom_epoch=observation.epoch,
             expected_goal_id=expected_goal_id,
+            trajectory_bounds=self.trajectory_bounds,
         )
+        return result['goal']
+
+    async def queue_transit_goal(self, preview: WaypointPreview, context: dict, expected_goal_id: str) -> dict:
+        from robot_sdk.client import RobotClientError
+
+        try:
+            result = await asyncio.to_thread(
+                self.client.goal,
+                *preview.position,
+                yaw=preview.yaw,
+                map_context=context,
+                expected_goal_id=expected_goal_id,
+                trajectory_bounds=self.trajectory_bounds,
+                arrival_mode='transit',
+                queue_successor=True,
+            )
+        except RobotClientError as exc:
+            if exc.status in (400, 409):
+                raise SkillError(str(exc)) from exc
+            raise
         return result['goal']
 
     async def stop_navigation(self, expected_goal_id: str) -> bool:
@@ -213,12 +272,17 @@ def compact_state(state: dict) -> dict:
         'odom_stamp_s',
         'gimbal_pitch',
         'localization_session',
+        'height_reference',
     )
     result = {key: state.get(key) for key in keys if key in state}
     if isinstance(state.get('planner'), dict):
         result['planner_ready'] = state['planner'].get('ready')
     if isinstance(state.get('navigation'), dict):
         result['navigation'] = {key: state['navigation'].get(key) for key in ('id', 'state', 'error')}
+        if reason := state['navigation'].get('failure_reason'):
+            result['navigation']['failure_reason'] = reason
+        if rejection := state['navigation'].get('trajectory_rejection'):
+            result['navigation']['trajectory_rejection'] = rejection
     return result
 
 
@@ -253,9 +317,11 @@ class RobotSkills:
         self.maps = maps
         self.frame: MissionFrame | None = None
         self.flight_owned = False
+        self.height_reference: dict | None = None
+        self.limit_global_survey_height = False
         self.motion_attempted = False
         self.waypoints_dispatched = 0
-        self._flown_corridors: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+        self._flown_corridors: list[tuple[tuple, tuple, float]] = []
 
     def require(self, capability: str) -> None:
         if capability not in self.profile.capabilities:
@@ -263,6 +329,27 @@ class RobotSkills:
 
     async def get_state(self) -> dict:
         return compact_state(await self.robot.state())
+
+    def navigation_position(self, state: dict) -> tuple[float, float, float]:
+        """Express a relative goal in the same height datum used by the SDK controller."""
+        position = point3(state['position'], 'position')
+        if self.height_reference is None:
+            return position
+        reference = state.get('height_reference')
+        if (
+            not isinstance(reference, dict)
+            or reference.get('ready') is not True
+            or reference.get('source') != self.height_reference.get('source')
+            or (reference.get('frame'), reference.get('epoch'))
+            != (self.height_reference['frame'], self.frame.epoch)
+        ):
+            raise RobotUnavailable(
+                'relative motion lost its flight height reference', reason='localization_unavailable'
+            )
+        z = number(reference.get('ground_z_m'), 'ground height reference') + number(
+            reference.get('height_m'), 'relative flight height'
+        )
+        return (*position[:2], z)
 
     async def map_skill(self, skill: str, name: str = '') -> dict:
         self.require('map3d')
@@ -291,6 +378,17 @@ class RobotSkills:
         if self.maps is not None:
             await self.maps.close()
 
+    def motion_battery(self, state: dict) -> float:
+        battery = state.get('battery_fraction')
+        if battery is None:
+            raise RobotUnavailable('robot battery telemetry unavailable', reason='battery_unavailable')
+        battery = number(battery, 'battery_fraction')
+        if battery < self.profile.min_battery:
+            raise RobotUnavailable(
+                'robot battery below mission threshold', reason='battery_below_motion_minimum'
+            )
+        return battery
+
     async def _localized(self, *, moving: bool = False) -> dict:
         state = await self.robot.state()
         if (
@@ -303,18 +401,19 @@ class RobotSkills:
             await asyncio.sleep(0.15)
             state = await self.robot.state()
         if state.get('localisation_ok') is not True:
-            raise RobotUnavailable('robot localization unavailable')
+            raise RobotUnavailable('robot localization unavailable', reason='localization_unavailable')
         if self.frame and state.get('odom_epoch') != self.frame.epoch:
-            raise RobotUnavailable('robot localization epoch changed')
+            raise RobotUnavailable('robot localization epoch changed', reason='localization_unavailable')
         if moving:
+            reference = state.get('height_reference')
+            if reference is not None and not reference.get('ready'):
+                raise RobotUnavailable('flight height reference is unavailable', reason='localization_unavailable')
             if self.maps is not None:
                 try:
                     self.maps.check_context(state)
                 except ValueError as exc:
-                    raise RobotUnavailable(str(exc)) from exc
-            battery = state.get('battery_fraction')
-            if battery is None or number(battery, 'battery_fraction') < self.profile.min_battery:
-                raise RobotUnavailable('robot battery below mission threshold')
+                    raise RobotUnavailable(str(exc), reason='localization_unavailable') from exc
+            self.motion_battery(state)
             if state.get('backend') not in self.profile.allowed_backends:
                 raise RobotUnavailable(f'robot backend {state.get("backend")!r} is incompatible')
             if self.profile.require_planner and (state.get('planner') or {}).get('ready') is not True:
@@ -325,7 +424,8 @@ class RobotSkills:
                     if type(planner.get(key)) in (int, float)
                 )
                 raise RobotUnavailable(
-                    'robot obstacle planner is unavailable' + (f' ({gaps})' if gaps else '')
+                    'robot obstacle planner is unavailable' + (f' ({gaps})' if gaps else ''),
+                    reason='planner_unavailable',
                 )
         return state
 
@@ -341,11 +441,28 @@ class RobotSkills:
                 and self.mission.contains((0, 0, self.mission.takeoff_height))
             ):
                 raise SkillError('the takeoff column is outside the mission bounds')
-        self.frame = MissionFrame(
-            point3(state['position'], 'position'),
-            number(state['heading'], 'heading'),
-            state.get('odom_epoch'),
-        )
+        x, y, z = point3(state['position'], 'position')
+        self.height_reference = state.get('height_reference')
+        if self.height_reference is not None:
+            z = number(self.height_reference.get('ground_z_m'), 'ground height reference')
+        self.frame = MissionFrame((x, y, z), number(state['heading'], 'heading'), state.get('odom_epoch'))
+        if isinstance(self.robot, SdkRobot):
+            self.robot.trajectory_bounds = None
+            lower, upper = self.mission.lower, self.mission.upper
+            if self.limit_global_survey_height:
+                if state.get('backend') != 'ego_planner':
+                    raise RobotUnavailable('全局建图需要支持航高边界的 EGO 后端', reason='trajectory_bounds_unsupported')
+                height = self.mission.takeoff_height
+                lower = (None, None, max(0.0, height - GLOBAL_SURVEY_HEIGHT_MARGIN_M))
+                upper = (None, None, height + GLOBAL_SURVEY_HEIGHT_MARGIN_M)
+            if state.get('backend') == 'ego_planner' and lower is not None:
+                self.robot.trajectory_bounds = dict(
+                    origin=self.frame.position,
+                    heading=self.frame.heading,
+                    epoch=self.frame.epoch,
+                    min_m=lower,
+                    max_m=upper,
+                )
         self._flown_corridors.clear()
         if self.maps is not None and self.maps.initial and self.maps.reference is None:
             await self.map_skill('load_map', self.maps.initial)
@@ -424,6 +541,47 @@ class RobotSkills:
     def requires_free_space(self) -> bool:
         return isinstance(self.mission, InstructionMission) and self.mission.require_observed_free
 
+    async def validate_transit_successor(
+        self, waypoint: Waypoint, earlier: dict
+    ) -> tuple[WaypointPreview, dict]:
+        local_map = await self.read_map()
+        state = await self._localized(moving=True)
+        start = point3(state['position'], 'position')
+        target = self.frame.to_world(waypoint.offset)
+        distance = math.dist(start, target)
+        velocity = point3(state['linear_velocity'], 'velocity')
+        horizontal_speed = math.hypot(*velocity[:2])
+        forward = sum(v * (b - a) for v, a, b in zip(velocity[:2], start[:2], target[:2]))
+        stamp = local_map.get('free_stamp_s')
+        context = dict(session=state.get('localization_session'), frame=state['odom_frame'], epoch=state['odom_epoch'])
+        age = state['odom_stamp_s'] - stamp if isinstance(stamp, (int, float)) else math.inf
+        if (
+            not context['session']
+            or local_map.get('frame_id') != context['frame']
+            or local_map.get('epoch') != f"{context['session']}:{context['epoch']}"
+        ):
+            raise UnconfirmedCorridor('successor map and live localization sessions differ')
+        if not -0.05 <= age <= 0.45:
+            raise UnconfirmedCorridor(f'successor free-space scan is stale ({age:.2f} s)')
+        if (
+            not self.mission.contains(waypoint.offset)
+            or not self.mission.contains(self.frame.to_local(start))
+            or not 0.25 <= distance <= self.mission.max_leg_m
+        ):
+            raise UnconfirmedCorridor(f'successor leg outside task bounds or range ({distance:.2f} m)')
+        if self.motion_battery(state) <= self.profile.return_battery_threshold + 1e-7:
+            raise UnconfirmedCorridor('return battery reserve reached before successor')
+        if horizontal_speed < 0.10 or forward < 0.6 * horizontal_speed * distance:
+            raise UnconfirmedCorridor(f'successor requires aligned forward motion (speed {horizontal_speed:.2f} m/s)')
+        try:
+            free = FreeSpace.from_recent_maps(local_map, [earlier])
+        except ValueError as exc:
+            raise UnconfirmedCorridor(str(exc)) from exc
+        if issue := free.corridor_issue(start, target, clearance_m=self.mission.clearance_m):
+            raise UnconfirmedCorridor(issue)
+        yaw = math.remainder(self.frame.heading + math.radians(waypoint.yaw_deg), 2 * math.pi)
+        return WaypointPreview(target, yaw, 'ready', None, start), context
+
     async def verify_map(self) -> None:
         if self.requires_free_space:
             state = await self._localized()
@@ -433,11 +591,13 @@ class RobotSkills:
                 and state.get('odom_frame')
                 and local_map.get('frame_id') != state['odom_frame']
             ):
-                raise SkillError('local map and odometry frames differ')
+                raise RobotUnavailable(
+                    'local map and odometry frames differ', reason='exploration_map_unavailable'
+                )
             try:
                 FreeSpace(local_map)
             except ValueError as exc:
-                raise SkillError(str(exc)) from exc
+                raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
 
     async def wait_until_settled(self) -> None:
         deadline = time.monotonic() + 2.8
@@ -463,7 +623,12 @@ class RobotSkills:
         raise SkillError('robot did not settle before the in-place turn')
 
     async def preview(
-        self, waypoint: Waypoint, *, turn_only: bool = False, returning: bool = False
+        self,
+        waypoint: Waypoint,
+        *,
+        turn_only: bool = False,
+        returning: bool = False,
+        recent_reverse: bool = False,
     ) -> WaypointPreview:
         """Read-only sandbox for one waypoint. EGO plans the actual path from live inputs."""
         self.require('waypoint')
@@ -475,6 +640,7 @@ class RobotSkills:
         start = point3(state['position'], 'position')
         yaw = math.remainder(self.frame.heading + math.radians(waypoint.yaw_deg), 2 * math.pi)
         if turn_only:
+            start = self.navigation_position(state)
             if not self.mission.contains(self.frame.to_local(start)):
                 raise SkillError('in-place turn outside the mission bounds')
             return WaypointPreview(start, yaw, 'in_place', None)
@@ -505,10 +671,15 @@ class RobotSkills:
             self.require('map3d')
             try:
                 origin = await self._verify_free_leg(local, state, start, position, self.mission.clearance_m)
-            except UnconfirmedCorridor:
-                if not returning:
+            except UnconfirmedCorridor as issue:
+                if returning:
+                    return await self._preview_flown_corridor(position, yaw)
+                if not recent_reverse:
                     raise
-                return await self._preview_flown_corridor(position, yaw)
+                try:
+                    return await self._preview_flown_corridor(position, yaw, recent_reverse=True)
+                except UnconfirmedCorridor as rejected:
+                    raise issue from rejected
             return WaypointPreview(position, yaw, map_status, direct_clearance, origin)
         return WaypointPreview(position, yaw, map_status, direct_clearance)
 
@@ -525,10 +696,12 @@ class RobotSkills:
             or math.dist(reached, preview.verified_origin) < 0.05
         ):
             return False
-        self._flown_corridors.append((preview.verified_origin, reached))
+        self._flown_corridors.append((preview.verified_origin, reached, time.monotonic()))
         return True
 
-    async def _preview_flown_corridor(self, position: tuple, yaw: float) -> WaypointPreview:
+    async def _preview_flown_corridor(
+        self, position: tuple, yaw: float, *, recent_reverse: bool = False
+    ) -> WaypointPreview:
         local = await self.read_map()
         state = await self._localized(moving=True)
         start = point3(state['position'], 'position')
@@ -540,12 +713,28 @@ class RobotSkills:
             raise UnconfirmedCorridor(
                 'return through a flown corridor requires a fresh map in the odometry frame'
             )
-        endpoint_tolerance = self.profile.arrival_m * 2
-        if not any(
-            segment_distance(start, origin, end) <= endpoint_tolerance
-            and math.dist(position, origin) <= endpoint_tolerance
-            for origin, end in self._flown_corridors
-        ):
+        tolerance = self.profile.arrival_m
+        if recent_reverse:
+            # User-requested reversals must nearly match both endpoints of a just-verified leg.
+            # Fresh occupied and free-space streams remain required, even when some rays are missing.
+            try:
+                FreeSpace(local)
+            except ValueError as exc:
+                raise UnconfirmedCorridor(str(exc)) from exc
+            now = time.monotonic()
+            matches = any(
+                now - stamp <= 12.0
+                and math.dist(start, end) <= tolerance
+                and math.dist(position, origin) <= tolerance
+                for origin, end, stamp in self._flown_corridors
+            )
+        else:
+            matches = any(
+                segment_distance(start, origin, end) <= 2 * tolerance
+                and math.dist(position, origin) <= 2 * tolerance
+                for origin, end, _ in self._flown_corridors
+            )
+        if not matches:
             raise UnconfirmedCorridor('no matching previously flown corridor for this return waypoint')
         clearance = min(
             (
@@ -554,9 +743,11 @@ class RobotSkills:
             ),
             default=None,
         )
-        if clearance is not None and clearance < self.mission.clearance_m:
+        minimum = self.mission.clearance_m + (tolerance if recent_reverse else 0.0)
+        if clearance is not None and clearance < minimum:
             raise UnconfirmedCorridor('a current obstacle blocks the previously flown corridor')
-        return WaypointPreview(position, yaw, 'flown_corridor_live_planner', clearance)
+        status = 'recent_reverse_live_planner' if recent_reverse else 'flown_corridor_live_planner'
+        return WaypointPreview(position, yaw, status, clearance)
 
     async def _verify_free_leg(
         self, local: dict, state: dict, start: tuple, position: tuple, clearance_m: float
@@ -574,6 +765,7 @@ class RobotSkills:
                 return start
             if attempt < 2:
                 recent.append(local)
+                await asyncio.sleep(0.15)
                 state = await self._localized(moving=True)
                 start = point3(state['position'], 'position')
                 local = await self.read_map()
@@ -619,7 +811,7 @@ class RobotSkills:
         return [], False
 
     async def start_waypoint(
-        self, position: tuple[float, float, float], yaw: float, *, turn_only: bool = False
+        self, position: tuple[float, float, float], yaw: float, *, turn_only: bool = False, transit: bool = False
     ) -> dict:
         self.motion_attempted = True
         if turn_only:
@@ -627,9 +819,12 @@ class RobotSkills:
         if self.maps is not None and self.maps.reference is not None:
             await self._localized(moving=True)
             context = dict(zip(('session', 'frame', 'epoch'), self.maps.context))
-            goal = await self.robot.goal(position, yaw, map_context=context)
+            options = {'map_context': context}
         else:
-            goal = await self.robot.goal(position, yaw)
+            options = {}
+        if transit:
+            options['arrival_mode'] = 'transit'
+        goal = await self.robot.goal(position, yaw, **options)
         self.waypoints_dispatched += 1
         return goal
 
@@ -642,10 +837,12 @@ class RobotSkills:
         on_approach=None,
         view_pose: bool = False,
         reconsider=None,
+        handover=None,
         timeout_s: float | None = None,
         view_height_tolerance_m: float = 0.15,
     ) -> dict:
-        deadline = time.monotonic() + (self.profile.timeout_s if timeout_s is None else timeout_s)
+        timeout = self.profile.timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + timeout
         settled_since = None
         anchor = None
         while time.monotonic() < deadline:
@@ -653,6 +850,9 @@ class RobotSkills:
             if 'flight' in self.profile.capabilities and not state.get('airborne'):
                 raise RobotUnavailable('flight ended during waypoint execution')
             navigation = state.get('navigation') or {}
+            if handover and (successor := await handover(goal, state)) is not None:
+                goal, position, yaw = successor
+                deadline = time.monotonic() + timeout
             measured = point3(state['position'], 'position')
             distance = math.dist(measured, position)
             yaw_error = abs(math.remainder(state['heading'] - yaw, 2 * math.pi))
@@ -661,6 +861,10 @@ class RobotSkills:
                 on_approach = None
             if goal.get('id') and navigation.get('id') == goal['id']:
                 if navigation.get('state') in ('failed', 'cancelled', 'superseded'):
+                    if navigation.get('failure_reason') in ('trajectory_bounds_violation', 'localization_unavailable'):
+                        raise RobotUnavailable(
+                            navigation.get('error') or navigation['state'], reason=navigation['failure_reason']
+                        )
                     raise SkillError(navigation.get('error') or navigation['state'])
                 if navigation.get('state') == 'arrived':
                     return compact_state(state)
@@ -725,6 +929,8 @@ class RobotSkills:
         ):
             raise SkillError('takeoff clearance needs a current occupancy map in the odometry frame')
         x, y, z = point3(state['position'], 'position')
+        if self.height_reference is not None:
+            z = self.frame.position[2]
         half_voxel = number(local.get('voxel_m'), 'map voxel size') / 2
         if half_voxel <= 0:
             raise SkillError('takeoff clearance needs a positive map voxel size')
@@ -742,12 +948,27 @@ class RobotSkills:
 
     async def takeoff(self) -> dict:
         self.require('flight')
+        if isinstance(self.robot, SdkRobot):
+            await self.robot.verify_trajectory_bounds()
         state = await self._localized(moving=True)
         if state.get('armed') is not False or state.get('grounded') is not True:
             raise SkillError('takeoff requires a disarmed aircraft on the ground')
         clearance = await self.verify_takeoff_clearance(state)
         self.flight_owned = self.motion_attempted = True
         result = await self._job('takeoff', 30, height_m=self.mission.takeoff_height)
+        if self.height_reference is not None:
+            reference = result.get('height_reference')
+            if (
+                not isinstance(reference, dict) or not reference.get('ready')
+                or (reference.get('frame'), reference.get('epoch'))
+                != (self.height_reference['frame'], self.frame.epoch)
+            ):
+                raise RobotUnavailable('takeoff lost the surveyed height reference', reason='localization_unavailable')
+            z = number(reference.get('ground_z_m'), 'takeoff ground height reference')
+            self.height_reference = reference
+            self.frame = MissionFrame((*self.frame.position[:2], z), self.frame.heading, self.frame.epoch)
+            if isinstance(self.robot, SdkRobot) and self.robot.trajectory_bounds is not None:
+                self.robot.trajectory_bounds['origin'] = self.frame.position
         return {**result, 'takeoff_clearance': clearance} if clearance is not None else result
 
     async def check_hold(self) -> dict:

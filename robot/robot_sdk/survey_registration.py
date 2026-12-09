@@ -8,6 +8,8 @@ import time
 
 import numpy as np
 
+from .survey_map import cell_keys
+
 FEATURE_M = 0.20
 MATCH_M = 0.20
 MIN_FITNESS = 0.55
@@ -27,8 +29,9 @@ def heading(transform):
 
 
 class Registrar:
-    def __init__(self, points):
+    def __init__(self, points, *, free=None):
         self.points = np.asarray(points)
+        self.free = free - frozenset(map(tuple, cell_keys(self.points))) if free else frozenset()
         self._tiles = None
         self.o3d = None
 
@@ -167,6 +170,47 @@ class Registrar:
         if deadline is not None and time.monotonic() >= deadline:
             raise ValueError('map registration exceeded its time budget')
 
+    def _empty_cell_conflicts(self, points, transform):
+        if not self.free:
+            return 0, 0.0
+        keys = np.unique(cell_keys(apply(transform, points)), axis=0)
+        if len(keys) < 100:
+            return 0, 0.0
+        # Only count returns deep inside confidently empty space, away from voxel boundaries.
+        conflicts = sum(
+            (x, y, z) in self.free
+            and all(
+                neighbor in self.free
+                for neighbor in (
+                    (x + 1, y, z),
+                    (x - 1, y, z),
+                    (x, y + 1, z),
+                    (x, y - 1, z),
+                    (x, y, z + 1),
+                    (x, y, z - 1),
+                )
+            )
+            for x, y, z in keys
+        )
+        return conflicts, conflicts / len(keys)
+
+    def _select_candidate(self, scored, points, center):
+        if not scored:
+            return None, '当前扫描与地图重叠不足'
+        scored.sort(key=lambda item: item[1], reverse=True)
+        best, score = scored[0]
+        best_conflict_rate = None
+        for other, other_score in scored[1:]:
+            distance = np.linalg.norm(apply(best, center) - apply(other, center))
+            angle = abs(math.remainder(heading(best) - heading(other), math.tau))
+            if (distance > 0.35 or angle > math.radians(12)) and score - other_score < 0.08:
+                if best_conflict_rate is None:
+                    _, best_conflict_rate = self._empty_cell_conflicts(points, best)
+                count, other_rate = self._empty_cell_conflicts(points, other)
+                if best_conflict_rate > 0.02 or count < 20 or other_rate < 0.06:
+                    return None, '地图中有多个相似位置，等待更多观测'
+        return best, ''
+
     def locate(self, points, *, deadline=None):
         deadline = time.monotonic() + 30 if deadline is None else deadline
         self.check_deadline(deadline)
@@ -202,13 +246,4 @@ class Registrar:
                 candidate = self.refine(points, self.gravity_aligned(proposal.transformation, center))
                 if candidate is not None:
                     scored.append(candidate)
-        if not scored:
-            return None, '当前扫描与地图重叠不足'
-        scored.sort(key=lambda item: item[1], reverse=True)
-        best, score = scored[0]
-        for other, other_score in scored[1:]:
-            distance = np.linalg.norm(apply(best, center) - apply(other, center))
-            angle = abs(math.remainder(heading(best) - heading(other), math.tau))
-            if (distance > 0.35 or angle > math.radians(12)) and score - other_score < 0.08:
-                return None, '地图中有多个相似位置，等待更多观测'
-        return best, ''
+        return self._select_candidate(scored, local, center)

@@ -11,8 +11,8 @@ owl_ego does and what every PX4 offboard controller does:
   * a 20 Hz thread publishes /mavros/setpoint_raw/local (PositionTarget, FRAME_LOCAL_NED, frame 'map')
     continuously while armed - PX4 must see a live setpoint stream in OFFBOARD or it fails safe;
   * take-off = stream >= 1.2 s (warm) -> set_mode(OFFBOARD) -> arm -> raise the reference at takeoff_speed,
-    leading the measured height by at most takeoff_lead_m (TJK rules) -> 10 s without 3 cm of measured rise
-    -> hold + fail;
+    leading the measured height by at most takeoff_lead_m (TJK rules). Check upward progress until reaching
+    the target altitude, then require a stable height. An altitude overshoot hands landing to the FCU;
   * every motion only moves the *reference* (rate-limited toward the goal); PX4's position controller
     does the actual flying. Landing is always set_mode(AUTO.LAND): the FCU owns the touchdown.
 
@@ -45,9 +45,9 @@ TAKEOFF_SPEED_MPS = 0.3
 TAKEOFF_LEAD_M = 0.2  # reference may lead measured z by this much during take-off
 TAKEOFF_PROGRESS_M = 0.03
 TAKEOFF_PROGRESS_TIMEOUT_S = 10.0
-TAKEOFF_SETTLE_M = 0.03  # "settled" needs the measured height this close to the target: the EKF's vertical
-# speed carries a -0.1..-0.15 m/s bias after the first flights (Owl 2026-12-03), so
-# |vz| < 0.1 alone declared the climb over 0.3 m early
+TAKEOFF_SETTLE_M = 0.03  # Allow this much height error in either direction.
+TAKEOFF_SETTLE_S = 0.35
+TAKEOFF_OVERSHOOT_M = 0.15  # Abort above this measured error. It is not a physical ceiling.
 YAW_RUNAWAY_DPS = (
     75.0  # unsolicited heading turn faster than this, averaged over >= YAW_RUNAWAY_S -> AUTO.LAND
 )
@@ -57,6 +57,8 @@ ALT_HOLD_K = 2.0  # velocity mode, vz=0: vz correction per metre of altitude err
 # a 0.15 m/s estimator bias leaves ~0.07 m instead of 0.2-0.35 m per leg
 ALT_TRIM_K = 0.5  # hold mode: slow outer integral on the altitude error (reference m per m*s)
 ALT_TRIM_MAX_M = 1.0  # how far the published z reference may be trimmed below/above the hold
+PHYSICAL_ALT_ERROR_GAIN = 1.0
+PHYSICAL_ALT_TRIM_M = 0.18
 VENDOR_CONTROLLERS = ('/captain', '/mavros_controller')
 
 
@@ -85,6 +87,9 @@ class NativeControl:
         min_takeoff_battery: float = 0.3,
         min_flight_battery: float = 0.2,
         min_height_m: float = 0.3,
+        flight_height_reference: str = 'odometry',
+        takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
+        takeoff_lead_m: float = TAKEOFF_LEAD_M,
     ):
         self.tele = telemetry
         self.hover_height_m = float(hover_height_m)
@@ -92,6 +97,18 @@ class NativeControl:
         self.stop_vendors = bool(stop_vendors)
         self.min_takeoff_battery, self.min_flight_battery = min_takeoff_battery, min_flight_battery
         self.min_height_m = float(min_height_m)
+        if flight_height_reference not in ('odometry', 'vision'):
+            raise ValueError('flight_height_reference must be odometry or vision')
+        self.flight_height_reference = flight_height_reference
+        self.takeoff_speed_mps = float(takeoff_speed_mps)
+        self.takeoff_lead_m = float(takeoff_lead_m)
+        for name, value, maximum in (
+            ('takeoff_speed_mps', self.takeoff_speed_mps, TAKEOFF_SPEED_MPS),
+            ('takeoff_lead_m', self.takeoff_lead_m, TAKEOFF_LEAD_M),
+        ):
+            if not math.isfinite(value) or not 0 < value <= maximum:
+                raise ValueError(f'{name} must be finite and in (0, {maximum}]')
+        self._vision_ground: tuple | None = None
         self.captain_ok = False  # not used by this backend; kept for the facade
         self.captain_ok = True  # health()/gate read this as "control chain ready"
         self.captain_note = 'native mavros backend (no Captain task ids)'
@@ -490,7 +507,11 @@ class NativeControl:
             and hold is not None
         ):
             dt = min(0.1, max(0.0, now - self._last_out)) if self._last_out else 0.05
-            hold = dict(hold, z=self._trim_altitude(hold['z'], s['position'][2], dt))
+            if self.flight_height_reference == 'odometry':
+                z = self._trim_altitude(hold['z'], s['position'][2], dt)
+            else:
+                z = self._physical_altitude_command(hold['z'], s.get('vision_height'), dt)
+            hold = dict(hold, z=z)
         self._publish(hold, s=s)
         self._last_out = now
         if self._stream_since is None:
@@ -505,6 +526,14 @@ class NativeControl:
         error = reference_z - measured_z
         self._z_trim = max(-limit, min(limit, self._z_trim + ALT_TRIM_K * error * dt))
         return reference_z + self._z_trim
+
+    def _physical_altitude_command(self, reference_z, vision, dt):
+        correction = self._z_trim
+        if vision is not None:
+            self._trim_altitude(reference_z, vision['z'], dt, PHYSICAL_ALT_TRIM_M)
+            correction = self._z_trim + PHYSICAL_ALT_ERROR_GAIN * (reference_z - vision['z'])
+        correction = max(-PHYSICAL_ALT_TRIM_M, min(PHYSICAL_ALT_TRIM_M, correction))
+        return max(self.ground_z + self.min_height_m, reference_z + correction)
 
     def _publish_hold(self, s: Dict[str, Any], yaw_rate: float = 0.0) -> None:
         self._publish(
@@ -600,6 +629,38 @@ class NativeControl:
         return {'ok': True, 'mode': 'POSCTL', 'changed': True}
 
     # ------------------------------------------------------------------ flight commands
+    def height_reference_status(self, state: dict) -> dict | None:
+        if self.flight_height_reference != 'vision':
+            return None
+        vision = state.get('vision_height')
+        status = {'source': 'vision', 'ready': False}
+        if not vision or not state['localisation_ok']:
+            return status
+        if state['armed'] or self._takeoff_climb:
+            ground = self._vision_ground
+            if ground is None or ground[:2] != (vision['frame'], vision['epoch']):
+                return status
+            ground_z = ground[2]
+        else:
+            ground_z = vision['stable_z']
+            if ground_z is None or abs(state['position'][2] - ground_z) > 0.25:
+                return status
+        return {
+            'source': 'vision',
+            'ready': True,
+            'frame': vision['frame'],
+            'epoch': vision['epoch'],
+            'ground_z_m': ground_z,
+            'height_m': vision['z'] - ground_z,
+        }
+
+    def _abort_takeoff_with_land(self, reason: str) -> None:
+        try:
+            self._start_autoland()
+        except ControlError as exc:
+            raise SafetyError(f'{reason}; AUTO.LAND not confirmed: {exc}') from exc
+        raise SafetyError(f'{reason}; PX4 AUTO.LAND engaged')
+
     def takeoff(
         self, height_m: Optional[float] = None, timeout_s: float = 40.0, *, cancelled=None
     ) -> Dict[str, Any]:
@@ -620,7 +681,12 @@ class NativeControl:
         if s0['armed']:
             raise SafetyError('takeoff: already armed')
         height_m = self.hover_height_m if height_m is None else float(height_m)
-        self._ground_z = s0['position'][2]
+        reference = self.height_reference_status(s0)
+        if reference is not None and not reference['ready']:
+            raise SafetyError('takeoff requires a stable, frame-matched FAST-LIO ground height')
+        z0 = reference['ground_z_m'] if reference is not None else s0['position'][2]
+        self._ground_z = z0
+        self._vision_ground = (reference['frame'], reference['epoch'], z0) if reference is not None else None
         with self._lock:
             check_cancelled()
             self._landing = False
@@ -657,20 +723,47 @@ class NativeControl:
             raise
         self._wait(lambda q: q['armed'], 3.0, 'arming telemetry', abort_if_localisation_lost=False)
         # climb: the reference leads the measured height by <= TAKEOFF_LEAD_M at TAKEOFF_SPEED
-        z0, target_z = s0['position'][2], s0['position'][2] + height_m
+        target_z = z0 + height_m
+        climb_z = s0['position'][2]
         progress_z, progress_t = z0, time.monotonic()
-        deadline = time.monotonic() + min(timeout_s, 30.0)
+        timeout_s = min(timeout_s, 30.0)
+        deadline = progress_t + timeout_s
+        reached_altitude = False
+        settled_since = None
+        previous_vision = (s0['vision_height']['stamp_s'], s0['vision_height']['z']) if reference else None
         while True:
             check_cancelled()
             s = self.tele.snapshot()
+            now = time.monotonic()
             if s['mode'] != 'OFFBOARD' or not s['armed']:
                 raise ControlError('takeoff interrupted by a flight mode or arming change')
             if not s['localisation_ok']:
+                if reference is not None:
+                    self._abort_takeoff_with_land(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)})')
                 self.hover()
                 raise SafetyError(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)}), holding')
-            if s['position'][2] >= progress_z + TAKEOFF_PROGRESS_M:
-                progress_z, progress_t = s['position'][2], time.monotonic()
-            if time.monotonic() - progress_t > TAKEOFF_PROGRESS_TIMEOUT_S:
+            measured_z, sample_stamp = s['position'][2], s.get('odom_stamp_s') or s['t']
+            measured_vz = s['velocity'][2]
+            if reference is not None:
+                live_reference = self.height_reference_status(s)
+                if not live_reference['ready']:
+                    self._abort_takeoff_with_land('takeoff: FAST-LIO height became stale or changed frame')
+                measured_z = z0 + live_reference['height_m']
+                sample_stamp = s['vision_height']['stamp_s']
+                measured_vz = s['vision_height']['vz_mps']
+                dt = sample_stamp - previous_vision[0]
+                if dt < 0 or abs(measured_z - previous_vision[1]) > 0.12 + 1.2 * dt:
+                    self._abort_takeoff_with_land('takeoff: FAST-LIO height jumped')
+                previous_vision = sample_stamp, measured_z
+            error_m = measured_z - target_z
+            if error_m > TAKEOFF_OVERSHOOT_M:
+                self._abort_takeoff_with_land(
+                    f'takeoff altitude overshoot: {measured_z - z0:.2f} m measured, {height_m:.2f} m target'
+                )
+            reached_altitude = reached_altitude or error_m >= -TAKEOFF_SETTLE_M
+            if measured_z >= progress_z + TAKEOFF_PROGRESS_M:
+                progress_z, progress_t = measured_z, now
+            if not reached_altitude and now - progress_t > TAKEOFF_PROGRESS_TIMEOUT_S:
                 self.hover()
                 raise ControlError(
                     f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s'
@@ -678,31 +771,53 @@ class NativeControl:
             with self._lock:
                 check_cancelled()
                 h = self._hold
-                h['z'] = min(target_z, h['z'] + TAKEOFF_SPEED_MPS * 0.05, s['position'][2] + TAKEOFF_LEAD_M)
+                lead_z = measured_z
+                if reference is not None:
+                    # Use the current controller reference at lift-off and blend into vision as the aircraft rises.
+                    ground_weight = max(0.0, 1 - max(0.0, measured_z - z0) / 0.20)
+                    lead_z += ground_weight * max(0.0, s['position'][2] - measured_z)
+                climb_z = min(target_z, climb_z + self.takeoff_speed_mps * 0.05, lead_z + self.takeoff_lead_m)
+                h['z'] = climb_z
+                if reference is not None and climb_z >= target_z - 1e-6:
+                    trim_dt = 0.05 if measured_z > target_z or self._z_trim < 0 else 0.0
+                    h['z'] = min(target_z, self._physical_altitude_command(target_z, s['vision_height'], trim_dt))
             settled = (
-                (s['position'][2] - z0) > 0.3
-                and abs(s['velocity'][2]) < 0.1
-                and h['z'] >= target_z - 1e-6
-                and s['position'][2] >= target_z - TAKEOFF_SETTLE_M
+                measured_z - z0 > 0.3
+                and measured_vz is not None and abs(measured_vz) < 0.1
+                and climb_z >= target_z - 1e-6
+                and abs(error_m) <= TAKEOFF_SETTLE_M
+                and (reference is None or abs(s['position'][2] - measured_z) <= 0.06)
                 and (s.get('in_air') is None or s['in_air'])
             )
             if settled:
-                break
-            if time.monotonic() > deadline:
+                if settled_since is None:
+                    settled_since = sample_stamp
+                if sample_stamp - settled_since >= TAKEOFF_SETTLE_S:
+                    break
+            else:
+                settled_since = None
+            if now > deadline:
                 self.hover()
-                raise ControlError(f'timeout ({min(timeout_s, 30.0):.0f}s) waiting for takeoff')
+                phase = 'settling at takeoff altitude' if reached_altitude else 'climbing to takeoff altitude'
+                speed = f'{measured_vz:.2f} m/s' if measured_vz is not None else 'unavailable'
+                raise ControlError(
+                    f'timeout ({timeout_s:.0f}s) {phase}: {measured_z - z0:.2f} m measured, '
+                    f'{height_m:.2f} m target, vz {speed}'
+                )
             time.sleep(0.05)
         with self._lock:
             check_cancelled()
             if self._hold is not None:
                 self._hold['yaw'] = s['heading']
+                self._hold['z'] = target_z
             self._z_lock = target_z  # a later hover()/deadman keeps the take-off height, not "wherever
             # the settle check fired" (Owl 2026-12-03: fired 9 cm low)
         return {
             'ok': True,
-            'height_m': round(s['position'][2] - z0, 2),
+            'height_m': round(measured_z - z0, 2),
             'mode': s['mode'],
             'backend': 'native',
+            **({'height_reference': live_reference} if reference is not None else {}),
         }
 
     def set_goal(
@@ -748,8 +863,12 @@ class NativeControl:
             self._landing = bool(self.yaw_runaway)  # a runaway landing is never cancelled by hover()
             self._vel = None
             self._takeoff_climb = False
+            z = s['position'][2]
+            reference = self.height_reference_status(s)
+            if reference is not None and reference['ready']:
+                z = s['vision_height']['z']
             self._hold = dict(
-                x=s['position'][0], y=s['position'][1], z=self._hold_z(s['position'][2]), yaw=s['heading']
+                x=s['position'][0], y=s['position'][1], z=self._hold_z(z), yaw=s['heading']
             )
         return {
             'ok': True,
@@ -882,12 +1001,17 @@ class NativeControl:
         """End velocity mode and hold where the drone is (same as hover())."""
         return self.hover()
 
-    def land(self, timeout_s: float = 60.0) -> Dict[str, Any]:
-        """AUTO.LAND: the FCU owns the descent and touchdown; disarm happens on landing."""
+    def _start_autoland(self) -> None:
         with self._lock:
             self._goal = None
+            self._vel = None
             self._landing = True
-        self._set_mode('AUTO.LAND', timeout_s=3.0)
+        if self.tele.snapshot()['mode'] != 'AUTO.LAND':
+            self._set_mode('AUTO.LAND', timeout_s=3.0)
+
+    def land(self, timeout_s: float = 60.0) -> Dict[str, Any]:
+        """AUTO.LAND: the FCU owns the descent and touchdown; disarm happens on landing."""
+        self._start_autoland()
         log = getattr(self._ros, 'loginfo', None)
         if log is not None:
             log('[land] AUTO.LAND set, waiting for touchdown+disarm (up to %.0fs)' % timeout_s)

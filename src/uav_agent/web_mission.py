@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .cli import _profile, read_json
 from .instruction_agent import InstructionAgent
-from .instructions import MAP_SKILLS
+from .instructions import EXPLORATION_SKILLS, MAP_SKILLS
 from .map_skills import MapSkills
 from .mission import Assignment, InstructionMission, PlanInbox
 from .models import InternVL
@@ -73,7 +73,7 @@ def verify_explicit_bounds(agent):
     x = y = heading = 0.0
     z = mission.takeoff_height
     for step in agent.steps:
-        if step.skill in ('find', 'photograph_object', 'survey'):
+        if step.skill in EXPLORATION_SKILLS:
             x = y = None
         elif step.skill == 'return_home':
             x = y = heading = 0.0
@@ -92,13 +92,15 @@ async def prepare(agent):
     verify_explicit_bounds(agent)
     await agent.model.warm_up()
     await agent.skills.initialize()
-    if any(step.skill in ('find', 'photograph_object', 'survey', 'move') for step in steps):
+    if any(step.skill in MAP_SKILLS for step in steps) and isinstance(agent.skills.robot, SdkRobot):
+        await agent.skills.robot.verify_trajectory_bounds()
+    if any(step.skill in EXPLORATION_SKILLS | {'move'} for step in steps):
         local_map = await agent.skills.read_exploration_map()
         if local_map.get('status') != 'ready':
             raise SkillError('预检时实时占据地图不可用')
     if any(step.skill in MAP_SKILLS for step in steps):
         await agent.skills.verify_map()
-    if any(step.skill in ('find', 'photograph_object', 'survey', 'move', 'takeoff') for step in steps):
+    if any(step.skill in EXPLORATION_SKILLS | {'move', 'takeoff'} for step in steps):
         await agent.skills.verify_takeoff_clearance(await agent.skills.robot.state())
     visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
     if agent.open_detector and visual_targets:

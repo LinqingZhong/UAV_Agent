@@ -37,17 +37,29 @@ class FrontierMap:
     def center(self, cell: Cell) -> tuple[float, float]:
         return tuple((axis + 0.5) * self.voxel for axis in cell)
 
-    def integrate(self, evidence: FreeSpace, z: float, frame_epoch: tuple) -> None:
+    def integrate(
+        self,
+        evidence: FreeSpace,
+        z: float,
+        frame_epoch: tuple,
+        *,
+        in_bounds: Callable[[Cell], bool] | None = None,
+    ) -> bool:
         self.voxel = evidence.voxel
         layer = math.floor(z / self.voxel + 1e-9)
         key = (*frame_epoch, self.voxel, layer)
-        if key != self._key:
+        reset = key != self._key
+        if reset:
             self.free.clear()
             self.occupied.clear()
             self._key = key
-        self.free.update((x, y) for x, y, height in evidence.cells if layer == height)
-        self.occupied.update(self.cell(point) for point in evidence.occupied if abs(point[2] - z) <= 0.28)
+        previous_counts = len(self.free), len(self.occupied)
+        free = ((x, y) for x, y, height in evidence.cells if layer == height)
+        occupied = (self.cell(point) for point in evidence.occupied if abs(point[2] - z) <= 0.28)
+        self.free.update(free if in_bounds is None else filter(in_bounds, free))
+        self.occupied.update(occupied if in_bounds is None else filter(in_bounds, occupied))
         self.free.difference_update(self.occupied)
+        return reset or previous_counts != (len(self.free), len(self.occupied))
 
     def boundaries(self, in_bounds: Callable[[Cell], bool]) -> list[dict[Cell, tuple[Cell, ...]]]:
         edges = {}
@@ -86,25 +98,40 @@ class FrontierMap:
         )
 
     def observations(
-        self, position: tuple, heading_deg: float, fov_deg: float, groups: list[dict[Cell, tuple[Cell, ...]]]
+        self,
+        position: tuple,
+        heading_deg: float,
+        fov_deg: float,
+        groups: list[dict[Cell, tuple[Cell, ...]]],
+        *,
+        rejected_groups: dict[str, list[int]] | None = None,
     ) -> list[FrontierObservation]:
         origin = self.cell(position)
         if origin not in self.free:
+            if rejected_groups is not None:
+                rejected_groups['viewpoint_not_observed_free'] = list(range(1, len(groups) + 1))
             return []
         x, y = position[:2]
         options = []
-        for group in groups:
+        for group_id, group in enumerate(groups, start=1):
             visible = []
+            within_range = False
             for edge, unknown in group.items():
                 dx, dy = (coord - reference for coord, reference in zip(self.center(edge), (x, y)))
                 distance = math.hypot(dx, dy)
-                if distance > 2.2 or not self._visible(origin, edge):
+                if distance > 2.2:
+                    continue
+                within_range = True
+                if not self._visible(origin, edge):
                     continue
                 for neighbor in unknown:
                     u, v = self.center(neighbor)
                     yaw = math.degrees(math.atan2(v - y, u - x))
                     visible.append((distance, yaw, neighbor))
             if not visible:
+                if rejected_groups is not None:
+                    reason = 'line_of_sight_unconfirmed' if within_range else 'outside_observation_range'
+                    rejected_groups.setdefault(reason, []).append(group_id)
                 continue
             distance, yaw, _ = min(
                 visible,

@@ -1,0 +1,13 @@
+--- a/launch/px4_visquad.launch
++++ b/launch/px4_visquad.launch
+@@ -1,4 +1,10 @@
+ <launch>
++    <arg name="external_odometry" default="false" />
++    <!-- Keep the pose topic for SDK consumers, but feed only one EV stream to PX4. -->
++    <remap from="/mavros/vision_pose/pose"
++           to="$(eval '/mavros/vision_pose/legacy_disabled' if arg('external_odometry') else '/mavros/vision_pose/pose')" />
++    <remap from="/mavros/odometry/out"
++           to="$(eval '/fast_lio/odometry' if arg('external_odometry') else '/mavros/odometry/out')" />
+ 	<!-- vim: set ft=xml noet : -->
+ 	<!-- example launch script for PX4 based FCU's
+ 	<arg name="fcu_url" default="/dev/ttyACM0:921600" />

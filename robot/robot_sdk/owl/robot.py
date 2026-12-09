@@ -23,7 +23,7 @@ from . import topics
 from .camera import Camera, CameraError
 from .control import Control, ControlError, SafetyError
 from .map_feed import MapFeed
-from .native import NativeControl
+from .native import TAKEOFF_LEAD_M, TAKEOFF_SPEED_MPS, NativeControl
 from .telemetry import Telemetry
 
 __all__ = ['OwlRobot', 'ControlError', 'SafetyError', 'CameraError']
@@ -52,6 +52,9 @@ class OwlRobot:
         mapping: Optional[Dict[str, Any]] = None,
         aligned_range: bool = False,
         min_height_m: float = 0.3,
+        flight_height_reference: str = 'odometry',
+        takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
+        takeoff_lead_m: float = TAKEOFF_LEAD_M,
     ):
         self.tele = Telemetry(
             track_observations=True,
@@ -69,6 +72,9 @@ class OwlRobot:
                 max_vel_mps=max_vel_mps,
                 yaw_rate_dps=yaw_rate_dps,
                 min_height_m=min_height_m,
+                flight_height_reference=flight_height_reference,
+                takeoff_speed_mps=takeoff_speed_mps,
+                takeoff_lead_m=takeoff_lead_m,
             )
         elif backend == 'ego_planner':
             from .ego import EgoControl
@@ -82,9 +88,16 @@ class OwlRobot:
                 max_vel_mps=max_vel_mps,
                 yaw_rate_dps=yaw_rate_dps,
                 min_height_m=min_height_m,
+                flight_height_reference=flight_height_reference,
+                takeoff_speed_mps=takeoff_speed_mps,
+                takeoff_lead_m=takeoff_lead_m,
                 ego=ego,
             )
         elif backend == 'captain':
+            if takeoff_speed_mps != TAKEOFF_SPEED_MPS or takeoff_lead_m != TAKEOFF_LEAD_M:
+                raise ValueError('captain does not support a custom takeoff speed or lead')
+            if flight_height_reference != 'odometry':
+                raise ValueError('captain supports only the odometry flight height reference')
             self.ctrl = Control(
                 self.tele,
                 drone_id=drone_id,
@@ -159,11 +172,16 @@ class OwlRobot:
         if self.backend == 'ego_planner':
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
+        if self.backend in ('ego_planner', 'native'):
+            reference = self.ctrl.height_reference_status(snap)
+            if reference is not None:
+                snap['height_reference'] = reference
         return snap
 
     def health(self) -> Dict[str, Any]:
         s = self.tele.snapshot()
         return {
+            **({'transit_goal_api': 1} if self.backend == 'ego_planner' else {}),
             'ok': self._started,
             'kind': self.kind,
             'captain': self.ctrl.captain_ok,
@@ -265,6 +283,9 @@ class OwlRobot:
         turn_only: bool = False,
         expected_goal_id: Optional[str] = None,
         map_context: Optional[Dict[str, Any]] = None,
+        trajectory_bounds: Optional[Dict[str, Any]] = None,
+        arrival_mode: str = 'precise',
+        queue_successor: bool = False,
     ) -> Dict[str, Any]:
         """Non-blocking goal for reactive control loops (see Control.set_goal)."""
         if self.backend == 'ego_planner':
@@ -292,6 +313,9 @@ class OwlRobot:
                 turn_only=turn_only,
                 expected_goal_id=expected_goal_id,
                 expected_localization=expected_localization,
+                trajectory_bounds=trajectory_bounds,
+                arrival_mode=arrival_mode,
+                queue_successor=queue_successor,
             )
         if (
             frame != 'world'
@@ -299,6 +323,9 @@ class OwlRobot:
             or odom_epoch is not None
             or expected_goal_id is not None
             or map_context is not None
+            or trajectory_bounds is not None
+            or arrival_mode != 'precise'
+            or queue_successor
         ):
             raise ControlError('stamped observation goals require the ego_planner backend')
         if turn_only:

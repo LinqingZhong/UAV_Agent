@@ -129,13 +129,18 @@ class MapSkills:
         await self.close()
         self.reference = self.transform = None
         self._plane = None
-        registrar = (self.registrar_factory or Registrar)(reference.points)
+        registrar = (
+            self.registrar_factory(reference.points)
+            if self.registrar_factory
+            else Registrar(reference.points, free=reference.free)
+        )
         self.last_stamp = 0.0
 
         async def localize():
             deadline = time.monotonic() + self.timeout_s
             context = None
             frames = []
+            viewpoints = deque(maxlen=3)
             proposal = None
             while True:
                 try:
@@ -146,6 +151,7 @@ class MapSkills:
                     continue
                 if context != scan.context:
                     context, frames, proposal = scan.context, [], None
+                    viewpoints.clear()
                 frames.append(scan.points)
                 if len(frames) < 3:
                     continue
@@ -153,7 +159,17 @@ class MapSkills:
                 frames.clear()
                 if proposal is not None and await asyncio.to_thread(registrar.verify, points, proposal):
                     return proposal, context
-                proposal, self.message = await asyncio.to_thread(registrar.locate, points, deadline=deadline)
+                # If the operator provides another viewpoint on the ground, retain that independent
+                # geometry for proposing an alignment. Verification still uses only a new scan batch.
+                previous = [
+                    cloud for position, cloud in viewpoints if math.dist(position, scan.position) >= 0.35
+                ]
+                combined = np.concatenate([*previous, points]) if previous else points
+                proposal, self.message = await asyncio.to_thread(
+                    registrar.locate, combined, deadline=deadline
+                )
+                if not viewpoints or math.dist(viewpoints[-1][0], scan.position) >= 0.35:
+                    viewpoints.append((scan.position, points))
 
         try:
             transform, context = await asyncio.wait_for(localize(), self.timeout_s)

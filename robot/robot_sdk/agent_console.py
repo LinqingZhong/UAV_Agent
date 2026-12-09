@@ -12,7 +12,8 @@ from urllib.parse import parse_qs
 from .agent_history import AgentHistory
 from .client import RobotClient, RobotClientError
 from .fleet_transport import FleetError
-from .operator_control import API_VERSION, OperatorControl
+from .flight_ownership import release_grounded, verify_operator_api
+from .operator_control import OperatorControl
 
 MULTI = re.compile(
     r'多(?:台|架|机)|双机|[两二三四五六七八九十2-9](?:台|架)(?:飞机|无人机)?|'
@@ -213,9 +214,7 @@ class AgentConsole:
         client.agent_interrupted = lambda: self.stop_requested.is_set() or self.unknown.is_set()
         minimum = max(profile.profile.min_battery, sdk_minimum if sdk_minimum is not None else 0.30)
         try:
-            health = await asyncio.to_thread(client.health)
-            if health.get('operator_api') != API_VERSION:
-                raise ValueError('机上 SDK 版本过旧，请更新到支持 Agent 中止的版本')
+            await asyncio.to_thread(verify_operator_api, client)
             state = await asyncio.to_thread(client.state)
             self._check_state(state, minimum)
             await prepare(agent)
@@ -313,9 +312,7 @@ class AgentConsole:
             return
         try:
             client = self._client(latest)
-            if not OperatorControl.grounded(client.state()):
-                raise ValueError('任务结束，落地及锁桨状态未确认')
-            client.operator('release')
+            release_grounded(client)
             self._release_local(latest)
             self._update(run_id, acquired=0, status=result, error=error)
         except (FleetError, RobotClientError, OSError, ValueError) as exc:
@@ -353,7 +350,7 @@ class AgentConsole:
         if phase in ('stopping', 'landing'):
             self._update(run['id'], status=phase, error=None)
         elif OperatorControl.grounded(state) and not executing:
-            client.operator('release')
+            release_grounded(client, state)
             self._release_local(run)
             self._update(
                 run['id'], status='cancelled' if run['intent'] else 'interrupted', acquired=0, error=None

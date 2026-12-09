@@ -136,7 +136,9 @@ class Service:
                 raise ControlError(f'unknown op {op!r}; allowed {sorted(OPS)}')
             if owner and op in ('land', 'land_smooth'):
                 state = self.robot.state()
-                if state.get('armed') is True and state.get('mode') != 'OFFBOARD':
+                mode = state.get('mode')
+                fcu_landing = op == 'land' and mode == 'AUTO.LAND'
+                if state.get('armed') is True and mode != 'OFFBOARD' and not fcu_landing:
                     raise SafetyError('aircraft has left OFFBOARD; Agent landing is not authorized')
             if op in ('hover', 'land', 'land_smooth'):
                 self.teleop.stop(f'operator {op}')
@@ -258,7 +260,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == 'GET' and path == '/health':
                 health = self.svc.robot.health()
-                return self._json({**health, 'operator_api': OPERATOR_API_VERSION})
+                return self._json(
+                    {
+                        **health,
+                        'operator_api': OPERATOR_API_VERSION,
+                        'trajectory_bounds_api': 1,
+                        'trajectory_height_bounds_api': 1,
+                    }
+                )
             if method == 'POST' and path == '/operator':
                 return self._json(self.svc.operator.request(owner, body.get('action')))
             if method == 'GET' and path == '/state':
@@ -325,6 +334,10 @@ class Handler(BaseHTTPRequestHandler):
                 observation = {
                     k: body[k] for k in ('frame', 'observation_stamp_s', 'odom_epoch') if k in body
                 }
+                if 'trajectory_bounds' in body:
+                    if not isinstance(body['trajectory_bounds'], dict):
+                        raise ControlError('trajectory_bounds must be an object')
+                    observation['trajectory_bounds'] = body['trajectory_bounds']
                 if 'map_context' in body:
                     if not isinstance(body['map_context'], dict):
                         raise ControlError('map_context must identify a localization session')
@@ -337,6 +350,14 @@ class Handler(BaseHTTPRequestHandler):
                     if type(body['turn_only']) is not bool:
                         raise ControlError('turn_only must be a boolean')
                     observation['turn_only'] = body['turn_only']
+                if 'arrival_mode' in body:
+                    if body['arrival_mode'] not in ('precise', 'transit'):
+                        raise ControlError('arrival_mode must be precise or transit')
+                    observation['arrival_mode'] = body['arrival_mode']
+                if 'queue_successor' in body:
+                    if type(body['queue_successor']) is not bool:
+                        raise ControlError('queue_successor must be a boolean')
+                    observation['queue_successor'] = body['queue_successor']
                 with self.svc.admit_motion(owner):
                     if getattr(self.svc.robot, 'backend', None) == 'ego_planner' and self.svc.teleop.active:
                         if 'map_context' in observation:
@@ -431,6 +452,9 @@ def main() -> None:
         aligned_range=bool(cfg.get('aligned_range', False)),
         max_vel_mps=float(cfg.get('max_vel_mps', 1.0)),
         min_height_m=float(cfg.get('min_height_m', 0.3)),
+        flight_height_reference=cfg.get('flight_height_reference', 'odometry'),
+        takeoff_speed_mps=float(cfg.get('takeoff_speed_mps', 0.3)),
+        takeoff_lead_m=float(cfg.get('takeoff_lead_m', 0.2)),
         yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0)),
     ).start()
     srv = serve(robot, host=host, port=port, token=token, teleop_cfg=cfg.get('teleop') or {})

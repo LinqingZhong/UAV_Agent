@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from uav_agent.exploration import CandidateView, ExplorationMap
 from uav_agent.free_space import FreeSpace
@@ -21,6 +22,7 @@ from uav_agent.robot import (
     SkillError,
     TurnNotSettled,
     UnconfirmedCorridor,
+    WaypointPreview,
 )
 from uav_agent.simulation import DENSE, DOORWAY, ROOM, FixtureModel, RoomRobot, RoomScene
 
@@ -48,6 +50,17 @@ def mission(scene=ROOM, *, budget=28):
 
 
 class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_navigation_control_failure_is_not_a_retryable_waypoint_failure(self):
+        agent, _ = self.agent([{'skill': 'land'}])
+        state = {'airborne': True, 'navigation': {
+            'id': 'goal', 'state': 'failed', 'error': 'height boundary exceeded',
+            'failure_reason': 'trajectory_bounds_violation',
+        }, 'position': [0, 0, 1], 'heading': 0}
+        with patch.object(agent.skills, '_localized', AsyncMock(return_value=state)):
+            with self.assertRaises(RobotUnavailable) as error:
+                await agent.skills.wait_waypoint({'id': 'goal'}, (0, 0, 1), 0)
+        self.assertEqual(error.exception.reason, 'trajectory_bounds_violation')
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -112,6 +125,74 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][1]['seconds'], 3)
         self.assertFalse(robot.airborne)
 
+    async def test_relative_moves_do_not_accumulate_a_changing_px4_height_bias(self):
+        agent, robot = self.agent(
+            [
+                {'skill': 'takeoff', 'height_m': 0.75},
+                {'skill': 'move', 'offset_m': [0, 0, 0.15]},
+                {'skill': 'move', 'offset_m': [0, 0, -0.15]},
+                {'skill': 'move', 'offset_m': [0.35, 0, 0]},
+                {'skill': 'move', 'offset_m': [-0.35, 0, 0]},
+                {'skill': 'land'},
+            ],
+            scene=replace(ROOM, obstacles=()),
+        )
+        read_state, command = robot.state, robot.command
+
+        def reference():
+            return {
+                'source': 'vision',
+                'ready': True,
+                'frame': 'world',
+                'epoch': 1,
+                'ground_z_m': robot.home[2],
+                'height_m': robot.position[2] - robot.home[2],
+            }
+
+        async def biased_state():
+            state = await read_state()
+            x, y, z = state['position']
+            bias = 0.04 + 0.02 * len(robot.routes) if state['armed'] else 0.20
+            return {**state, 'position': [x, y, z + bias], 'height_reference': reference()}
+
+        async def run_command(op, **params):
+            job = await command(op, **params)
+            if op == 'takeoff':
+                job['result']['height_reference'] = reference()
+            return job
+
+        robot.state, robot.command = biased_state, run_command
+        result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(len(robot.routes), 4)
+        for route, height in zip(robot.routes, (0.90, 0.75, 0.75, 0.75)):
+            self.assertAlmostEqual(route['target'][2], height)
+        self.assertFalse(robot.armed)
+
+    async def test_relative_motion_rejects_missing_or_changed_height_reference(self):
+        agent, _ = self.agent([])
+        skills = agent.skills
+        reference = {
+            'source': 'vision',
+            'ready': True,
+            'frame': 'world',
+            'epoch': 1,
+            'ground_z_m': -0.10,
+            'height_m': 0.75,
+        }
+        skills.frame = MissionFrame((0, 0, -0.10), 0, 1)
+        skills.height_reference = reference
+        for changed in (
+            None,
+            {**reference, 'ready': False},
+            {**reference, 'epoch': 2},
+            {**reference, 'frame': 'new_world'},
+        ):
+            with self.subTest(reference=changed), self.assertRaises(RobotUnavailable):
+                skills.navigation_position({'position': [0, 0, 0.80], 'height_reference': changed})
+        skills.height_reference = None
+        self.assertEqual(skills.navigation_position({'position': [0, 0, 0.80]}), (0, 0, 0.80))
+
     async def test_optional_takeoff_clearance_blocks_before_dispatch(self):
         spec = replace(mission(), takeoff_clearance_m=0.30)
         agent, robot = self.agent([{'skill': 'takeoff'}], spec)
@@ -157,6 +238,19 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((4, 0), after[(3, 0)])
         observe(range(4, 6), 2)
         self.assertNotIn((1, 0), frontier.free)
+
+    def test_frontier_view_rejections_distinguish_range_from_unknown_line_of_sight(self):
+        frontier = FrontierMap(free={(0, 0), (5, 0), (20, 0)})
+        rejected = {}
+        options = frontier.observations(
+            (0.1, 0.1, 0.9),
+            0.0,
+            72.0,
+            [{(5, 0): ((6, 0),)}, {(20, 0): ((21, 0),)}],
+            rejected_groups=rejected,
+        )
+        self.assertEqual(options, [])
+        self.assertEqual(rejected, {'line_of_sight_unconfirmed': [1], 'outside_observation_range': [2]})
 
     async def test_frontier_filters_live_map_candidates_before_model_selection(self):
         spec = InstructionMission.parse(
@@ -274,6 +368,29 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any(event['data'].get('map_status') == 'flown_corridor_live_planner' for event in events)
         )
+
+    async def test_explicit_reverse_reuses_recent_verified_corridor_only_without_new_obstacles(self):
+        spec = InstructionMission.parse({'instruction': 'Move forward and reverse'})
+        scene = RoomScene((-0.6, -1.1, 0.0), (1.6, 1.1, 1.4), (), None, map_radius_m=2.5)
+        steps = [{'skill': 'move', 'offset_m': [0.9, 0, 0]}, {'skill': 'move', 'offset_m': [-0.9, 0, 0]}]
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                agent, robot = self.agent(steps, spec=spec, scene=scene)
+                measured_map = robot.local_map
+
+                async def gap_in_reverse_scan():
+                    local = await measured_map()
+                    if robot.routes and robot.routes[0]['state'] == 'arrived':
+                        local['free'] = [point for point in local['free'] if point[0] >= 0.85]
+                        if blocked:
+                            local['occupied'] = [[0.45, 0, 0.95]]
+                    return local
+
+                robot.local_map = gap_in_reverse_scan
+                result = await asyncio.wait_for(agent.run(), 10)
+                self.assertEqual(result['cleanup'], 'grounded')
+                self.assertEqual(result['status'], 'blocked' if blocked else 'completed', result)
+                self.assertEqual(len(robot.routes), 1 if blocked else 2)
 
     async def test_ego_return_submits_home_once_beyond_exploration_leg_without_corridor_history(self):
         spec = InstructionMission.parse(
@@ -419,6 +536,80 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('waypoint_arrived', kinds)
         finally:
             await agent.skills.land()
+
+    async def test_transit_handover_records_actual_passage_and_waits_for_successor(self):
+        spec = InstructionMission.parse({'instruction': 'Follow the frontiers'})
+        scene = RoomScene((-0.6, -1, 0), (2.0, 1, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent([], spec=spec, scene=scene)
+        measured_state = robot.state
+        reads = 0
+        passed = []
+
+        async def state():
+            nonlocal reads
+            if robot.navigation.get('id') == 'next':
+                reads += 1
+                if reads > 1:
+                    robot.position = (1.20, 0, 0.95)
+                    robot.navigation['state'] = 'arrived'
+            return await measured_state()
+
+        async def goal(position, yaw, *, arrival_mode):
+            self.assertEqual(arrival_mode, 'transit')
+            robot.position = (0.4, 0, 0.95)
+            robot.navigation = {'id': 'first', 'state': 'executing'}
+            return {'id': 'first', 'arrival_mode': arrival_mode}
+
+        async def validate(candidate, earlier):
+            return WaypointPreview(candidate.offset, 0, 'ready', None, robot.position), {'epoch': 1}
+
+        async def queue(preview, context, expected_goal_id):
+            self.assertEqual(expected_goal_id, 'first')
+            robot.position = (0.51, 0, 0.95)
+            robot.navigation = {'id': 'next', 'state': 'executing', 'previous_goal_id': 'first'}
+            return {'id': 'next', 'arrival_mode': 'transit'}
+
+        async def lookahead(waypoint, state):
+            return (Waypoint('frontier_b', (1.30, 0, 0.95)), {}) if waypoint.id == 'frontier_a' else None
+
+        robot.state, robot.goal, robot.queue_transit_goal = state, goal, queue
+        agent.skills.validate_transit_successor = validate
+        await agent.skills.initialize()
+        try:
+            await agent.skills.takeoff()
+            agent.deadline = asyncio.get_running_loop().time() + 5
+            await agent._navigate_waypoint(
+                agent.inbox.current, Waypoint('frontier_a', (0.65, 0, 0.95)),
+                transit=True, lookahead=lookahead, on_handover=lambda _, s: passed.append(s['position']),
+            )
+            self.assertEqual(passed, [[0.51, 0, 0.95]])
+            self.assertEqual(agent.last_state['position'], [1.20, 0, 0.95])
+            self.assertEqual(agent._return_route[-1], (1.20, 0, 0.95))
+            events = self.memory.context('SIM', 20)['recent']
+            self.assertEqual([e['data']['waypoint'] for e in events if e['event'] == 'waypoint_passed'], ['frontier_a'])
+            self.assertEqual([e['data']['waypoint'] for e in events if e['event'] == 'waypoint_arrived'], ['frontier_b'])
+        finally:
+            await agent.skills.land()
+
+    async def test_continuous_transit_candidates_leave_tracking_margin_at_the_task_boundary(self):
+        scene = RoomScene((-0.6, -1, 0), (3.4, 1, 1.4), (), None, map_radius_m=2.5)
+        spec = InstructionMission.parse({
+            'instruction': 'Follow the frontiers',
+            'bounds': {'min_m': [-0.4, -0.6, 0], 'max_m': [2.6, 0.6, 1.4]},
+            'exploration': {'strategy': 'frontier'},
+        })
+        robot = RoomRobot(spec, scene=scene)
+        robot.position = (1.95, 0, 0.95)
+        frame = MissionFrame((0, 0, 0), 0, 1)
+        local_map, state = await robot.local_map(), await robot.state()
+        plain, inset = {}, {}
+        for trace, margin in ((plain, 0.0), (inset, 0.20)):
+            ExplorationMap(spec).candidates(
+                frame, state, local_map, continuous=True, trace=trace, endpoint_margin_m=margin
+            )
+        self.assertTrue(any(x == 2.6 and y == 0 for x, y, _ in plain['grid']))
+        self.assertTrue(any(abs(x - 2.4) < 1e-8 and y == 0 for x, y, _ in inset['grid']))
+        self.assertFalse(any(x == 2.6 and y == 0 for x, y, _ in inset['grid']))
 
     async def test_photo_approach_uses_the_subject_bearing_before_saving(self):
         spec = InstructionMission.parse(
@@ -1267,6 +1458,30 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExplorationMemoryTests(unittest.TestCase):
+    def test_photo_approach_leaves_tracking_margin_inside_a_hard_boundary(self):
+        spec = InstructionMission.parse(
+            {
+                'instruction': 'Photograph the red tree',
+                'bounds': {'min_m': [-0.4, -0.6, 0], 'max_m': [2, 0.6, 1.4]},
+            }
+        )
+        frame = MissionFrame((0.0, 0.0, 0.0), 0.0, 1)
+        exploration = ExplorationMap(spec)
+        self.assertTrue(spec.contains((1.98, 0, 0.9)))
+        self.assertFalse(exploration.contains_view((1.98, 0, 0.9)))
+        self.assertTrue(exploration.contains_view((1.89, 0, 0.9)))
+        view = exploration.subject_view(
+            frame,
+            {'position': (1.4, 0, 0.9), 'odom_frame': 'world'},
+            {'status': 'ready', 'frame_id': 'world', 'occupied': []},
+            0.0,
+            retreat=False,
+            waypoint_id='closer_photo',
+            height_m=0.9,
+        )
+        self.assertIsNotNone(view)
+        self.assertLessEqual(view.waypoint.offset[0], 1.9)
+
     def test_waypoint_trace_reports_the_actual_shortlist_and_filtered_cells(self):
         spec = mission(DENSE)
         explored = ExplorationMap(spec, visited={(0, 0)})

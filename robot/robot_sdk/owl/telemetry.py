@@ -24,6 +24,7 @@ import math
 import threading
 import time
 from collections import deque
+from statistics import median
 from typing import Any, Dict, Optional
 
 from . import topics
@@ -51,6 +52,7 @@ class Telemetry:
         self._odom_epoch = 0
         self._vision_yaw: Optional[float] = None  # FAST-LIO heading (same world frame as odom)
         self._vision_t = 0.0
+        self._vision_heights: deque = deque(maxlen=32)
         self._mode, self._armed = 'UNKNOWN', False
         self._battery: Dict[str, float] = {}
         self._rc_t = 0.0
@@ -187,6 +189,11 @@ class Telemetry:
     def _cb_vision(self, msg) -> None:
         q = msg.pose.orientation
         yaw = topics.yaw_from_quaternion(q.x, q.y, q.z, q.w)
+        header = getattr(msg, 'header', None)
+        stamp = getattr(header, 'stamp', None)
+        stamp_s = stamp.to_sec() if stamp is not None else None
+        frame = getattr(header, 'frame_id', '').lstrip('/')
+        z = getattr(getattr(msg.pose, 'position', None), 'z', None)
         with self._lock:
             prev, now = self._vision_yaw, time.time()
             if (
@@ -197,6 +204,12 @@ class Telemetry:
                 self._last_jump_t = now
             self._vision_yaw = yaw
             self._vision_t = now
+            if frame and stamp_s and math.isfinite(stamp_s) and z is not None and math.isfinite(z):
+                epoch = self._odom_epoch
+                if self._vision_heights and self._vision_heights[-1][:2] != (frame, epoch):
+                    self._vision_heights.clear()
+                if not self._vision_heights or stamp_s > self._vision_heights[-1][2]:
+                    self._vision_heights.append((frame, epoch, stamp_s, now, float(z)))
             if self._odom_history and 0 <= now - self._odom_t <= 0.035:
                 header_stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
                 sample = self._odom_history[-1]
@@ -300,6 +313,20 @@ class Telemetry:
                     odom_epoch=odom['epoch'] if odom else None,
                     odom_frame=odom['frame'] if odom else None,
                 )
+            height = None
+            if odom is not None and odom['stamp_s'] and self._vision_heights:
+                frame, epoch, stamp, received, z = self._vision_heights[-1]
+                if (
+                    (frame, epoch) == (odom['frame'], odom['epoch'])
+                    and 0.0 <= time.time() - received < self._stale_s
+                    and abs(stamp - odom['stamp_s']) <= 0.25
+                ):
+                    recent = [(ts, v) for _, _, ts, _, v in self._vision_heights if stamp - ts <= 0.6]
+                    values = [v for _, v in recent]
+                    ground = median(values) if len(values) >= 4 and max(values) - min(values) <= 0.035 else None
+                    earlier = next(((ts, v) for ts, v in recent if 0.2 <= stamp - ts <= 0.4), None)
+                    vz = (z - earlier[1]) / (stamp - earlier[0]) if earlier is not None else None
+                    height = dict(z=z, stamp_s=stamp, frame=frame, epoch=epoch, stable_z=ground, vz_mps=vz)
         now = time.time()
         age = now - odom_t if odom_t else float('inf')
         odom_fresh = odom is not None and age < self._stale_s
@@ -333,6 +360,7 @@ class Telemetry:
             'vision_yaw': vision_yaw,
             'vision_yaw_deg': None if vision_yaw is None else math.degrees(vision_yaw),
             'vision_fresh': vision_fresh,
+            'vision_height': height,
             'heading': heading,
             'heading_deg': math.degrees(heading),
             'armed': armed,

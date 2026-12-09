@@ -1,0 +1,110 @@
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -44,6 +44,7 @@
+ #include <ros/ros.h>
+ #include <Eigen/Core>
+ #include "IMU_Processing.hpp"
++#include "fast_lio_external_odometry.hpp"
+ #include <nav_msgs/Odometry.h>
+ #include <nav_msgs/Path.h>
+ #include <visualization_msgs/Marker.h>
+@@ -70,6 +71,7 @@
+ double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot4[MAXN], s_plot5[MAXN], s_plot6[MAXN], s_plot7[MAXN], s_plot8[MAXN], s_plot9[MAXN], s_plot10[MAXN], s_plot11[MAXN];
+ double match_time = 0, solve_time = 0, solve_const_H_time = 0;
+ int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
++bool publish_odometry_en = false;
+ bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
+ /**************************/
+ 
+@@ -586,35 +588,32 @@
+ 
+ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
+ {
++    if (Measures.imu.empty() || !state_point.pos.allFinite() || !state_point.vel.allFinite())
++        return;
++    const auto estimate = owl_odometry::convert(state_point.rot.toRotationMatrix(), state_point.vel,
++                                                kf.get_P(), gyr_cov);
++    const auto &imu = Measures.imu.back()->angular_velocity;
++    const Eigen::Vector3d angular = Eigen::Vector3d(imu.x, imu.y, imu.z) - state_point.bg;
++    if (!estimate.body_velocity.allFinite() || !estimate.pose_covariance.allFinite()
++        || !estimate.twist_covariance.allFinite() || !angular.allFinite())
++        return;
+     odomAftMapped.header.frame_id = frame_id_str;
+     odomAftMapped.child_frame_id = "base_link";
+-    odomAftMapped.header.stamp = ros::Time().fromSec(lidar_end_time);// ros::Time().fromSec(lidar_end_time);
++    odomAftMapped.header.stamp = ros::Time().fromSec(lidar_end_time);
+     set_posestamp(odomAftMapped.pose);
++    odomAftMapped.twist.twist.linear.x = estimate.body_velocity.x();
++    odomAftMapped.twist.twist.linear.y = estimate.body_velocity.y();
++    odomAftMapped.twist.twist.linear.z = estimate.body_velocity.z();
++    odomAftMapped.twist.twist.angular.x = angular.x();
++    odomAftMapped.twist.twist.angular.y = angular.y();
++    odomAftMapped.twist.twist.angular.z = angular.z();
++    for (int row = 0; row < 6; ++row)
++        for (int col = 0; col < 6; ++col)
++        {
++            odomAftMapped.pose.covariance[row * 6 + col] = estimate.pose_covariance(row, col);
++            odomAftMapped.twist.covariance[row * 6 + col] = estimate.twist_covariance(row, col);
++        }
+     pubOdomAftMapped.publish(odomAftMapped);
+-    auto P = kf.get_P();
+-    for (int i = 0; i < 6; i ++)
+-    {
+-        int k = i < 3 ? i + 3 : i - 3;
+-        odomAftMapped.pose.covariance[i*6 + 0] = P(k, 3);
+-        odomAftMapped.pose.covariance[i*6 + 1] = P(k, 4);
+-        odomAftMapped.pose.covariance[i*6 + 2] = P(k, 5);
+-        odomAftMapped.pose.covariance[i*6 + 3] = P(k, 0);
+-        odomAftMapped.pose.covariance[i*6 + 4] = P(k, 1);
+-        odomAftMapped.pose.covariance[i*6 + 5] = P(k, 2);
+-    }
+-
+-    static tf::TransformBroadcaster br;
+-    tf::Transform                   transform;
+-    tf::Quaternion                  q;
+-    transform.setOrigin(tf::Vector3(odomAftMapped.pose.pose.position.x, \
+-                                    odomAftMapped.pose.pose.position.y, \
+-                                    odomAftMapped.pose.pose.position.z));
+-    q.setW(odomAftMapped.pose.pose.orientation.w);
+-    q.setX(odomAftMapped.pose.pose.orientation.x);
+-    q.setY(odomAftMapped.pose.pose.orientation.y);
+-    q.setZ(odomAftMapped.pose.pose.orientation.z);
+-    transform.setRotation( q );
+-    br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, frame_id_str, "base_link" ) );
+ }
+ 
+ void publish_pose(const ros::Publisher & pubPoseAftMapped)
+@@ -768,6 +767,7 @@
+ 
+     nh.param<string>("publish/frame_id",frame_id_str,"world");
+     nh.param<bool>("publish/path_en",path_en, true);
++    nh.param<bool>("publish/odometry_en",publish_odometry_en, false);
+     nh.param<bool>("publish/scan_publish_en",scan_pub_en, true);
+     nh.param<bool>("publish/dense_publish_en",dense_pub_en, true);
+     nh.param<bool>("publish/scan_bodyframe_pub_en",scan_body_pub_en, true);
+@@ -978,7 +978,8 @@
+             double t_update_end = omp_get_wtime();
+ 
+             /******* Publish odometry *******/
+-            //publish_odometry(pubOdomAftMapped);
++            if (publish_odometry_en)
++                publish_odometry(pubOdomAftMapped);
+             publish_pose(pubPoseAftMapped);
+ 
+             /*** add the feature points to map kdtree ***/
+--- a/launch/mapping_mid360.launch
++++ b/launch/mapping_mid360.launch
+@@ -2,10 +2,12 @@
+ <!-- Launch file for Livox MID360 LiDAR -->
+ 
+ 	<arg name="rviz" default="false" />
++    <arg name="external_odometry" default="false" />
++    <param name="publish/odometry_en" value="$(arg external_odometry)" />
+ 
+ 	<rosparam command="load" file="$(find fast_lio)/config/mid360.yaml" />
+ 
+-        <remap from="/Odometry" to="/mavros/odometry/in" />
++        <remap from="/Odometry" to="$(eval '/fast_lio/odometry' if arg('external_odometry') else '/mavros/odometry/in')" />
+         <remap from="/LidarPose" to="/mavros/vision_pose/pose" />
+         <remap from="/cloud_registered" to="/ego_planner_node/grid_map/cloud" />
+ grid_map/cloud

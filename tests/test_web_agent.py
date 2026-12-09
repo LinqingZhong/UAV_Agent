@@ -15,9 +15,12 @@ from robot_sdk.agent_console import AgentConsole, Clarification, resolve_instruc
 from robot_sdk.agent_history import AgentHistory
 from robot_sdk.client import RobotClient, RobotClientError
 from robot_sdk.fleet import ConsoleServer, Device
-from robot_sdk.owl import ControlError
+from robot_sdk.owl import ControlError, SafetyError
 from robot_sdk.server import Handler, Service
 
+from uav_agent.cli import _run_owned_flights
+from uav_agent.memory import MissionMemory
+from uav_agent.robot import SdkRobot
 from uav_agent.web_mission import WebProfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,6 +163,34 @@ class FlightConsoleTest(unittest.TestCase):
         camera.start()
         self.addCleanup(camera.stop)
         self.session = self.request('/api/agent/sessions', {'devices': ['OWL-01', 'OWL-02']})
+
+    def test_cli_holds_sdk_ownership_and_recovers_when_execution_raises(self):
+        link = self.fleet.devices['OWL-01'].link
+        robot = SdkRobot('127.0.0.1', link.port, link.token)
+        agent = SimpleNamespace(
+            mission=SimpleNamespace(lower=None),
+            skills=SimpleNamespace(robot=robot, profile=self.console.profiles['OWL-01'].profile),
+        )
+
+        async def fail_after_takeoff(*_):
+            self.assertIsNotNone(robot.client.agent_run)
+            self.assertEqual(self.sdk.operator.owner, robot.client.agent_run)
+            with self.assertRaisesRegex(SafetyError, 'motion is reserved'):
+                self.sdk.operator.authorize(None)
+            self.aircraft.airborne = True
+            raise RuntimeError('simulated task failure')
+
+        memory = MissionMemory(self.root / 'cli')
+        self.addCleanup(memory.close)
+        with (
+            patch('uav_agent.cli._run_with_watch', side_effect=fail_after_takeoff),
+            self.assertRaisesRegex(RuntimeError, 'simulated task failure'),
+        ):
+            asyncio.run(_run_owned_flights({'OWL-01': agent}, None, None, memory))
+        self.assertIn('land_smooth', self.aircraft.commands)
+        self.assertFalse(self.aircraft.airborne)
+        self.assertIsNone(self.sdk.operator.owner)
+        self.assertIsNone(robot.client.agent_run)
 
     def server(self, server):
         thread = threading.Thread(target=server.serve_forever, daemon=True)

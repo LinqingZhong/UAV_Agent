@@ -7,12 +7,14 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from .map_skills import MapSkills
 from .mission import InstructionMission, SearchMission, point3
 from .models import Detection
-from .robot import Observation, SkillError
+from .robot import Observation, RobotProfile, RobotSkills, SkillError
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,16 @@ def sample_mission() -> SearchMission:
     )
 
 
+def simulation_skills(robot: RoomRobot, device: str, output: Path) -> RobotSkills:
+    profile = RobotProfile(
+        device, frozenset({'waypoint', 'camera', 'flight', 'map3d'}), frozenset({'room_sim'})
+    )
+    maps = (
+        MapSkills(robot, device, output / 'maps') if isinstance(robot.mission, InstructionMission) else None
+    )
+    return RobotSkills(robot, profile, robot.mission, maps=maps)
+
+
 class RoomRobot:
     """In-process System 0 double with obstacles, waypoint execution and a camera fixture."""
 
@@ -144,6 +156,12 @@ class RoomRobot:
         self.history = [self.position]
         self.routes: list[dict] = []
         self.visible_captures = 0
+        self.localization_session = uuid.uuid4().hex
+        self._surveying = False
+        self._survey_stamp = 0.0
+
+    def configure_mission(self, mission: InstructionMission) -> None:
+        self.mission = mission
 
     async def state(self) -> dict:
         return {
@@ -158,6 +176,7 @@ class RoomRobot:
             'backend': 'room_sim',
             'odom_epoch': 1,
             'odom_frame': 'world',
+            'localization_session': self.localization_session,
             'odom_stamp_s': time.time(),
             'planner': {'ready': True},
             'navigation': self.navigation.copy(),
@@ -333,19 +352,73 @@ class RoomRobot:
                         continue
                     for k in range(round(obstacle.height * 10) + 1):
                         occupied.append([i / 10, j / 10, k / 10])
+        if self._surveying:
+            occupied.extend(self._survey_walls(radius))
         local = {'status': 'ready', 'frame_id': 'world', 'occupied': occupied}
         if isinstance(self.mission, InstructionMission) and self.mission.require_observed_free:
             voxel = 0.20
             local.update(
-                free=self._visible_free_voxels(radius, voxel), free_status='ready', free_voxel_m=voxel
+                free=self._visible_free_voxels(radius, voxel),
+                free_status='ready',
+                free_voxel_m=voxel,
+                free_stamp_s=time.time(),
             )
         return local
+
+    def _survey_walls(self, radius):
+        voxel = 0.2
+        lo = [math.ceil((v + origin) / voxel - 0.5) for v, origin in zip(self.scene.lower, self.home)]
+        hi = [math.floor((v + origin) / voxel - 0.5) for v, origin in zip(self.scene.upper, self.home)]
+        border = [(x, y) for x in range(lo[0] - 1, hi[0] + 2) for y in (lo[1] - 1, hi[1] + 1)] + [
+            (x, y) for y in range(lo[1], hi[1] + 1) for x in (lo[0] - 1, hi[0] + 1)
+        ]
+        walls = []
+        for x, y in border:
+            px, py = (x + 0.5) * voxel, (y + 0.5) * voxel
+            if math.hypot(px - self.position[0], py - self.position[1]) <= radius:
+                walls.extend([px, py, (z + 0.5) * voxel] for z in range(lo[2], hi[2] + 1))
+        return walls
+
+    async def survey_scan(self) -> dict:
+        self._surveying = True
+        radius = min(3.0, self.scene.map_radius_m)
+        occupied = (await self.local_map())['occupied']
+        px, py, _ = self.position
+        floor_z = self.home[2] + self.scene.lower[2]
+        floor = [
+            [x / 10, y / 10, floor_z]
+            for x in range(math.floor(10 * (px - radius)), math.ceil(10 * (px + radius)))
+            for y in range(math.floor(10 * (py - radius)), math.ceil(10 * (py + radius)))
+            if math.hypot(x / 10 - px, y / 10 - py) <= radius and self._in_scene((x / 10, y / 10, floor_z))
+        ]
+        points = [
+            point
+            for point in (*occupied, *floor)
+            if math.dist(self.position, point) <= radius
+            and not any(
+                obstacle.intersects(self.position, point, 0) and not obstacle.overlaps(*point, 0.001)
+                for obstacle in self.OBSTACLES
+            )
+        ]
+        self._survey_stamp = max(time.monotonic(), self._survey_stamp + 1e-6)
+        return dict(
+            status='ready',
+            stamp_s=self._survey_stamp,
+            context=dict(session=self.localization_session, frame='world', epoch=1),
+            origin=self.position,
+            position=self.position,
+            heading=self.heading,
+            points=points[:: max(1, math.ceil(len(points) / 8192))],
+        )
 
     def _visible_free_voxels(self, radius: float, voxel: float) -> list[list[float]]:
         origin = self.position
         indices = [
-            range(math.floor((value - radius) / voxel), math.ceil((value + radius) / voxel))
-            for value in origin[:2]
+            range(
+                math.floor(max(value - radius, home + lower) / voxel),
+                math.ceil(min(value + radius, home + upper) / voxel),
+            )
+            for value, home, lower, upper in zip(origin[:2], self.home, self.scene.lower, self.scene.upper)
         ]
         bottom = math.floor(self.home[2] / voxel)
         top = math.ceil((self.home[2] + self.scene.upper[2]) / voxel)
@@ -431,6 +504,14 @@ class RoomRobot:
 
 class FixtureModel:
     """Deterministic test oracle for the synthetic room's bottle, never used for live missions."""
+
+    async def compile_instruction(self, instruction: str) -> dict:
+        from .instructions import map_area_action
+
+        action = map_area_action(instruction.strip().rstrip('。.!！?？').rstrip())
+        if action is None:
+            raise ValueError('instruction simulation requires --edge-model except for map_area')
+        return {'steps': [action]}
 
     async def select(self, target: str, choices: list[dict], context: dict) -> str:
         return choices[0]['id']

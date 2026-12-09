@@ -16,8 +16,7 @@ from .instruction_agent import InstructionAgent
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox
 from .models import InternVL
-from .robot import RobotProfile, RobotSkills
-from .simulation import SCENES, RoomRobot
+from .simulation import SCENES, FixtureModel, RoomRobot, simulation_skills
 
 PAGE = Path(__file__).with_name('simulation_viewer.html')
 ACTIVE_EVENTS = {
@@ -185,7 +184,7 @@ async def run_viewer(args: argparse.Namespace) -> None:
             else None
         ),
     }
-    model = InternVL(args.edge_model, args.device)
+    model = InternVL(args.edge_model, args.device) if args.edge_model else FixtureModel()
     start_event = asyncio.Event()
     viewer = Viewer(args.port, start_event)
     try:
@@ -197,11 +196,8 @@ async def run_viewer(args: argparse.Namespace) -> None:
             stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
             memory = MissionMemory(args.output / stamp)
             room = RoomRobot(mission, scene=scene, step_s=args.step_s)
-            profile = RobotProfile(
-                'SIM-01', frozenset({'camera', 'map3d', 'waypoint', 'flight'}), frozenset({'room_sim'})
-            )
             agent = InstructionAgent(
-                RobotSkills(room, profile, mission),
+                simulation_skills(room, 'SIM-01', memory.directory),
                 model,
                 PlanInbox(Assignment(1, 'execute')),
                 memory,
@@ -247,7 +243,7 @@ async def run_viewer(args: argparse.Namespace) -> None:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='View an autonomous indoor simulation in the local browser')
-    parser.add_argument('--edge-model', required=True)
+    parser.add_argument('--edge-model', help='local model path; optional for map_area simulation')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--port', type=int, default=8784)
     parser.add_argument('--scene', choices=SCENES, default='dense')

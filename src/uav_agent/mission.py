@@ -40,14 +40,25 @@ class Waypoint:
         )
 
 
+def parse_bounds(bounds: dict, *, inherited_z: tuple[float, float] | None = None) -> tuple:
+    if not isinstance(bounds, dict) or not {'min_m', 'max_m'} <= bounds.keys():
+        raise ValueError('bounds must contain min_m and max_m')
+    low, high = bounds['min_m'], bounds['max_m']
+    if all(isinstance(vector, (list, tuple)) and len(vector) == 2 for vector in (low, high)):
+        if inherited_z is None:
+            raise ValueError('horizontal mapping bounds require altitude bounds in the mission profile')
+        low, high = (*low, inherited_z[0]), (*high, inherited_z[1])
+    lower, upper = point3(low, 'bounds.min_m'), point3(high, 'bounds.max_m')
+    if any(a >= b for a, b in zip(lower, upper)):
+        raise ValueError('each bound must have min < max')
+    return lower, upper
+
+
 def mission_limits(raw: dict, *, optional_bounds: bool = False) -> tuple:
     bounds = raw.get('bounds') if optional_bounds else raw['bounds']
     lower = upper = None
     if bounds is not None:
-        lower = point3(bounds['min_m'], 'bounds.min_m')
-        upper = point3(bounds['max_m'], 'bounds.max_m')
-        if any(a >= b for a, b in zip(lower, upper)):
-            raise ValueError('each bound must have min < max')
+        lower, upper = parse_bounds(bounds)
     elif not optional_bounds:
         raise ValueError('named-waypoint missions require bounds')
     height = number(raw.get('takeoff_height_m', 0.95), 'takeoff_height_m')
@@ -101,6 +112,7 @@ class InstructionMission:
     photo_max_distance_m: float = 3.0
     exploration_strategy: str = 'heuristic'
     takeoff_clearance_m: float | None = None
+    continuous_transit: bool | None = None
 
     @classmethod
     def parse(cls, raw: dict) -> InstructionMission:
@@ -111,6 +123,9 @@ class InstructionMission:
         strategy = exploration.get('strategy', 'heuristic')
         if strategy not in ('heuristic', 'frontier'):
             raise ValueError('exploration.strategy must be heuristic or frontier')
+        continuous_transit = exploration.get('continuous_transit')
+        if continuous_transit is not None and type(continuous_transit) is not bool:
+            raise ValueError('exploration.continuous_transit must be a boolean')
         reserve_time = number(raw.get('return_time_reserve_s', 0), 'return_time_reserve_s')
         takeoff_clearance = raw.get('takeoff_clearance_m')
         if takeoff_clearance is not None:
@@ -159,6 +174,7 @@ class InstructionMission:
             photo_maximum,
             strategy,
             takeoff_clearance,
+            continuous_transit,
         )
 
     @property

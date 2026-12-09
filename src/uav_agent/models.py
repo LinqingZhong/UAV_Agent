@@ -312,6 +312,7 @@ class InternVL:
             explicit_search_object,
             instruction_clauses,
             map_action,
+            map_area_action,
             motion_arguments,
             object_text_requirement,
             photography_subject,
@@ -350,7 +351,19 @@ class InternVL:
         )
         steps = []
         with self._lock:
+            if mapping := map_area_action(instruction.strip().rstrip('。.!！?？').rstrip()):
+                return {'steps': [mapping]}
             for clause in instruction_clauses(instruction):
+                if mapping := map_area_action(clause):
+                    steps.append(mapping)
+                    continue
+                if clause.removeprefix('请').strip() in (
+                    '持续探索当前区域',
+                    '持续探索直到当前区域探索完成',
+                    '持续探索直到当前区域全部探索完',
+                ):
+                    steps.append({'skill': 'continuous_survey'})
+                    continue
                 mapping = map_action(clause)
                 if mapping is not None:
                     steps.append(mapping)

@@ -264,6 +264,7 @@ class Capture:
         self.stamp = 0.0
         self.count = 0
         self.points = {}
+        self.point_spacing = POINT_M
         self.free = set()
         self.stop_reason = None
         self.message = None
@@ -271,7 +272,7 @@ class Capture:
     def ingest(self, scan):
         if self.stop_reason or scan.stamp <= self.stamp:
             return
-        returns = cell_keys(scan.points, POINT_M)
+        returns = cell_keys(scan.points, self.point_spacing)
         unique, indices = np.unique(returns, axis=0, return_index=True)
         new = {
             tuple(key): tuple(scan.points[i])
@@ -282,13 +283,25 @@ class Capture:
             scan.origin, scan.points[::2], voxel_m=CELL_M, max_range_m=8.0, max_voxels=20000
         )
         new_free = set(map(tuple, cell_keys(np.asarray(free).reshape(-1, 3)))) - self.free
-        if len(self.points) + len(new) > POINT_LIMIT or len(self.free) + len(new_free) > CELL_LIMIT:
+        if len(self.free) + len(new_free) > CELL_LIMIT:
+            self.stop_reason = '地图达到容量上限，可保存已采集部分'
+            return
+        if len(self.points) + len(new) > POINT_LIMIT and self.point_spacing != CELL_M:
+            # Shed dense samples before giving up coverage. Keep a real return in every occupied map cell.
+            points = np.asarray([*self.points.values(), *new.values()])
+            cells = cell_keys(points, CELL_M)
+            _, representatives = np.unique(cells, axis=0, return_index=True)
+            if len(representatives) <= POINT_LIMIT:
+                self.points = {tuple(cells[i]): tuple(points[i]) for i in representatives}
+                self.point_spacing = CELL_M
+                new = {}
+        if len(self.points) + len(new) > POINT_LIMIT:
             self.stop_reason = '地图达到容量上限，可保存已采集部分'
             return
         self.context = scan.context
         self.stamp = scan.stamp
         self.count += 1
-        self.message = None
+        self.message = '已合并密集采样，保留全部已观测体素' if self.point_spacing == CELL_M else None
         self.points.update(new)
         self.free.update(new_free)
 

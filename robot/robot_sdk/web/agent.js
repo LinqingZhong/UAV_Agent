@@ -19,6 +19,9 @@ const eventNames = {
   mission_started: '任务开始', instruction_planned: '使用已生成的计划',
   instruction_step: '技能结果', takeoff_started: '下发起飞', takeoff_completed: '起飞完成',
   waypoint_submitted: '下发航点', waypoint_arrived: '到达航点', view_selected: '选择视点',
+  map_area_planned: '建图范围',
+  frontier_exploration_finished: '连续探索结束',
+  frontier_waypoints_blocked: '前沿航点筛选详情',
   observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
   mission_blocked: '任务受阻', assignment_superseded: '撤销任务分配',
   mission_finished: '任务收尾', cleanup_failed: '收尾状态未确认',
@@ -27,8 +30,16 @@ const eventNames = {
 };
 const skillNames = {
   takeoff: '起飞', land: '降落', wait: '悬停等待', move: '移动或转向', find: '寻找目标',
-  photograph_object: '拍照', inspect: '查看画面', survey: '巡检', return_home: '返航',
+  photograph_object: '拍照', inspect: '查看画面', survey: '巡检', continuous_survey: '连续探索', return_home: '返航',
   status: '读取状态', load_map: '加载地图', start_mapping: '开始建图', save_map: '保存地图',
+  map_area: '自主建图',
+};
+const frontierEndReasons = {
+  frontiers_exhausted: '可达前沿已耗尽', frontiers_blocked: '仍有受阻前沿',
+  return_battery_reserve_reached: '达到返航电量阈值', battery_below_motion_minimum: '电量低于移动下限',
+  battery_unavailable: '电量遥测不可用', localization_unavailable: '定位不可用',
+  exploration_map_unavailable: '实时地图不可用', mapping_capture_stopped: '地图采集停止',
+  planner_unavailable: '避障规划不可用',
 };
 
 function element(tag, className, content) {
@@ -201,6 +212,15 @@ function appendEvent(run, turn, event) {
   const summary = element('summary');
   let name = eventNames[event.event] || event.event;
   if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
+  if (event.event === 'frontier_exploration_finished') {
+    const { reason, remaining_unknown_cells: unknown, remaining_frontier_unknown_cells: frontierUnknown,
+      coverage_complete: complete } = event.data;
+    name = frontierEndReasons[reason] || name;
+    if (!complete) name += ' · 覆盖未完成';
+    if (Number.isInteger(frontierUnknown)) {
+      name += ` · 剩余前沿 ${event.data.remaining_frontier_groups} 组 · 前沿相邻未知格 ${frontierUnknown}`;
+    } else if (Number.isInteger(unknown)) name += ` · 剩余未知格 ${unknown}`;
+  }
   summary.append(
     element('span', 'agent-event-title', name),
     element('span', 'muted', event.device + ' · ' + new Date(event.timestamp * 1000).toLocaleTimeString()),

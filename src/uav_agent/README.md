@@ -32,6 +32,13 @@ Add `--scene doorway --map-limited` to the simulation or viewer command to test 
 python -m uav_agent.simulation_viewer --edge-model D:\models\InternVL3_5-1B-HF
 ```
 
+Both entry points can run `map_area` with the deterministic LiDAR fixture. Read the saved `.uavmap` under `maps/` in the reported run directory. An incomplete survey can still save a readable partial map.
+
+```powershell
+python -m uav_agent simulate --instruction '全局建图，保存为 corridor'
+python -m uav_agent.simulation_viewer --scene room --instruction '全局建图，保存为 corridor'
+```
+
 For the optional WRP coordinator, keep this SSH tunnel open in another shell.
 
 ```powershell
@@ -136,7 +143,9 @@ The [photo mission example](../../examples/harness_photo_mission.json) searches 
 
 Near a viewpoint, the harness can capture and analyze a frame while the current waypoint is finishing. It reuses the result only when the measured position and heading at arrival still match. A photography waypoint can hold at a stable measured pose near the requested point and record `view_pose_ready`. General EGO waypoint arrival still uses the SDK's arrival criteria. At a previously photographed viewpoint it can check a nearby, recent frame for the next subject before rotating. Final photos come from a current observation. A profile with `gimbal` can adjust pitch when the framing box touches the top or bottom of the image.
 
-In `robots[]`, `min_battery` sets the minimum charge for harness movement and `return_battery_threshold` sets the absolute charge at which autonomous exploration yields to the return-home step. Both default to `0.20` (20%), and the return threshold must be at least the movement minimum. The SDK applies its own `min_takeoff_battery` and `min_flight_battery` checks from the robot JSON. With all thresholds equal, a drop below the movement minimum can prevent dispatching another return leg. An older `return_battery_reserve` value is added to `min_battery` when the absolute threshold is omitted.
+In `robots[]`, `min_battery` defaults to 20%. `return_battery_threshold` defaults to 10 percentage points above `min_battery`, capped at 100%, and must exceed it. The existing `return_battery_reserve` setting supplies the offset when the absolute threshold is omitted. The aircraft SDK also enforces its configured `min_takeoff_battery` and `min_flight_battery`. Set the return threshold above the SDK flight minimum if that minimum is customized. If charge drops below the movement minimum before returning, the task records that failure and proceeds to landing.
+
+CLI flight runs acquire exclusive SDK control, as do Web runs. Cleanup releases ownership after the SDK confirms landing and disarm. If a disconnected CLI run leaves ownership unverified, its events include a run ID. After reconnecting, run `python -m uav_agent run --config <single-device-profile> --recover-ownership <run-id>` to finish recovery under that ID.
 
 An instruction such as “Find a red tree, then fly close to it, then hover for 3 seconds and land” binds the approach to the red tree and only proceeds to hover after the range check passes. The same range check applies to approach photos. `mission.photo_max_distance_m` defaults to `3.0`, and the estimated upper distance must be within that cap. Use `mission.photo_distance_m` to require a specific interval. The `visual_estimate` source combines measured movement toward the subject with the change in its apparent size. The result records the estimate and its interval. `robots[].camera_horizontal_fov_deg` defaults to `72` and can be set to the camera's calibrated field of view. The `aligned_depth` source uses timestamp-matched depth from the robot and continues to be selected by configurations that specify `mission.photo_distance_m` alone. On OWL, set `aligned_range: true` with `camera: gimbal` in the SDK for that mode. `exploration.clearance_m` controls clearance when checking straight waypoint segments. EGO plans the flown trajectory with its own obstacle settings.
 

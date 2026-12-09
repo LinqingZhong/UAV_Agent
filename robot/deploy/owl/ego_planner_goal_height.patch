@@ -1,0 +1,29 @@
+diff --git a/src/planner/plan_manage/src/ego_replan_fsm.cpp b/src/planner/plan_manage/src/ego_replan_fsm.cpp
+--- a/src/planner/plan_manage/src/ego_replan_fsm.cpp
++++ b/src/planner/plan_manage/src/ego_replan_fsm.cpp
+@@ -2,4 +2,5 @@
+ #include <plan_manage/ego_replan_fsm.h>
++#include <cmath>
+ 
+ namespace ego_planner
+ {
+@@ -603,12 +604,16 @@ namespace ego_planner
+ 
+   void EGOReplanFSM::waypointCallback(const geometry_msgs::PoseStampedPtr &msg)
+   {
+-    if (msg->pose.position.z < -0.1)
++    static const bool respect_goal_height = ros::NodeHandle("~").param("fsm/respect_goal_height", false);
++    const auto &position = msg->pose.position;
++    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)
++        || (!respect_goal_height && position.z < -0.1))
+       return;
+ 
+-    ROS_INFO("Triggered! goal: %f, %f, %f", msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
++    ROS_INFO("Triggered! goal: %f, %f, %f", position.x, position.y, position.z);
+ 
+-    Eigen::Vector3d end_wp(msg->pose.position.x, msg->pose.position.y, std::max(1.0, msg->pose.position.z));
++    const double goal_z = respect_goal_height ? position.z : std::max(1.0, position.z);
++    Eigen::Vector3d end_wp(position.x, position.y, goal_z);
+ 
+     if(planNextWaypoint(end_wp)) {
+       have_trigger_ = true;
