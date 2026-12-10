@@ -1,0 +1,23 @@
+{
+  "mission": {
+    "instruction": "Find a water bottle, then return to the starting point and land.",
+    "takeoff_height_m": 0.95,
+    "timeout_s": 150,
+    "bounds": {"min_m": [-0.4, -0.6, 0.0], "max_m": [2.0, 1.3, 1.4]},
+    "exploration": {"spacing_m": 0.65, "max_leg_m": 1.5, "max_actions": 24}
+  },
+  "robots": [
+    {
+      "id": "OWL-02",
+      "host": "192.168.2.20",
+      "port": 8801,
+      "token_env": "OWL_TOKEN",
+      "capabilities": ["camera", "map3d", "waypoint", "flight", "velocity", "teleop"],
+      "allowed_backends": ["ego_planner"],
+      "require_planner": true,
+      "min_battery": 0.20
+    }
+  ],
+  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "cloud": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"}
+}

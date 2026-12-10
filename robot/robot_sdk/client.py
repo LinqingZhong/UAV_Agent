@@ -75,6 +75,14 @@ class RobotClient:
     def state(self) -> Dict[str, Any]:
         return self._json('GET', '/state')['state']
 
+    def local_map(self, *, include_free: bool = False) -> Dict[str, Any]:
+        return self._json('GET', '/map3d?free=1' if include_free else '/map3d',
+                          timeout_s=max(2.5, self.timeout_s) if include_free else self.timeout_s)
+
+    def camera_jpeg(self, *, include_range: bool = False) -> Tuple[bytes, Dict[str, Any]]:
+        raw, headers = self._request('GET', '/camera?range=1' if include_range else '/camera?depth=0', accept='image/jpeg')
+        return raw, json.loads(headers.get('x-image-meta') or '{}')
+
     def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         import cv2
         raw, headers = self._request('GET', f'/camera?depth={1 if with_depth else 0}', accept='image/jpeg',
@@ -98,15 +106,21 @@ class RobotClient:
 
     def goal(self, x: float, y: float, z: Optional[float] = None, yaw: Optional[float] = None, *,
              frame: str = 'world', observation_stamp_s: Optional[float] = None,
-             odom_epoch: Optional[int] = None) -> Dict[str, Any]:
+             odom_epoch: Optional[int] = None, turn_only: bool = False,
+             expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
         body = {'x': x, 'y': y, 'z': z, 'yaw': yaw}
         if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
             body.update(frame=frame, observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
+        if turn_only:
+            body['turn_only'] = True
+        if expected_goal_id is not None:
+            body['expected_goal_id'] = expected_goal_id
         return self._json('POST', '/goal', body)
 
-    def stop_goal(self) -> Dict[str, Any]:
+    def stop_goal(self, *, expected_goal_id: Optional[str] = None) -> Dict[str, Any]:
         """Hold where it is (ends the running task; mavros_controller keeps the last target)."""
-        return self._json('POST', '/goal/stop', {})
+        body = {} if expected_goal_id is None else {'expected_goal_id': expected_goal_id}
+        return self._json('POST', '/goal/stop', body)
 
     def velocity(self, vx: float, vy: float, vz: float = 0.0, *, yaw_rate: float = 0.0, frame: str = 'body',
                  timeout_s: Optional[float] = None) -> Dict[str, Any]:

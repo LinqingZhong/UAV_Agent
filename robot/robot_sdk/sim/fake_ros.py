@@ -4,6 +4,8 @@ Records every published message on its topic; tests drive subscriber callbacks b
 """
 from __future__ import annotations
 
+import math
+import struct
 import threading
 import time
 from typing import Any, Callable, Dict, List
@@ -49,10 +51,14 @@ class _Subscriber:
 
 
 class _Time:
+    _last = 0.0
+    _lock = threading.Lock()
+
     @staticmethod
     def now():
-        stamp = time.time()
-        return _Msg(to_sec=lambda: stamp)
+        with _Time._lock:
+            stamp = _Time._last = max(time.time(), math.nextafter(_Time._last, math.inf))
+        return _Msg(to_sec=lambda: stamp, to_nsec=lambda: round(stamp * 1_000_000_000))
 
 
 class _Rate:
@@ -121,6 +127,13 @@ class Spy:
 
     def battery(self, fraction=0.9, voltage=15.8):
         self.subs['/mavros/battery'](_Msg(percentage=fraction, voltage=voltage, current=8.0))
+
+    def point_cloud(self, topic, points, *, frame='world', stamp=None):
+        data = b''.join(struct.pack('<fff', *point) for point in points)
+        fields = [_Msg(name=axis, offset=index*4, datatype=7, count=1) for index, axis in enumerate('xyz')]
+        self.subs[topic](_Msg(width=len(points), height=1, data=data, fields=fields,
+                              point_step=12, row_step=len(data), is_bigendian=False,
+                              header=_Msg(frame_id=frame, stamp=stamp or _Time.now())))
 
     def image(self, w=8, h=6, encoding='bgr8', data=None):
         import numpy as np

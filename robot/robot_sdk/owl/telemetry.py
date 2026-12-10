@@ -111,7 +111,7 @@ class Telemetry:
         now = time.time()
         with self._lock:
             prev, prev_t = self._odom, self._odom_t
-            frame = msg.header.frame_id
+            frame = msg.header.frame_id.lstrip('/')
             stamp = getattr(msg.header, 'stamp', None)
             stamp_s = stamp.to_sec() if stamp is not None else None
             jump = False
@@ -132,8 +132,14 @@ class Telemetry:
                 if self._odom_history is not None:
                     self._odom_history.clear()
             self._odom = dict(position=[p.x, p.y, p.z], velocity=[v.x, v.y, v.z], yaw=yaw, frame=frame,
+                              quaternion=(q.x, q.y, q.z, q.w),
                               stamp_s=stamp_s, epoch=self._odom_epoch)
             self._odom_t = now
+            if (self._odom_history is not None and stamp_s
+                    and (not self._odom_history or stamp_s > self._odom_history[-1]['stamp_s'])):
+                heading = self._vision_yaw if self._vision_fresh_now(now) else yaw
+                self._odom_history.append({**self._odom, 'position': (p.x, p.y, p.z),
+                                           'velocity': (v.x, v.y, v.z), 'heading': heading})
             # Floor reference = first *sane* odom z. A diverged estimate (the -1e6 clamp seen after FAST-LIO
             # died) must not become the floor for the lifetime of the process.
             if self._home_z is None and math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z) <= self._max_position_m:
@@ -151,7 +157,12 @@ class Telemetry:
                 self._jumps += 1
                 self._last_jump_t = now
             self._vision_yaw = yaw
-            self._vision_t = time.time()
+            self._vision_t = now
+            if self._odom_history and 0 <= now - self._odom_t <= 0.035:
+                header_stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
+                sample = self._odom_history[-1]
+                if header_stamp is None or abs(header_stamp.to_sec() - sample['stamp_s']) <= 0.035:
+                    sample['heading'] = yaw
 
     def _cb_state(self, msg) -> None:
         with self._lock:
@@ -178,14 +189,38 @@ class Telemetry:
         with self._lock:
             return (self._odom['frame'], self._odom_epoch) if self._odom else (None, self._odom_epoch)
 
-    def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
-        """Recover the pose exposed by snapshot for a specific sensor observation."""
+    def latest_stamped_pose(self):
         with self._lock:
-            if self._odom_history is None or epoch != self._odom_epoch:
+            odom = self._odom
+            if odom is None or odom['stamp_s'] is None:
                 return None
-            for pose in reversed(self._odom_history):
-                if pose['stamp_s'] == stamp_s:
-                    return dict(pose)
+            return (odom['stamp_s'], tuple(odom['position']), tuple(odom['velocity']), odom['quaternion'],
+                    odom['frame'], self._odom_epoch)
+
+    def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
+        """Recover a sensor-stamped pose within the current odometry epoch."""
+        with self._lock:
+            if not self._odom_history or epoch != self._odom_epoch or not math.isfinite(stamp_s):
+                return None
+            newer = None
+            for older in reversed(self._odom_history):
+                if older['stamp_s'] > stamp_s:
+                    newer = older
+                    continue
+                if older['stamp_s'] == stamp_s:
+                    return dict(older)
+                if newer is None or newer['stamp_s'] - older['stamp_s'] > 0.12:
+                    return None
+                fraction = (stamp_s - older['stamp_s']) / (newer['stamp_s'] - older['stamp_s'])
+                heading_delta = math.remainder(newer['heading'] - older['heading'], 2 * math.pi)
+                quaternion = newer['quaternion']
+                if sum(a*b for a, b in zip(older['quaternion'], quaternion)) < 0:
+                    quaternion = tuple(-value for value in quaternion)
+                return {**older, 'stamp_s': stamp_s,
+                        'position': tuple(a + fraction*(b-a) for a, b in zip(older['position'], newer['position'])),
+                        'velocity': tuple(a + fraction*(b-a) for a, b in zip(older['velocity'], newer['velocity'])),
+                        'quaternion': tuple(a + fraction*(b-a) for a, b in zip(older['quaternion'], quaternion)),
+                        'heading': math.remainder(older['heading'] + fraction*heading_delta, 2 * math.pi)}
         return None
 
     def snapshot(self) -> Dict[str, Any]:
@@ -202,11 +237,6 @@ class Telemetry:
                 observations = dict(odom_stamp_s=odom['stamp_s'] if odom else None,
                                     odom_epoch=odom['epoch'] if odom else None,
                                     odom_frame=odom['frame'] if odom else None)
-            if self._odom_history is not None and odom and odom['stamp_s'] and 0 <= time.time() - odom_t < self._stale_s:
-                if not self._odom_history or self._odom_history[-1]['stamp_s'] != odom['stamp_s']:
-                    heading_at_sample = vision_yaw if vision_yaw is not None and abs(vision_t - odom_t) < self._stale_s else odom['yaw']
-                    self._odom_history.append(dict(stamp_s=odom['stamp_s'], position=tuple(odom['position']),
-                                                   heading=heading_at_sample, frame=odom['frame'], epoch=odom['epoch']))
         now = time.time()
         age = now - odom_t if odom_t else float('inf')
         odom_fresh = odom is not None and age < self._stale_s

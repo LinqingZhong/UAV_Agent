@@ -4,11 +4,12 @@ import struct
 import sys
 from types import SimpleNamespace as Struct
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sdk.mapping import FusionMap
-from robot_sdk.owl.map_feed import cloud_xyz
+from robot_sdk.owl.map_feed import MapFeed, cloud_xyz, observed_free_voxels
 
 
 def frame(stamp, occupied, *, epoch='boot-0', free=None, position=(0.2, 0.2, 0.2)):
@@ -53,6 +54,35 @@ class FusionTest(unittest.TestCase):
         data = struct.pack('<fff', .25, -.5, 3) + b'pad!' + struct.pack('<fff', math.nan, 0, 1) + b'pad!'
         message = Struct(width=1,height=2,fields=fields,is_bigendian=False,point_step=12,row_step=16,data=data)
         self.assertEqual(cloud_xyz(message).tolist(), [[.25, -.5, 3.]])
+
+    def test_observed_free_voxels_stop_before_return_and_drop_invalid_rays(self):
+        origin = (0.05, 0.05, 0.95)
+        free = observed_free_voxels(origin, [(1.05, 0.05, 0.95), (math.nan, 0.05, 0.95)])
+        self.assertIn([0.5, 0.1, 0.9], free)
+        self.assertTrue(all(0 < x < 1.0 for x, _, _ in free))
+        self.assertEqual(observed_free_voxels(origin, [(math.nan, 0.05, 0.95)]), [])
+
+    def test_free_map_requires_fresh_scan_in_the_localization_frame(self):
+        stamp = 20.0
+        telemetry = Struct(latest_stamped_pose=lambda: (stamp, (0, 0, 0.95), (0, 0, 0),
+                                                       (0, 0, 0, 1), 'world', 1),
+                           snapshot=lambda: {'localisation_ok': True}, localization_frame=lambda: ('world', 1))
+        feed = MapFeed(telemetry, {'lidar_offset_m': [0, 0, 0]})
+        feed.read = lambda namespace: {'status': 'ready', 'frame_id': 'world', 'stamp_s': stamp,
+                                       'epoch': f'{feed._session}:1'}
+        fields = [Struct(name=name, offset=i*4, datatype=7, count=1) for i, name in enumerate('xyz')]
+        header = Struct(stamp=Struct(to_sec=lambda: stamp), frame_id='world')
+        cloud = Struct(width=1, height=1, fields=fields, is_bigendian=False, point_step=12, row_step=12,
+                       data=struct.pack('<fff', 1.5, 0, 0.95), header=header)
+        rospy = Struct(wait_for_message=lambda *args, **kwargs: cloud, ROSException=RuntimeError,
+                       Time=Struct(now=lambda: Struct(to_sec=lambda: stamp)))
+        with patch.dict(sys.modules, {'rospy': rospy, 'sensor_msgs.msg': Struct(PointCloud2=Struct)}):
+            self.assertTrue(feed.read_free()['free'])
+            header.stamp = Struct(to_sec=lambda: stamp - 1.0)
+            self.assertEqual(feed.read_free()['free_status'], 'stale')
+            header.stamp = Struct(to_sec=lambda: stamp)
+            header.frame_id = 'other'
+            self.assertEqual(feed.read_free()['free_status'], 'stale')
 
 
 if __name__ == '__main__':

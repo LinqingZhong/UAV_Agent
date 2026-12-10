@@ -40,15 +40,14 @@ class EgoTest(unittest.TestCase):
     def pose(self, x, y, yaw=0.0, vx=0.0, z=1.0):
         self.spy.odom(x, y, z, yaw=yaw, vx=vx)
         self.spy.subs['/traj_server/heartbeat'](Msg())
-        self.spy.subs['/ego_planner_node/grid_map/cloud'](Msg(
-            width=1, height=1, data=b'pc', fields=[Msg(name=axis) for axis in 'xyz'],
-            header=Msg(frame_id='world', stamp=self.ctrl._ros.Time.now())))
+        self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(10, 10, 10)])
 
     def send(self, msg):
         self.spy.subs['/planning/trajectory'](msg)
 
     def new_trajectory_time(self):
-        while (stamp := time.time()) <= self.ctrl._request.issued:
+        minimum = max(self.ctrl._request.issued, self.ctrl._last_trajectory_start)
+        while (stamp := time.time()) <= minimum:
             time.sleep(0.001)
         return stamp
 
@@ -57,6 +56,16 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(p[0], 1.35)
         self.assertAlmostEqual(v[0], 0.5)
         self.assertAlmostEqual(a[0], 0.3)
+
+    def test_odometry_frame_alias_keeps_world_planner_ready(self):
+        epoch = self.robot.state()['odom_epoch']
+        self.spy.odom(0, 0, 1, frame='/world')
+        self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(10, 10, 10)], frame='world')
+        state = self.robot.state()
+        self.assertEqual(state['odom_frame'], 'world')
+        self.assertEqual(state['odom_epoch'], epoch)
+        self.assertTrue(state['planner']['ready'])
+        self.assertEqual(self.robot.set_goal(0.75, 0, 1.0)['state'], 'planning')
 
     def test_rebase_relative_goal_using_pose_seen_by_model(self):
         self.pose(0.1, 0.1, yaw=0.1)
@@ -73,6 +82,23 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(message.pose.position.y, goal['y'])
         with self.assertRaises(SafetyError):
             self.robot.set_goal(0.5, 0.0, **kwargs)
+
+    def test_interpolated_capture_and_late_stop_leave_the_replacement_active(self):
+        self.pose(0.1, 0, yaw=0.1)
+        first = self.robot.state()
+        time.sleep(0.012)
+        self.pose(0.2, 0, yaw=0.3)
+        last = self.robot.state()
+        stamp = (first['odom_stamp_s'] + last['odom_stamp_s']) / 2
+        epoch = first['odom_epoch']
+        capture = self.robot.tele.observation_pose(stamp, epoch)
+        self.assertAlmostEqual(capture['position'][0], 0.15, places=4)
+        self.assertAlmostEqual(capture['heading'], 0.2, places=4)
+        old = self.robot.set_goal(0.75, 0, 1.0)
+        new = self.robot.set_goal(0.95, 0, 1.0, observation_stamp_s=stamp, odom_epoch=epoch,
+                                  expected_goal_id=old['id'])
+        self.assertFalse(self.robot.stop_navigation(old['id'])['stopped'])
+        self.assertEqual(self.ctrl.current_goal()['id'], new['id'])
 
     def test_goal_replacement_preserves_stream_and_filters_older_plan(self):
         self.robot.set_goal(0.75, 0.0, 1.0)
@@ -114,11 +140,109 @@ class EgoTest(unittest.TestCase):
         self.assertEqual(self.ctrl._active.id, 1)
         self.assertIn('continuous', self.robot.state()['goal']['trajectory_rejection'])
 
+    def test_one_global_goal_accepts_multiple_local_trajectories(self):
+        goal = self.robot.set_goal(8.0, 0.0, 1.0)
+        self.pose(0.0, 0.0, vx=0.25)
+        self.send(trajectory(1, self.new_trajectory_time(), 0.0, 0.25))
+        self.ctrl._tick()
+        first = self.ctrl._active
+        self.assertIsNotNone(first)
+        self.assertLess(first.sample(first.end)[0][0], goal['x'])
+
+        start = self.new_trajectory_time()
+        p, v, a = first.sample(start)
+        self.pose(p[0], 0.0, vx=v[0])
+        self.send(trajectory(2, start, p[0], v[0], a[0]))
+        self.ctrl._tick()
+        self.assertEqual(self.ctrl._active.id, 2)
+        self.assertEqual(self.robot.state()['navigation']['id'], goal['id'])
+        self.assertEqual(sum(topic == '/planning/goal' for topic, _, _ in self.spy.published), 1)
+
+    def test_absolute_gimbal_command_confirms_measured_pitch(self):
+        control = self.ctrl
+        messages = []
+
+        class Angle(Msg):
+            SET_ANGLE = 0
+
+        class GimbalPublisher:
+            def get_num_connections(self):
+                return 1
+
+            def publish(self, message):
+                messages.append(message)
+                half_angle = math.radians(message.pitch) / 2
+                control._on_gimbal_imu(Msg(orientation=Msg(x=0, y=math.sin(half_angle), z=0, w=math.cos(half_angle))))
+
+            def unregister(self):
+                pass
+
+        control._GimbalAngle = Angle
+        control._pub_gimbal_angle = GimbalPublisher()
+        requested = math.radians(10)
+        result = self.robot.set_gimbal(requested)
+        self.assertEqual(messages[0].cmd, Angle.SET_ANGLE)
+        self.assertAlmostEqual(messages[0].pitch, 10.0)
+        self.assertAlmostEqual(result['measured_pitch'], requested)
+        self.assertAlmostEqual(self.robot.state()['gimbal_pitch'], requested)
+
     def test_reject_delayed_cloud_with_fresh_odometry(self):
         self.ctrl._cloud_stamp -= 30.0
         self.assertFalse(self.robot.state()['planner']['ready'])
         with self.assertRaises(SafetyError):
             self.robot.set_goal(0.5, 0.0, 1.0)
+
+    def test_swept_curve_rejects_column_outside_the_straight_leg(self):
+        self.pose(0, 0, vx=0.3)
+        self.robot.set_goal(0.9, 0, 1)
+        self.spy.point_cloud('/ego_planner_node/grid_map/occupancy', [(0.45, 0.58, 1.0)], stamp=Msg(to_sec=lambda: 0.0))
+        msg = trajectory(1, self.new_trajectory_time(), 0, vx=0.3)
+        msg.coef_y = [0, 0, 0, 0.12, 0, 0]
+        self.send(msg)
+        self.ctrl._tick()
+        result = self.robot.state()['navigation']
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('blocked by occupancy', result['error'])
+        self.assertIsNone(self.ctrl._active)
+
+    def test_running_trajectory_rechecks_recent_lidar_even_after_new_clear_scan(self):
+        self.pose(0, 0, vx=0.3)
+        self.robot.set_goal(0.9, 0, 1)
+        self.send(trajectory(1, self.new_trajectory_time(), 0, vx=0.3))
+        self.ctrl._tick()
+        self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
+        topic = '/ego_planner_node/grid_map/cloud'
+        self.spy.point_cloud(topic, [(0.05, 0, 0), (0.55, 0.25, 1.0)])
+        self.pose(0.01, 0, vx=0.3)
+        self.ctrl._tick()
+        result = self.robot.state()['navigation']
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('blocked by LiDAR', result['error'])
+
+    def test_in_place_turn_near_column_includes_room_for_drift(self):
+        self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(0.46, 0, 1)])
+        with self.assertRaisesRegex(SafetyError, 'in-place turn clearance blocked'):
+            self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+        self.assertIsNone(self.ctrl.current_goal())
+
+    def test_in_place_turn_stops_when_the_airframe_drifts(self):
+        self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+        self.ctrl._tick()
+        self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
+        self.pose(0.14, 0)
+        self.ctrl._tick()
+        result = self.robot.state()['navigation']
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('horizontal drift limit', result['error'])
+
+    def test_in_place_turn_runs_altitude_compensation_without_moving_hold_anchor(self):
+        self.robot.set_goal(0, 0, 1, yaw=math.pi/2, turn_only=True)
+        self.pose(0, 0, z=1.10)
+        self.ctrl._tick()
+        command = self.spy.last('/mavros/setpoint_raw/local')
+        self.assertLess(command.position.z, 1.0)
+        self.assertEqual(self.ctrl._hold['z'], 1.0)
+        self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
 
     def test_terminal_hover_trims_height_and_checks_the_original_goal(self):
         self.robot.set_goal(0.3, 0.0, 1.0)

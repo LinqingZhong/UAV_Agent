@@ -12,6 +12,7 @@ import numpy as np
 
 from . import topics
 from .control import ControlError, SafetyError
+from .map_feed import cloud_xyz
 from .native import NativeControl
 
 
@@ -20,6 +21,10 @@ ARRIVAL_M = 0.03
 ARRIVAL_WINDOW_S = 0.5
 HANDOVER_LIMITS = (0.08, 0.2, 1.0)  # m, m/s, m/s² at the handover time
 TERMINAL_Z_TRIM_M = 0.18
+LOOKAHEAD_S = 1.5
+SWEEP_SAMPLE_S = 0.10
+OBSTACLE_HISTORY_S = 1.0
+TURN_DRIFT_LIMIT_M = 0.12
 
 
 class Polynomial:
@@ -48,6 +53,40 @@ class Polynomial:
         return tuple(tuple(float(np.polyval(axis, local)) for axis in deriv[:, piece, :])
                      for deriv in self.derivatives)
 
+    def positions(self, start, end):
+        """Sample each piece intersecting the time window, including its boundaries."""
+        start = min(max(start - self.start, 0.0), float(self.ends[-1]))
+        end = min(max(end - self.start, start), float(self.ends[-1]))
+        interior = self.ends[(start < self.ends) & (self.ends < end)]
+        steps = max(1, math.ceil((end - start) / SWEEP_SAMPLE_S))
+        elapsed = np.unique(np.r_[np.linspace(start, end, steps + 1), interior])
+        pieces = np.clip(np.searchsorted(self.ends, elapsed, side='right'), 0, len(self.ends)-1)
+        local = elapsed - np.r_[0.0, self.ends[:-1]][pieces]
+        result = np.zeros((len(elapsed), 3))
+        for coefficients in self.derivatives[0][:, pieces, :].transpose(2, 1, 0):
+            result = result * local[:, None] + coefficients
+        return result
+
+
+def swept_obstacle(path, points, radius, half_height):
+    """Return an occupied point inside the swept horizontal disk and vertical clearance."""
+    margin = np.array((radius, radius, half_height))
+    low, high = path.min(axis=0) - margin, path.max(axis=0) + margin
+    points = points[((low <= points) & (points <= high)).all(axis=1)]
+    for start, end in zip(path[:-1], path[1:]):
+        nearby = points[(points[:, 2] >= min(start[2], end[2]) - half_height)
+                        & (points[:, 2] <= max(start[2], end[2]) + half_height)]
+        step = end[:2] - start[:2]
+        delta = nearby[:, :2] - start[:2]
+        length_sq = step @ step
+        if length_sq > 0:
+            along = np.clip(np.sum(delta * step, axis=1) / length_sq, 0, 1)
+            delta -= along[:, None] * step
+        hits = nearby[np.sum(delta * delta, axis=1) <= radius**2]
+        if len(hits):
+            return tuple(float(axis) for axis in hits[0])
+    return None
+
 
 @dataclass
 class Goal:
@@ -61,6 +100,8 @@ class Goal:
     plan_required: bool
     observation: float | None
     delta: tuple
+    turn_only: bool = False
+    turn_guard: bool = False
     state: str = 'planning'
     error: str | None = None
     rejection: str | None = None
@@ -69,7 +110,7 @@ class Goal:
     def status(self):
         return dict(id=self.id, x=self.xyz[0], y=self.xyz[1], z=self.xyz[2], yaw=self.yaw,
                     state=self.state, error=self.error, trajectory_rejection=self.rejection,
-                    observation_stamp_s=self.observation, delta_from_current_world=self.delta)
+                    observation_stamp_s=self.observation, delta_from_current_world=self.delta, turn_only=self.turn_only)
 
 
 class EgoControl(NativeControl):
@@ -80,15 +121,20 @@ class EgoControl(NativeControl):
         self._lock = threading.RLock()
         ego = ego or {}
         self._topic_names = dict(goal='/planning/goal', command='/planning/cmd', trajectory='/planning/trajectory',
-                                 heartbeat='/traj_server/heartbeat', cloud='/ego_planner_node/grid_map/cloud')
+                                 heartbeat='/traj_server/heartbeat', cloud='/ego_planner_node/grid_map/cloud',
+                                 occupancy='/ego_planner_node/grid_map/occupancy')
         self._topic_names.update(ego.get('topics', {}))
         self._observation_max_age = float(ego.get('observation_max_age_s', 15.0))
         self._planning_timeout = float(ego.get('planning_timeout_s', 2.0))
         self._cloud_timeout = float(ego.get('cloud_timeout_s', 0.5))
         self._max_acceleration = float(ego.get('max_acceleration_mps2', 3.0))
+        self._sweep_radius = float(ego.get('trajectory_clearance_m', 0.40))
+        self._sweep_half_height = float(ego.get('trajectory_half_height_m', 0.22))
         if any(not math.isfinite(v) or v <= 0 for v in (self._observation_max_age, self._planning_timeout,
                                                         self._cloud_timeout, self._max_acceleration)):
             raise ValueError('EGO timeouts and acceleration limit must be positive and finite')
+        if not (0.30 <= self._sweep_radius <= 2.0 and 0.10 <= self._sweep_half_height <= 1.0):
+            raise ValueError('EGO trajectory footprint must have a 0.30–2.0 m radius and 0.10–1.0 m half-height')
         self._goal_pub = self._command_pub = None
         self._planner_subs = []
         self._request: Goal | None = None
@@ -98,6 +144,9 @@ class EgoControl(NativeControl):
         self._last_trajectory_start = 0.0
         self._cloud_stamp = 0.0
         self._cloud_frame = ''
+        self._cloud_epoch = None
+        self._obstacle_scans = deque(maxlen=12)
+        self._occupied_maps = deque(maxlen=3)
         self._heartbeat = -math.inf
         self._observation_watermark = (-1, 0.0)
 
@@ -122,6 +171,8 @@ class EgoControl(NativeControl):
                 rospy.Subscriber(namespace + self._topic_names['trajectory'], PolyTraj, self._on_trajectory, queue_size=1),
                 rospy.Subscriber(namespace + self._topic_names['heartbeat'], Empty, self._on_heartbeat, queue_size=1),
                 rospy.Subscriber(namespace + self._topic_names['cloud'], PointCloud2, self._on_cloud, queue_size=1),
+                rospy.Subscriber(namespace + self._topic_names['occupancy'], PointCloud2, self._on_occupancy,
+                                 queue_size=1),
             ]
             super().start(namespace=namespace, wait_captain_s=wait_captain_s)
         except Exception:
@@ -171,14 +222,42 @@ class EgoControl(NativeControl):
                 pub.unregister()
 
     def _on_cloud(self, msg):
+        frame, epoch = self.tele.localization_frame()
+        stamp = msg.header.stamp.to_sec()
+        try:
+            points = cloud_xyz(msg, max_samples=max(1, msg.width * msg.height))
+        except (ValueError, TypeError, OverflowError):
+            points = np.empty((0, 3))
         with self._lock:
-            if msg.width > 0 and msg.height > 0 and msg.data and {'x', 'y', 'z'} <= {field.name for field in msg.fields}:
-                stamp = msg.header.stamp.to_sec()
-                if stamp < self._cloud_stamp:
-                    self._cloud_stamp = 0.0
-                    return
-                self._cloud_stamp = stamp
-                self._cloud_frame = msg.header.frame_id
+            cloud_frame = msg.header.frame_id.lstrip('/')
+            if (frame, epoch) != self.tele.localization_frame() or cloud_frame != frame or not stamp > 0:
+                return
+            if stamp < self._cloud_stamp:
+                self._cloud_stamp = 0.0
+                self._obstacle_scans.clear()
+                self._occupied_maps.clear()
+                return
+            if not len(points):
+                self._cloud_stamp = 0.0
+                return
+            self._cloud_stamp, self._cloud_frame, self._cloud_epoch = stamp, cloud_frame, epoch
+            self._obstacle_scans.append((stamp, cloud_frame, epoch, points))
+
+    def _on_occupancy(self, msg):
+        import rospy
+
+        frame, epoch = self.tele.localization_frame()
+        # The factory occupancy publisher emits fresh snapshots with an unset ROS header stamp.
+        stamp = msg.header.stamp.to_sec() or rospy.Time.now().to_sec()
+        if not stamp > 0 or msg.header.frame_id.lstrip('/') != frame:
+            return
+        try:
+            points = cloud_xyz(msg, max_samples=max(1, msg.width * msg.height))
+        except (ValueError, TypeError, OverflowError):
+            return
+        with self._lock:
+            if len(points) and (frame, epoch) == self.tele.localization_frame():
+                self._occupied_maps.append((stamp, frame, epoch, points))
 
     def _on_heartbeat(self, _msg):
         with self._lock:
@@ -187,10 +266,34 @@ class EgoControl(NativeControl):
                 self._last_trajectory_start = 0.0
             self._heartbeat = now
 
-    def _planner_ready(self, snapshot, ros_now, now):
+    def _cloud_ready(self, snapshot, ros_now):
         return (0 < self._cloud_stamp and -0.03 <= ros_now - self._cloud_stamp <= self._cloud_timeout
-                and self._cloud_frame.lstrip('/') == snapshot['odom_frame'].lstrip('/')
-                and now - self._heartbeat <= 1.0)
+                and self._cloud_epoch == snapshot['odom_epoch']
+                and self._cloud_frame == snapshot['odom_frame'])
+
+    def _planner_ready(self, snapshot, ros_now, now):
+        return self._cloud_ready(snapshot, ros_now) and now - self._heartbeat <= 1.0
+
+    def _sweep_issue(self, path, snapshot, stamp, *, turn=False):
+        if not np.isfinite(path).all():
+            return 'trajectory sweep contains non-finite positions'
+        frame, epoch = snapshot['odom_frame'], snapshot['odom_epoch']
+        radius = self._sweep_radius + (TURN_DRIFT_LIMIT_M if turn else 0)
+        motion = 'in-place turn' if turn else 'EGO trajectory'
+        for source, history in (('LiDAR', self._obstacle_scans), ('occupancy', self._occupied_maps)):
+            for observed, observed_frame, observed_epoch, points in reversed(history):
+                if (observed_frame, observed_epoch) == (frame, epoch) and -0.03 <= stamp-observed <= OBSTACLE_HISTORY_S:
+                    hit = swept_obstacle(path, points, radius, self._sweep_half_height)
+                    if hit is not None:
+                        return f'{motion} clearance blocked by {source} at ({hit[0]:.2f}, {hit[1]:.2f}, {hit[2]:.2f})'
+        return None
+
+    def _turn_issue(self, position, snapshot, stamp):
+        if not self._cloud_ready(snapshot, stamp):
+            return 'in-place turn requires fresh world-aligned LiDAR'
+        if math.dist(position[:2], snapshot['position'][:2]) > TURN_DRIFT_LIMIT_M:
+            return 'in-place turn exceeded the horizontal drift limit'
+        return self._sweep_issue(np.asarray((snapshot['position'], position)), snapshot, stamp, turn=True)
 
     def planner_status(self):
         s = self.tele.snapshot()
@@ -236,9 +339,12 @@ class EgoControl(NativeControl):
             except Exception as exc:
                 self.tick_errors.append(f'EGO stop command failed: {exc}')
 
-    def _submit(self, x, y, z, yaw, frame, observation_stamp_s, odom_epoch, timeout_s):
+    def _submit(self, x, y, z, yaw, frame, observation_stamp_s, odom_epoch, timeout_s, *, turn_only=False,
+                expected_goal_id=None):
         self._guard('ego goal', self.min_flight_battery)
         with self._lock:
+            if expected_goal_id is not None and (self._request is None or self._request.id != expected_goal_id):
+                raise ControlError('active EGO goal changed before replacement')
             s = self.tele.snapshot()
             stamp = self._ros.Time.now()
             ros_now, now = stamp.to_sec(), time.monotonic()
@@ -263,7 +369,12 @@ class EgoControl(NativeControl):
                 raise ValueError('observation-relative goals require observation_stamp_s and odom_epoch')
 
             x, y = float(x), float(y)
-            if frame == 'world':
+            if turn_only:
+                if (observation is not None or self._active is not None
+                        or math.hypot(*s['velocity'][:2]) > 0.12 or abs(s['velocity'][2]) > 0.20):
+                    raise SafetyError('in-place turns require a settled aircraft without an active translation')
+                xyz = tuple(s['position'])
+            elif frame == 'world':
                 xyz = x, y, s['position'][2] if z is None else float(z)
             else:
                 if frame == 'observation_body':
@@ -276,15 +387,19 @@ class EgoControl(NativeControl):
             if math.hypot(*xyz) > self.tele.max_position_m:
                 raise SafetyError('EGO goal outside the localization bounds')
             delta = tuple(target - current for target, current in zip(xyz, s['position']))
-            plan_required = math.hypot(*delta) > ARRIVAL_M or math.hypot(*s['velocity'][:2]) > 0.1
+            plan_required = not turn_only and (math.hypot(*delta) > ARRIVAL_M or math.hypot(*s['velocity'][:2]) > 0.1)
             if self._active is not None and ros_now < self._active.end:
                 plan_required = True
             if plan_required and (xyz[2] < max(0.50, self.ground_z + self.min_height_m)
                                   or not self._planner_ready(s, ros_now, now)
                                   or not self._goal_pub.get_num_connections()):
                 raise SafetyError('EGO requires a supported goal height, a live planner and fresh world-aligned FAST-LIO cloud')
+            turn_guard = not plan_required and (turn_only or abs(math.remainder(yaw - s['heading'], 2 * math.pi)) > self.YAW_TOL)
+            if turn_guard and (issue := self._turn_issue(s['position'], s, ros_now)):
+                raise SafetyError(issue)
             request = Goal(uuid.uuid4().hex, xyz, yaw, s['odom_epoch'], ros_now, now + self._planning_timeout,
-                           now + timeout_s, plan_required, observation, delta)
+                           now + timeout_s, plan_required, observation, delta, turn_only=turn_only, turn_guard=turn_guard,
+                           state='planning' if plan_required else 'executing')
             old = self._request
             if plan_required:
                 message = self._PoseStamped()
@@ -307,11 +422,21 @@ class EgoControl(NativeControl):
                 self._observation_watermark = odom_epoch, observation
             return request
 
-    def set_goal(self, x, y, z=None, yaw=None, restart=None, *, frame='world', observation_stamp_s=None, odom_epoch=None):
-        return self._submit(x, y, z, yaw, frame, observation_stamp_s, odom_epoch, 120.0).status()
+    def set_goal(self, x, y, z=None, yaw=None, restart=None, *, frame='world', observation_stamp_s=None, odom_epoch=None,
+                 turn_only=False, expected_goal_id=None):
+        return self._submit(x, y, z, yaw, frame, observation_stamp_s, odom_epoch, 120.0, turn_only=turn_only,
+                            expected_goal_id=expected_goal_id).status()
 
     def goto(self, x, y, z=None, *, yaw=None, timeout_s=120.0):
         request = self._submit(x, y, z, yaw, 'world', None, None, float(timeout_s))
+        return self._wait_goal(request)
+
+    def rotate(self, dyaw, timeout_s=20.0):
+        state = self.tele.snapshot()
+        yaw = math.remainder(state['heading'] + dyaw, 2 * math.pi)
+        return self._wait_goal(self._submit(*state['position'], yaw, 'world', None, None, timeout_s, turn_only=True))
+
+    def _wait_goal(self, request):
         while True:
             with self._lock:
                 if request.state == 'arrived':
@@ -341,6 +466,13 @@ class EgoControl(NativeControl):
 
     def stop_goal(self):
         self.hover()
+
+    def stop_navigation(self, expected_goal_id):
+        with self._lock:
+            if self._request is None or self._request.id != expected_goal_id:
+                return {'ok': True, 'stopped': False}
+            self.hover()
+            return {'ok': True, 'stopped': True}
 
     def set_velocity(self, *args, **kwargs):
         with self._lock:
@@ -375,8 +507,8 @@ class EgoControl(NativeControl):
                 self._finish('cancelled', 'OFFBOARD control ended')
                 self._hold = None
                 return True
-            if (now >= request.finish_by or (request.state == 'planning' and now >= request.plan_by)
-                    or (request.plan_required and not self._planner_ready(s, stamp, now))):
+            if (now >= request.finish_by or (request.plan_required and
+                    ((request.state == 'planning' and now >= request.plan_by) or not self._planner_ready(s, stamp, now)))):
                 self._finish('failed', request.rejection or 'planner, cloud or trajectory deadline expired')
                 super().hover()
                 return True
@@ -419,7 +551,8 @@ class EgoControl(NativeControl):
                 position, velocity, acceleration = tuple(self._hold[axis] for axis in 'xyz'), ZERO, ZERO
             else:
                 position, velocity, acceleration = self._sample_reference(active, stamp)
-                if stamp > active.end + 0.6 and math.dist(position, request.xyz) > ARRIVAL_M:
+                if (request.state == 'executing' and stamp > active.end + 0.6
+                        and math.dist(position, request.xyz) > ARRIVAL_M):
                     self._finish('failed', request.rejection or 'local trajectory ended before reaching the goal')
                     super().hover()
                     return True
@@ -427,18 +560,34 @@ class EgoControl(NativeControl):
             command_position = position
             if active is None or stamp >= active.end:
                 px, py, pz = position
-                if active is not None and request.state == 'executing' and math.dist(position, request.xyz) <= ARRIVAL_M:
+                terminal_hold = (active is not None and request.state == 'executing'
+                                 and math.dist(position, request.xyz) <= ARRIVAL_M)
+                if request.turn_guard or terminal_hold:
                     floor = self.ground_z + self.min_height_m
                     pz = max(floor, self._trim_altitude(pz, s['position'][2], dt, TERMINAL_Z_TRIM_M))
                     self._z_trim = pz - position[2]
                 else:
                     pz += self._z_trim
                 command_position = px, py, pz
-            if (math.dist(command_position, s['position']) > 0.5 or math.hypot(*command_position) > self.tele.max_position_m
-                    or math.hypot(*velocity) > self.max_vel or math.hypot(*acceleration) > self._max_acceleration
+            position_error = math.dist(command_position, s['position'])
+            speed, acceleration_norm = math.hypot(*velocity), math.hypot(*acceleration)
+            if (position_error > 0.5 or math.hypot(*command_position) > self.tele.max_position_m
+                    or speed > self.max_vel or acceleration_norm > self._max_acceleration
                     or (active is not None and command_position[2] < self.ground_z + self.min_height_m)
                     or not all(math.isfinite(n) for n in (*command_position, *velocity, *acceleration))):
-                self._finish('failed', 'trajectory sample exceeds tracking or motion bounds')
+                self._finish('failed', f'trajectory sample exceeds tracking or motion bounds '
+                             f'(error {position_error:.3f} m, speed {speed:.3f}/{self.max_vel:.3f} m/s, '
+                             f'acceleration {acceleration_norm:.3f}/{self._max_acceleration:.3f} m/s²)')
+                super().hover()
+                return True
+            issue = None
+            if request.turn_guard:
+                issue = self._turn_issue(command_position, s, stamp)
+            elif active is not None:
+                future = active.positions(stamp, stamp + LOOKAHEAD_S) if stamp < active.end else np.empty((0, 3))
+                issue = self._sweep_issue(np.vstack((s['position'], command_position, future)), s, stamp)
+            if issue:
+                self._finish('failed', issue)
                 super().hover()
                 return True
             yaw = self._hold['yaw']
@@ -453,8 +602,9 @@ class EgoControl(NativeControl):
             return True
 
     def _check_arrival(self, request, s):
+        arrival_m = 0.06 if request.turn_only else ARRIVAL_M
         if ((request.plan_required and request.state != 'executing')
-                or math.dist(s['position'], request.xyz) > ARRIVAL_M
+                or math.dist(s['position'], request.xyz) > arrival_m
                 or abs(math.remainder(s['heading'] - request.yaw, 2 * math.pi)) > self.YAW_TOL):
             request.poses.clear()
             return

@@ -79,6 +79,8 @@ TOPICS = {
     'control':       Topic('/control', 'controller_msgs/control', 'pub'),        # vendor file: msg/control.msg (lowercase)
     'goal':          Topic('/move_base_simple/goal', 'geometry_msgs/PoseStamped', 'pub'),
     'gimbal_pitch':  Topic('/captain/delta_pitch', 'std_msgs/Float32', 'pub'),
+    'gimbal_angle':  Topic('/gimbal_controller/control', 'gimbal_controller/angle', 'pub'),
+    'gimbal_imu':    Topic('/gimbal_controller/imu', 'sensor_msgs/Imu', 'sub'),
     # --- what the SDK subscribes to
     'odom':          Topic('/mavros/local_position/odom', 'nav_msgs/Odometry', 'sub'),
     'vision_pose':   Topic('/mavros/vision_pose/pose', 'geometry_msgs/PoseStamped', 'sub'),  # FAST-LIO pose, same world frame as odom
