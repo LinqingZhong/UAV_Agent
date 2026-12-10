@@ -1,0 +1,68 @@
+"""Short-range visual coverage estimates for Go2. Never used as traversability."""
+import math
+
+import numpy as np
+
+
+class VisualCoverage:
+    distance = 4.5
+    half_sector = 60.
+    move_limit = 3
+    look_limit = 8
+
+    def __init__(self):
+        self.hidden = set()
+        self.moves = 0
+        self.looks = 0
+        self.pending = []
+        self.last_course = None
+        self.reason = None
+        self.voxel = .15
+
+    def sector_weights(self, seen, step):
+        """Weight new cells in poorly observed bearings around the mission start."""
+        radius = math.ceil(self.distance / step)
+        sectors = {}
+        totals, covered = [0]*12, [0]*12
+        for x in range(-radius, radius+1):
+            for y in range(-radius, radius+1):
+                if not 0 < math.hypot(x,y)*step <= self.distance:
+                    continue
+                index = round(math.degrees(math.atan2(y,x))/30) % 12
+                sectors[x,y] = index
+                totals[index] += 1
+                covered[index] += (x,y) in seen
+        # Cells beyond the initial search disk still count, at a lower weight.
+        return {cell: 1. + .8*(1. - covered[i]/totals[i]) for cell,i in sectors.items()}
+
+    def footprint(self, origin, heading, obstacles, step, fov):
+        """Return visible and shadowed grid cells. Use a 1 degree depth buffer."""
+        x, y, z = origin
+        radius = math.ceil(self.distance / step)
+        axis = np.arange(-radius, radius+1)
+        i, j = np.meshgrid(axis+round(x/step), axis+round(y/step))
+        dx, dy = i*step-x, j*step-y
+        r = np.hypot(dx, dy)
+        az = np.degrees(np.arctan2(dy, dx))
+        sector = (r >= step) & (r <= self.distance) & (abs((az-heading+180)%360-180) <= fov/2)
+        points = obstacles[(obstacles[:,2] >= z-.15) & (obstacles[:,2] <= z+1.1), :2]
+        depth = np.full(360, np.inf)
+        if len(points):
+            ox, oy = (points-(x,y)).T
+            d = np.hypot(ox, oy)
+            use = (d > .12) & (d <= self.distance)
+            angles = np.rint(np.degrees(np.arctan2(oy[use], ox[use]))).astype(int)
+            half = np.ceil(np.degrees(np.arctan2(self.voxel*.707, d[use]))).astype(int)
+            for angle, span, dist in zip(angles, half, d[use]):
+                bins = np.arange(angle-span, angle+span+1) % 360
+                depth[bins] = np.minimum(depth[bins], dist)
+        visible = r <= depth[np.rint(az).astype(int)%360] + step/2
+        def cells(mask):
+            return set(zip(i[mask].tolist(), j[mask].tolist()))
+        return cells(sector & visible), cells(sector & ~visible)
+
+    def snapshot(self, seen, step, fov):
+        return dict(step=step, range_m=self.distance, fov_deg=fov,
+                    seen=sorted(seen), hidden=sorted(self.hidden-seen),
+                    moves=self.moves, move_limit=self.move_limit,
+                    looks=self.looks, look_limit=self.look_limit, reason=self.reason)

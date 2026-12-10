@@ -3,6 +3,7 @@
   "robot_id": "go2_01",
   "namespace": "/go2_nav_preview",
   "odom_topic": "/utlidar/robot_odom",
+  "fusion": {"enabled": false, "image_topic": "", "info_topic": "", "optical_frame": "", "rectified": false},
   "mapping": {"topic": "/utlidar/cloud_deskewed", "frame": "odom", "voxel_m": 0.15},
   "chassis": {
     "bridge_namespace": "/go2_sdk_drive",

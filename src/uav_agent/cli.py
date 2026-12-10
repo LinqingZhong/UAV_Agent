@@ -43,7 +43,12 @@ def _profile(raw: dict) -> RobotProfile:
         raise ValueError(f'{device} has an unknown capability')
     if not {'waypoint', 'camera'} <= capabilities:
         raise ValueError(f'{device} needs waypoint and camera for search')
-    backends = frozenset(raw.get('allowed_backends', ['ego_planner']))
+    unitree = raw.get('provider') == 'unitree'
+    backends = frozenset(raw.get('allowed_backends', ['unitree' if unitree else 'ego_planner']))
+    if not unitree and 'unitree' in backends:
+        raise ValueError('the unitree backend requires an explicit unitree provider')
+    if unitree and (capabilities - {'waypoint', 'camera', 'map3d'} or backends != {'unitree'}):
+        raise ValueError(f'{device} requires the unitree backend and waypoint, camera, optional map3d')
     if not backends or any(not isinstance(value, str) for value in backends):
         raise ValueError(f'{device} has invalid allowed_backends')
     battery = number(raw.get('min_battery', DEFAULT_BATTERY_FRACTION), 'min_battery')
@@ -162,14 +167,26 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
         if 'mission' in raw:
             objective = {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
             device_mission = parser.parse({**mission_config, **raw['mission'], **objective})
-        robot = SdkRobot(raw['host'], int(raw.get('port', 8801)), require_env(raw['token_env']),
-                         include_free=instruction_mode and device_mission.require_observed_free,
-                         include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth')
+        token = require_env(raw['token_env'])
+        if raw.get('provider') == 'unitree':
+            from .unitree.instruction_agent import Go2InstructionAgent
+            from .unitree.robot import Go2Skills, UnitreeRobot
+            skills_type, instruction_type = Go2Skills, Go2InstructionAgent
+            if not instruction_mode and any(p.offset[2] or p.yaw_deg for p in device_mission.waypoints):
+                raise ValueError('Go2 named waypoints must use planar offsets and no requested yaw')
+            robot = UnitreeRobot(raw['host'], int(raw.get('port', 8810)), token,
+                                 robot_id=raw.get('robot_id', profile.id), execution=raw.get('execution', 'preview'),
+                                 min_battery=profile.min_battery)
+        else:
+            skills_type, instruction_type = RobotSkills, InstructionAgent
+            robot = SdkRobot(raw['host'], int(raw.get('port', 8801)), token,
+                             include_free=instruction_mode and device_mission.require_observed_free,
+                             include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth')
         initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
-        args_for_agent = RobotSkills(robot, profile, device_mission), models[key], PlanInbox(initial), memory
+        args_for_agent = skills_type(robot, profile, device_mission), models[key], PlanInbox(initial), memory
         if instruction_mode:
             detector = OpenVocabularyDetector(cfg['open_vocabulary']) if 'open_vocabulary' in cfg else None
-            agent = InstructionAgent(*args_for_agent, open_detector=detector)
+            agent = instruction_type(*args_for_agent, open_detector=detector)
         else:
             agent = EdgeAgent(*args_for_agent)
         agents[profile.id] = agent
@@ -196,7 +213,9 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
     if instruction_mode:
         agent = next(iter(agents.values()))
         steps = await agent.compile()
-        await next(iter(models.values())).warm_up()
+        if agent.skills.profile.allowed_backends != {'unitree'} or any(
+                step.skill not in ('move', 'return_home', 'wait', 'status') for step in steps):
+            await next(iter(models.values())).warm_up()
         visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
         if agent.open_detector and visual_targets:
             agent.open_detector.prepare_targets(visual_targets)

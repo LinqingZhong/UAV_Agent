@@ -1,10 +1,121 @@
 # Agent harness
 
+## Go2 fleet simulation on Windows
+
+Run from the repository root with the agent environment and a local InternVL checkpoint.
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+$env:HF_HUB_OFFLINE = '1'
+$env:PYTHONUTF8 = '1'
+.\.venv-agent\Scripts\python.exe -B robot/tests/unitree_tests/fleet_sim.py --edge-model D:/models/InternVL3_5-1B-HF
+```
+
+Open [the fleet console](http://127.0.0.1:8773/multi.html). Try “向前移动1米，然后观察当前画面，然后返回起点”.
+Each new task resets the simulated pose. The arrow points forward (+X), +Y is left, orange blocks are obstacles,
+gold rings are submitted goals and blue is actual travel. History includes cancellations and blocked tasks.
+The instruction compiler combines explicit rules and constrained model choices. Visual inspection uses model inference.
+The Go2 adapter and HTTP job gateway run against a local simulated chassis only. The simulator uses the gateway's
+live job semantics to advance synthetic odometry. No physical fleet configuration is loaded. Manual controls are
+disabled on this instance. The ordinary fleet service does not register an Agent by default.
+
+With the simulator idle, run the following in a second terminal to check waypoint receipts, final pose, visual
+description and rejection cases. Each line reports one case. Mission logs are under `outputs/go2-fleet/<id>`.
+
+```powershell
+.\.venv-agent\Scripts\python.exe -B robot/tests/unitree_tests/benchmark_fleet.py
+```
+
+These tests exercise a fixed synthetic room. They do not model slippage, ROS timing, sensor noise or actual Sport leases.
+The separate flight-capable room viewer uses a different simulator profile and must be scored separately.
+
 System 1 interprets an `instruction` into robot skills such as exploring, inspecting, moving, turning, checking status, returning and landing. Autonomous exploration generates candidate views using the current pose, local occupancy and observed coverage. System 0 exposes the existing robot SDK contract. An OWL must expose the EGO Planner backend for the stock live profile. Ground robots can use the same waypoint, status, camera and map interfaces with a profile that omits `flight`.
 
 System 2 continues to coordinate the legacy multi-robot search mode, which uses named search areas and revisioned assignments. Natural-language instruction runs currently use one local System 1 agent.
 
 See [mission.py](mission.py) for the coordinate and revision contract, [robot.py](robot.py) for the skill catalog, [edge.py](edge.py) for execution, [cloud.py](cloud.py) for reassignment and [memory.py](memory.py) for events and evidence. The local model and WRP model are instantiated separately. Multiple local agents can share loaded weights on one GPU, with separate state, memory records and assignments per device.
+
+## Unitree Go2 waypoints
+
+### Workstation monitor
+
+From the repository root with `PYTHONPATH=src;robot`, run `python -m uav_agent.unitree.watch --help` to see the monitoring and live input options. The previous `uav_agent.go2_watch` command also starts this monitor.
+
+For live Agent input, first complete the [Go2 SDK and SSH tunnel setup](../../robot/deploy/unitree/README.md). The current workstation profile uses device `go2_01`, the local SDK tunnel on port 8810, the token file `.venv/unitree.token`, and the local checkpoint `D:/models/InternVL3_5-1B-HF` on CUDA. Use an SSH target with a known host key and authentication available to background processes. The worker opens its own SSH channel.
+
+Run these commands from the repository root in the Agent environment on Windows. Create the task output directory on first use.
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+$go2Ssh = Read-Host 'Go2 SSH target (user@host)'
+New-Item -ItemType Directory -Force -Path outputs/tree-check | Out-Null
+python -m uav_agent.unitree.watch --port 8775 --far-ssh $go2Ssh --live-input
+```
+
+Open [the live fleet console](http://127.0.0.1:8775/multi.html), enter an instruction and preview the steps. Confirming the preview submits the live task. Each run saves its report and available observations under `outputs/tree-check/<task-id>/`. For approach tests use an upright, stationary object. Floor-level targets such as mats can be rejected by the current approach depth check.
+
+### Provider boundary
+
+Use `provider: "unitree"` explicitly for a Go2. The default CLI path and the aircraft simulator use
+`InstructionAgent`, `RobotSkills` and `ExplorationMap`. They do not import the Go2 strategy.
+The Go2 provider rejects flight capabilities and mixed backend lists. These modules run on the workstation.
+
+| Module | Responsibility |
+| --- | --- |
+| [unitree/robot.py](unitree/robot.py) | `UnitreeRobot` owns SDK jobs. `Go2Skills` waits for terminal receipts. |
+| [unitree/instruction_agent.py](unitree/instruction_agent.py) | `Go2InstructionAgent` manages observation turns, evidence and retry limits. |
+| [unitree/exploration.py](unitree/exploration.py) | `Go2ExplorationMap` checks turning clearance and scores lateral views. |
+
+Keep aircraft defaults in the shared classes. Add Go2 policy changes in the corresponding subclasses.
+The [onboard SDK](../../robot/robot_sdk/unitree/) owns ROS and chassis control. The
+[loopback tests](../../robot/tests/unitree_tests/) select the same Go2 subclasses explicitly.
+The previous `uav_agent.unitree_robot` import remains available for existing launch scripts.
+
+The [Go2 example](../../examples/harness_unitree.json) moves forward one metre and returns to the starting position. The instruction parser handles these explicit steps locally. The adapter sends one absolute `map` point at a time and waits for the matching Go2 job to succeed before advancing. Offsets are relative to the starting pose or the current body heading as specified by the instruction. The gateway uses the same origin for `map` and `odom`.
+
+Run the loopback tests from the repository root. They start the production HTTP gateway with simulated odometry, battery, planner and chassis on a temporary local port. They require neither ROS nor a model checkpoint.
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+python -m unittest discover -s robot/tests/unitree_tests -p "*_test.py" -v
+```
+
+For a [deployed Go2](../../robot/deploy/unitree/README.md), start the SSH tunnel and check the device identity, localization, battery, planner and camera with the following command. Preflight sends no waypoint.
+
+```powershell
+$env:PYTHONPATH = 'src;robot'
+$env:UNITREE_SDK_TOKEN = (Get-Content -Raw .venv/unitree.token).Trim()
+python -m uav_agent run --config examples/harness_unitree.json
+```
+
+The example defaults to `execution: "preview"`. Adding `--execute` submits the preview to the planner. On a stationary device the preview can time out because the waypoint executor checks actual odometry for arrival. For physical motion, set `execution` to `live` in a separate configuration, confirm the chassis holds its Sport lease, and supply `--execute`. The Agent cancels its own job on interruption or timeout. A lost connection can prevent cancellation, so check the job on the device before resuming.
+
+Use bounded planar moves. Ordinary movement and return legs do not set a final heading. The Go2 map supplies occupied voxels. Exploration requiring observed free space needs an additional free-space feed.
+
+### Go2 approach and fusion
+
+机载数据接口与标定见[Go2 SDK 说明](../../robot/robot_sdk/unitree/README.md#实机融合接口)。
+
+上层 Go2ApproachAgent 显式执行 find、approach_target、return_home。每段接近只需一次有效的视觉与雷达融合定位。通用融合任务一次定位仍需至少 5 个有效回波。首个合格结果立即用于决策，回波稀疏时最多尝试 4 帧。移动后必须重新定位，里程计坐标系须一致，目标位置与首次定位的偏差不得超过 20 cm。目标停距 0.80 m，以机身中心到目标表面计算。接近距离超过单段限制时分段复核，最多三段，最终复测容差 18 cm。当前集群实机入口使用静态物体策略，执行双帧视觉确认和障碍地图匹配，停距为 1.25 m。搜索与接近共用 2 m 单段上限，接近规划预留 3 cm 定位波动余量，通用融合任务每段重新测距，静态物体任务使用下述策略。
+
+只有带 approach_epoch 的专用航点才启用额外传感器检查与速度上限。局部规划器负责路径、转向和障碍物避让。限速器按里程计剩余距离收紧平移速度，只能降低规划速度。停车信号立即生效。通用融合任务到达后必须再次观测目标。普通航点、返程和键盘控制不携带该标记。模拟测试的 20 Hz 速度控制没有直连 Sport。
+
+#### 实机静态物体的接近与朝向
+
+搜索确认后，在同一站位尝试把已确认的检测框配准到新的同步图像。配准成功可直接融合，换站位或配准失败时重新检测。默认验证目标框。绿色假树实验额外检查树叶颜色。静态采样至少需要 3 个有效匹配点，相机与点云接收时间差最多 100 ms，里程计与点云时间戳差最多 350 ms。保留静止检查、深度分层、垂直跨度和地图匹配。
+
+- **有坐标**。一次有效的视觉雷达定位与当前占据图匹配后，固定目标在 odom 中的位置，沿连线选距目标表面 1.25 m 的停靠点。长距离最多拆为三段，每段最多 1.97 m。到点检查地图坐标系和目标附近 20 cm 内的占据点，以最新里程计计算剩余距离，停距容差 18 cm。该距离是估算值，无法确认物体是否移动。
+- **仅有方位**。用搜索确认时的里程计航向与相机框偏角算出固定方向。弱回波时直接沿此方向下发观察航点，无需先转向。按 0.20–1.25 m 的候选步长从长到短选择落点，落点与占据栅格中心的三维距离小于 0.28 m 时改选更短航点。沿途绕障交给 FAR 和 local planner。中间点不检查直线净空、地面覆盖或最终停距。每段抵达后若机头偏差超过 9°，原地转向再取图。视觉仍匹配但回波不足时继续选点。若短暂未匹配，可沿记忆方向再走一段，最长 0.75 m。再向前需要更新视觉依据。无左右扫视。过近、无可用落点、坐标系变化、耗尽预算都不再推进。
+
+平移由机载规划器控制。静止采样期间姿态发生变化时丢弃该帧，更新采样基准，最多尝试四帧。观察点计入返程路线。
+
+日志 tree_observe 记录航点、方向和是否使用记忆，tree_center 记录到点转向，capture_retry 记录不稳定帧。approach_fix 分别记录框内、离地、投影有效、颜色匹配点数。有效原始点不等同于占据图栅格。原始投影包单独保存在任务 observations 目录，以 cloud_file 关联同一 image 对应的 JPEG。approach_goal 区分分段与停靠，target_heading 记录偏差越界与恢复，target_range 记录到点后的里程计估距。
+
+### Go2 search viewpoints
+
+The Agent checks the gateway's `observation_turn` capability. Only a live-mode gateway advertising this capability can receive a stationary observation turn. Older gateways and previews retain translation-only operation. Install the matching gateway, chassis and SDK modules together. The command is a separate owned job using one current map position as an anchor and `observe_yaw_rad` as the absolute odometry heading. It never sends a translation to ROS FollowWaypoints. The chassis checks odometry, cancelled jobs, lease ownership and nearby occupied voxels. A 5° heading tolerance must hold for 0.35 seconds before completion. An occupied map alone cannot establish that the entire swept area is free.
+
+After a search leg the Agent corrects heading errors over 8° and checks the measured yaw before accepting the view. New locations take priority over additional stationary sector scans. For Go2 find tasks, two distinct positive observations are required. An unresolved box can trigger up to two lateral viewpoint selections per search, subject to the existing action budget, bounds, corridor and clearance checks. The target bearing comes from the image box and camera field of view. The aiming correction is approximate because the RGB box alone gives no reliable depth. Review `alternate_view_requested`, `alternate_view_options`, `observation_turn` and `observation_aligned` events in mission memory.
 
 ## Simulation
 

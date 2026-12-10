@@ -8,7 +8,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .waypoints import Routes, WaypointAction
 
 
-def serve(routes, robot_id, host, port, token, monitor=None, lidar=None):
+def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=None):
+    routes.fusion = fusion
+    routes.lidar = lidar
     class WaypointHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -40,12 +42,16 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None):
                     ready = routes.backend.ready()
                     data = {'kind': 'unitree', 'robot_id': robot_id, 'action': routes.backend.name,
                             'action_available': ready, 'capabilities': ['follow_waypoints', 'cancel_job']}
+                    if fusion is not None:
+                        data['capabilities'].append('fusion_frame')
                     if monitor is not None:
                         data['capabilities'] += ['telemetry', 'front_camera']
                     if lidar is not None:
                         data['capabilities'].append('map3d')
                     if routes.drive is not None:
                         data['capabilities'].append('velocity')
+                        if lidar and callable(getattr(routes.drive, 'turn', None)):
+                            data['capabilities'].append('observation_turn')
                         data['chassis'] = routes.drive.state()
                     if path == '/health':
                         return self._json(dict(data, ok=ready))
@@ -53,6 +59,13 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None):
                         active = routes.active.to_dict() if routes.active else None
                     return self._json({'ok': True, 'state': dict(data, odometry=routes.backend.odometry(),
                                                                   active_job=active, monitor=monitor.state() if monitor else None)})
+                if method == 'GET' and path == '/projection-preview' and monitor and lidar:
+                    from .projection_preview import preview
+                    return self._json(preview(monitor, lidar))
+                if method == 'GET' and path == '/fusion':
+                    if fusion is None:
+                        raise ConnectionError('stamped fusion feed is not configured')
+                    return self._json(fusion.read())
                 if method == 'GET' and path == '/map3d' and lidar is not None:
                     return self._json(lidar.read())
                 if method == 'GET' and path == '/camera' and monitor is not None:
@@ -127,7 +140,13 @@ def run(cfg, host, port, token):
         lidar = LidarMap(node, backend, cfg['mapping'])
         from .planner_map import PlannerMap
         PlannerMap(node, routes, cfg['namespace'])
-    server = serve(routes, cfg['robot_id'], host, port, token, monitor, lidar)
+    fusion = None
+    if cfg.get('fusion', {}).get('enabled'):
+        if lidar is None:
+            raise ValueError('fusion requires registered odom cloud')
+        from .fusion_feed import FusionFeed
+        fusion = FusionFeed(node, backend, lidar, cfg['fusion'])
+    server = serve(routes, cfg['robot_id'], host, port, token, monitor, lidar, fusion)
     thread = threading.Thread(target=executor.spin, daemon=True)
     thread.start()
     try:
