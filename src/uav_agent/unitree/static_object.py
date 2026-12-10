@@ -1,0 +1,342 @@
+"""Go2 stationary objects: visual bearing, projected lidar range and waypoint approach."""
+import asyncio
+import base64
+import json
+import math
+import time
+
+from ..mission import Waypoint
+from ..models import Detection
+from .box_registration import register_box
+from .tree_alignment import CENTER_RAD, TreeAlignment, ViewChange, observation_step, target_bearing, camera_error
+from ..robot import Observation, SkillError
+from .open_search import OpenSearchMap
+from .projection_fusion import GroundContradiction, WeakDepth, project_region, projected_fix
+from .object_vision import comparable, same_region, visual_description, is_surface_target
+from .planner_approach import Go2ApproachAgent
+
+
+class ObjectVerifier:
+    """Associate a confirmed semantic label with a box at a stationary viewpoint."""
+    mode = 'box_depth'
+    locate = staticmethod(projected_fix)
+
+    def __init__(self, model):
+        self.model = model
+        self.reference = None
+
+    def first(self, obs, result):
+        if result.confirmed:
+            box = result.box
+            if not box or len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and
+                                               0 <= box[1] < box[3] <= 1000):
+                return Detection(False, detail='invalid object box', uncertain=True)
+            self.reference = (obs, box)
+        return result
+
+    async def check(self, target, obs, detector):
+        if not self.reference:
+            return self.first(obs, await detector(target, obs))
+        prior, box = self.reference
+        if not comparable(prior, obs):
+            return Detection(False, detail='duplicate or changed view', uncertain=True)
+        # Registration is a spatial prediction, never a second semantic vote.
+        result = await detector(target, obs)
+        if result.confirmed and not same_region(register_box(prior, obs, box) or box, result.box):
+            return Detection(False, result.box, 'independent boxes disagree', uncertain=True)
+        return self.first(obs, result)
+
+
+class StaticObjectAgent(Go2ApproachAgent):
+    """Reuse one fixed target anchor only within its own find/approach pair."""
+    waypoint_prefix = 'object'
+
+    def verifier_for(self, target):
+        return ObjectVerifier(self.model)
+
+    confirmation_attempts = 3
+    exploration_type = OpenSearchMap
+
+    async def _explore(self, plan, step, index):
+        result = await super()._explore(plan, step, index)
+        search = self.exploration
+        if step.skill == 'find' and isinstance(search, OpenSearchMap):
+            cov = search.coverage
+            if cov.reason and result.get('reason') == 'reachable_views_exhausted':
+                result['reason'] = cov.reason
+            self.record('search_budget', plan.revision, moves=cov.moves, looks=cov.looks,
+                        move_limit=cov.move_limit, look_limit=cov.look_limit)
+        return result
+
+    async def _navigate_view(self, plan, view, step, detector, *, subject_approach=False):
+        result = await super()._navigate_view(plan, view, step, detector, subject_approach=subject_approach)
+        if view.orientation is not None and step.skill == 'find':
+            self._recheck_heading(self.last_state)
+        return result
+
+    async def _move_to_view(self, plan, view, step, subject_approach):
+        before = self.skills.waypoints_dispatched
+        try:
+            await super()._move_to_view(plan, view, step, subject_approach)
+        except SkillError:
+            if (isinstance(self.exploration, OpenSearchMap) and step.skill == 'find'
+                    and not subject_approach and view.orientation is None and not view.transit
+                    and self.skills.waypoints_dispatched > before and self.active == view.waypoint.id):
+                self.exploration.defer_neighborhood(view.cell, missed_yaw=view.waypoint.yaw_deg)
+                self.record('defer_search_area', plan.revision, cell=view.cell, seconds=15,
+                            missed_yaw_deg=view.waypoint.yaw_deg)
+            raise
+        # Charge the translation on arrival, even if a subsequent yaw change fails.
+        if isinstance(self.exploration, OpenSearchMap):
+            self.exploration.reached(view)
+
+    async def _inspect_visual_target(self, plan, view_id, step, detector, *, prechecked=None):
+        if step.skill != 'find':
+            return await super()._inspect_visual_target(plan, view_id, step, detector, prechecked=prechecked)
+        verifier = self.verifier_for(step.text)
+        if prechecked:
+            obs, result, latency = prechecked
+            prechecked = obs, verifier.first(obs, result), latency
+
+        async def check(target, observation):
+            return await verifier.check(target, observation, detector)
+
+        matched = await super()._inspect_visual_target(plan, view_id, step, check, prechecked=prechecked)
+        if matched and verifier.reference and await self._ground_conflict(plan, step.text, verifier.reference):
+            self.evidence = []
+            self._alternate_hint = None
+            self._aim_heading = self._aim_xy = None
+            matched = False
+        if isinstance(self.exploration, OpenSearchMap):
+            self.exploration.coverage.looks += 1
+            if matched and verifier.reference:
+                self.exploration.observe_frame(self.skills.frame, verifier.reference[0])
+                if self.exploration.last_map:
+                    self.exploration.update_coverage(self.skills.frame, self.exploration.last_map)
+        self._target_reference = verifier.reference if matched else None
+        return matched
+
+    async def _ground_conflict(self, plan, target, reference):
+        # Only positive evidence against a raised object can veto a visual match.
+        label = visual_description(target)
+        if is_surface_target(label):
+            return False
+        prior, box = reference
+        packet = await self._current(self.skills.robot.projection_frame(), plan)
+        pose = packet['pose']
+        x,y,z,w = pose['orientation_xyzw']
+        yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+        obs = Observation(base64.b64decode(packet['jpeg']), {}, tuple(pose['position']),
+                          yaw, self.last_state['odom_epoch'], time.time())
+        hint = box if prior.jpeg == obs.jpeg and prior.epoch == obs.epoch else register_box(prior, obs, box)
+        if not hint:
+            return False
+        stats = {}
+        try:
+            project_region(packet, hint, stats=stats)
+        except GroundContradiction as exc:
+            self.record('target_rejected', plan.revision, target=target, description=label,
+                        reason=str(exc), box_1000=hint, **stats)
+            return True
+        except SkillError as exc:
+            # The approach must still validate its own synchronized capture.
+            self.record('ground_check_unavailable', plan.revision, reason=str(exc))
+        return False
+
+    async def _execute_step(self, plan, index, step):
+        if step.skill == 'find':
+            self._target_reference = None
+        if step.skill != 'approach_target':
+            return await super()._execute_step(plan, index, step)
+        self._aim_xy = self._aim_heading = None
+        last = None
+
+        async def monitor(goal, state):
+            nonlocal last
+            if self._aim_heading is None or not self.skills.robot.approach_epoch:
+                return
+            bearing = target_bearing(state, self._aim_xy, self._aim_heading)
+            error = math.remainder(bearing-state['heading'], math.tau)
+            outside = abs(error) > CENTER_RAD
+            if last != (goal['id'], outside):
+                self.record('target_heading', plan.revision, goal_id=goal['id'],
+                            correction_deg=round(math.degrees(error), 1), outside=outside)
+                last = goal['id'], outside
+
+        self.skills.bearing_monitor = monitor
+        try:
+            return await super()._execute_step(plan, index, step)
+        finally:
+            self.skills.bearing_monitor = None
+            self._aim_xy = self._aim_heading = None
+            self._target_reference = None
+
+    async def _after_approach_leg(self, plan, target, stamp, anchor, epoch):
+        # A static object already has a map coordinate. Do not require another
+        # VLM vote or another set of foliage returns for each short leg.
+        state = await self._current(self.skills._localized(moving=True), plan)
+        bearing = target_bearing(state, anchor, None)
+        if abs(math.remainder(bearing-state['heading'], math.tau)) > CENTER_RAD:
+            turn = ViewChange(bearing, stamp, epoch.removeprefix('static:'), state, True)
+            await self._change_view(plan, turn, 'fixed_'+str(self.skills.waypoints_dispatched))
+            state = await self._current(self.skills._localized(moving=True), plan)
+        scan = await self._current(self.skills.robot.local_map(), plan)
+        if (scan.get('status') != 'ready' or scan.get('frame_id') != 'odom'
+                or 'static:'+scan['epoch'] != epoch):
+            raise SkillError('fixed target map changed')
+        if not any(math.dist(p[:2], anchor) < .20 for p in scan['occupied']):
+            # Recover in place only. The caller still checks the original anchor.
+            return await self._locate(plan, target, stamp, bearing=bearing, epoch=scan['epoch'])
+        self.record('target_range', plan.revision, distance_m=math.dist(state['position'][:2], anchor),
+                    source='fixed_odom')
+        return anchor, epoch, stamp, state
+
+    async def _locate(self, plan, target, previous_stamp=0., *, bearing=None, epoch=None):
+        alignment = TreeAlignment(allow_steps=previous_stamp == 0.)
+        alignment.bearing = bearing
+        if epoch is not None:
+            alignment.check_epoch(epoch)
+        reference = getattr(self, '_target_reference', None)
+        if reference:
+            prior, box = reference
+            alignment.remember(prior.heading + camera_error(box))
+        stamp = previous_stamp
+        budget = min(11, getattr(getattr(self, 'mission', None), 'max_actions', 11))
+        for index in range(budget):
+            result = await self._sample_object(plan, target, stamp, alignment)
+            if not isinstance(result, ViewChange):
+                return result
+            if index+1 >= budget:
+                break
+            stamp = result.stamp
+            await self._change_view(plan, result, index)
+        raise SkillError('object observation budget exhausted')
+
+    async def _change_view(self, plan, change, index):
+        robot, frame = self.skills.robot, self.skills.frame
+        pos = change.state['position']
+        dest = pos
+        if not change.turn:
+            scan = await self._current(robot.local_map(), plan)
+            dest = observation_step(scan, change, self.mission.max_leg_m)
+        local = frame.to_local(dest)
+        yaw = math.degrees(math.remainder(change.heading-frame.heading, math.tau))
+        if not self.mission.contains(local):
+            raise SkillError('object observation outside mission bounds')
+        if self.deadline - asyncio.get_running_loop().time() < 35 + 10*len(self._return_route):
+            raise SkillError('reserving time for return')
+        kind = self.waypoint_prefix + ('_center' if change.turn else '_observe')
+        self.record(kind, plan.revision, offset=local, leg_m=math.dist(pos, dest),
+                    remembered=change.remembered, bearing_rad=change.heading,
+                    correction_deg=math.degrees(math.remainder(change.heading-change.state['heading'], math.tau)))
+        self._assert_current(plan)
+        robot.approach_epoch = None if change.turn else 'static:' + change.epoch
+        try:
+            await self._navigate_waypoint(plan, Waypoint(f'{kind}_{index}', local, yaw),
+                                          turn_only=change.turn, view_pose=not change.turn)
+        finally:
+            robot.approach_epoch = None
+        # FAR controls the arrival yaw. Restore the line of sight before reacquiring.
+        state = await self._current(self.skills._localized(moving=True), plan)
+        error = math.remainder(change.heading-state['heading'], math.tau)
+        if abs(error) > CENTER_RAD:
+            if change.turn:
+                raise SkillError('object alignment did not converge')
+            await self._change_view(plan, ViewChange(change.heading, change.stamp,
+                                                     change.epoch, state, True), index)
+
+    async def _sample_object(self, plan, target, previous_stamp, alignment):
+        robot = self.skills.robot
+        start = await self._current(self.skills._localized(moving=True),plan)
+        verifier = self.verifier_for(target)
+        verifier.reference = getattr(self, "_target_reference", None)
+        self._target_reference = None
+        await self._current(asyncio.sleep(.65),plan)
+        for i in range(4):
+            if i:
+                await self._current(asyncio.sleep(.60),plan)
+                start = await self._current(self.skills._localized(moving=True),plan)
+            packet = await self._current(robot.projection_frame(),plan)
+            alignment.check_epoch(packet['epoch'])
+            pose,ts = packet['pose'],packet['cloud_stamp']
+            if ts-previous_stamp<.55:
+                continue
+            previous_stamp = ts
+            qx, qy, qz, qw = pose['orientation_xyzw']
+            capture_yaw = math.atan2(2*(qw*qz+qx*qy), 1-2*(qy*qy+qz*qz))
+            if abs(math.remainder(capture_yaw-start['heading'], math.tau)) > .06:
+                continue  # Queued image from before the turn.
+            obs = Observation(base64.b64decode(packet['jpeg']),{},tuple(pose['position']),
+                              start['heading'],start['odom_epoch'],time.time())
+            # Keep the original semantic decision while it is possible to
+            # register this fresh image. Re-detect only at a new or lost view.
+            hint = None
+            if verifier.reference:
+                prior, box = verifier.reference
+                hint = register_box(prior, obs, box)
+                if prior.jpeg == obs.jpeg:
+                    continue
+            if hint:
+                detection = Detection(True, hint, 'registered search box')
+            else:
+                detection = verifier.first(obs, await self._current(self.model.detect(target, obs), plan))
+            state = await self._current(self.skills._localized(moving=True),plan)
+            if (not 0 <= state['odom_stamp_s']-ts <= 6 or math.dist(state['position'],start['position'])>.04
+                    or math.dist(obs.pose,start['position'])>.04
+                    or abs(math.remainder(state['heading']-start['heading'],math.tau))>.05):
+                self.record('capture_retry', plan.revision, attempt=i+1, reason='stationary capture pose changed')
+                verifier.reference = None
+                continue
+            image = self.memory.store_image(obs)
+            stats = dict(target=target, fusion_mode=verifier.mode, box_1000=detection.box, cloud_stamp=ts, visual_check=detection.detail)
+            directory = getattr(self.memory, 'directory', None)
+            if directory is not None:
+                path = directory / 'observations' / f'{image}-{ts:.6f}.json'
+                try:
+                    path.write_text(json.dumps({k: v for k,v in packet.items() if k != 'jpeg'}),
+                                    encoding='utf8')
+                    stats['cloud_file'] = path.name
+                except OSError as exc:
+                    self.record('cloud_log_error', plan.revision, reason=str(exc))
+            try:
+                if not detection.confirmed or not detection.box:
+                    raise SkillError('target lost at observation point')
+                alignment.check_bearing(detection.box, state)
+            except SkillError as exc:
+                self.record('approach_fix', plan.revision, reason=str(exc), image=image,
+                            skew_ms=packet['skew_ms'], **stats)
+                change = alignment.consider(None, state, ts, sparse=True)
+                if change:
+                    self._aim_heading = change.heading
+                    return change
+                verifier.reference = None
+                continue
+            try:
+                xy,n = verifier.locate(packet, detection.box, stats=stats)
+            except GroundContradiction as exc:
+                self._aim_heading = self._aim_xy = self._target_reference = None
+                self.record('approach_fix', plan.revision, reason=str(exc), image=image,
+                            skew_ms=packet['skew_ms'], **stats)
+                raise
+            except WeakDepth as exc:
+                self.record('approach_fix', plan.revision, reason=str(exc), image=image,
+                            skew_ms=packet['skew_ms'], **stats)
+                change = alignment.consider(detection.box, state, ts, sparse=True)
+                if change:
+                    self._aim_heading = change.heading
+                    return change
+                continue
+            except SkillError as exc:
+                self.record('approach_fix',plan.revision,reason=str(exc),image=image,skew_ms=packet['skew_ms'],**stats)
+                if hint:
+                    verifier.reference = None
+                continue
+            m = await self._current(robot.local_map(),plan)
+            if m['epoch']!=packet['epoch'] or not any(math.dist(p[:2],xy)<.20 for p in m['occupied']):
+                raise SkillError('no matching obstacle in current odom map')
+            self._aim_xy = xy
+            self._aim_heading = target_bearing(state, xy, None)
+            self.record('approach_fix',plan.revision,target_xy=xy,returns=n,**stats,
+                        image=image,skew_ms=packet['skew_ms'],reason='stationary lidar')
+            return xy, 'static:'+packet['epoch'], ts, state
+        raise SkillError('no usable observation or supported approach direction')

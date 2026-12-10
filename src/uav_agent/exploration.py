@@ -208,6 +208,19 @@ class ExplorationMap:
                     seen.add((x, y))
         return seen
 
+    prefer_translation = False
+
+    def _position_filter(self, state, local_map, obstacles, height):
+        """Optional additional clearance check, computed once per map snapshot."""
+        return None
+
+    def _preferred_views(self, current, near, position, obstacles):
+        """Optional shortlist built only from eligible neighboring cells."""
+        return None
+
+    def _allow_bearings(self, state):
+        return True
+
     def unknown_cells(self, frame: MissionFrame, height: float) -> int:
         low, high = self.mission.lower, self.mission.upper
         corners = [
@@ -303,6 +316,7 @@ class ExplorationMap:
         height = round(current[2] if search_height is None else search_height, 3)
         obstacles = self._obstacles(frame, local_map)
         min_leg_m = 0.25
+        accept = self._position_filter(state, local_map, obstacles, height)
         search_radius = math.ceil(self.mission.max_leg_m / step) + 1
         grid_trace = [] if trace is not None else None
         checks = {} if blocked_details is not None else None
@@ -322,7 +336,7 @@ class ExplorationMap:
         @lru_cache(maxsize=None)
         def clear(grid: tuple[int, int]) -> tuple[bool, float | None]:
             endpoint = position(grid)
-            if grid in self.unreachable or not contains_endpoint(endpoint):
+            if grid in self.unreachable or not contains_endpoint(endpoint) or (accept and not accept(endpoint)):
                 return False, None
             if not len(obstacles):
                 return True, None
@@ -477,6 +491,10 @@ class ExplorationMap:
                     branch=branch,
                 )
             return views
+
+        preferred = self._preferred_views(current, near, position, obstacles)
+        if preferred:
+            return finish(*preferred)
 
         exploring_frontiers = self.mission.exploration_strategy == 'frontier' and subject_bearing_deg is None
         if self.mission.exploration_strategy == 'frontier' and free_space is not None:
@@ -667,6 +685,8 @@ class ExplorationMap:
 
         def unobserved_bearings(grid: tuple[int, int]) -> list[tuple[int, int]]:
             origin = current if grid == cell else position(grid)
+            if not self._allow_bearings(state) or (accept and not accept(origin)):
+                return []
             options = []
             for direction in range(4):
                 yaw = direction * 90.0
@@ -688,7 +708,8 @@ class ExplorationMap:
 
         # Budget one extra bearing per new spatial sector beyond the takeoff area.
         if (
-            subject_bearing_deg is None
+            not (self.prefer_translation and candidates)
+            and subject_bearing_deg is None
             and math.hypot(*current[:2]) >= 2 * step
             and self.sector(cell) not in self.scanned_sectors
         ):

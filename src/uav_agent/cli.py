@@ -46,7 +46,12 @@ def _profile(raw: dict) -> RobotProfile:
         raise ValueError(f'{device} has an unknown capability')
     if not {'waypoint', 'camera'} <= capabilities:
         raise ValueError(f'{device} needs waypoint and camera for search')
-    backends = frozenset(raw.get('allowed_backends', ['ego_planner']))
+    unitree = raw.get('provider') == 'unitree'
+    backends = frozenset(raw.get('allowed_backends', ['unitree' if unitree else 'ego_planner']))
+    if not unitree and 'unitree' in backends:
+        raise ValueError('the unitree backend requires an explicit unitree provider')
+    if unitree and (capabilities - {'waypoint', 'camera', 'map3d'} or backends != {'unitree'}):
+        raise ValueError(f'{device} requires the unitree backend and waypoint, camera, optional map3d')
     if not backends or any(not isinstance(value, str) for value in backends):
         raise ValueError(f'{device} has invalid allowed_backends')
     battery = number(raw.get('min_battery', DEFAULT_BATTERY_FRACTION), 'min_battery')
@@ -273,39 +278,47 @@ async def _run_mission(
                 {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
             )
             device_mission = parser.parse({**mission_config, **raw['mission'], **objective})
-        robot = SdkRobot(
-            *_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
-            include_free=instruction_mode and device_mission.require_observed_free,
-            include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth',
-        )
-        initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
-        maps = None
-        if 'saved_maps' in cfg:
-            from .map_skills import MapSkills
-
-            settings = cfg['saved_maps']
-            if not isinstance(settings, dict) or not isinstance(settings.get('directory'), str):
-                raise ValueError('saved_maps.directory must be a local directory path')
-            directory = (args.config.resolve().parent / settings['directory']).resolve()
-            timeout = settings.get('localization_timeout_s', 30)
-            if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 5 <= timeout <= 120:
-                raise ValueError('saved_maps.localization_timeout_s must be 5–120 seconds')
-            maps = MapSkills(
-                robot, profile.id, directory, initial=settings.get('initial'), localization_timeout_s=timeout
+        if raw.get('provider') == 'unitree':
+            from .unitree.instruction_agent import Go2InstructionAgent
+            from .unitree.robot import Go2Skills, UnitreeRobot
+            skills_type, instruction_type = Go2Skills, Go2InstructionAgent
+            if not instruction_mode and any(p.offset[2] or p.yaw_deg for p in device_mission.waypoints):
+                raise ValueError('Go2 named waypoints must use planar offsets and no requested yaw')
+            robot = UnitreeRobot(raw['host'], int(raw.get('port', 8810)), require_env(raw['token_env']),
+                                 robot_id=raw.get('robot_id', profile.id), execution=raw.get('execution', 'preview'),
+                                 min_battery=profile.min_battery)
+            skills = skills_type(robot, profile, device_mission)
+        else:
+            instruction_type = InstructionAgent
+            robot = SdkRobot(
+                *_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
+                include_free=instruction_mode and device_mission.require_observed_free,
+                include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth',
             )
-            if maps.initial is not None:
-                maps.validate_name(maps.initial, exists=True)
-            if map_sessions is not None:
-                map_sessions.append(maps)
-        args_for_agent = (
-            RobotSkills(robot, profile, device_mission, maps=maps),
-            models[key],
-            PlanInbox(initial),
-            memory,
-        )
+            maps = None
+            if 'saved_maps' in cfg:
+                from .map_skills import MapSkills
+
+                settings = cfg['saved_maps']
+                if not isinstance(settings, dict) or not isinstance(settings.get('directory'), str):
+                    raise ValueError('saved_maps.directory must be a local directory path')
+                directory = (args.config.resolve().parent / settings['directory']).resolve()
+                timeout = settings.get('localization_timeout_s', 30)
+                if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 5 <= timeout <= 120:
+                    raise ValueError('saved_maps.localization_timeout_s must be 5–120 seconds')
+                maps = MapSkills(
+                    robot, profile.id, directory, initial=settings.get('initial'), localization_timeout_s=timeout
+                )
+                if maps.initial is not None:
+                    maps.validate_name(maps.initial, exists=True)
+                if map_sessions is not None:
+                    map_sessions.append(maps)
+            skills = RobotSkills(robot, profile, device_mission, maps=maps)
+        initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
+        args_for_agent = skills, models[key], PlanInbox(initial), memory
         if instruction_mode:
             detector = OpenVocabularyDetector(cfg['open_vocabulary']) if 'open_vocabulary' in cfg else None
-            agent = InstructionAgent(*args_for_agent, open_detector=detector)
+            agent = instruction_type(*args_for_agent, open_detector=detector)
         else:
             agent = EdgeAgent(*args_for_agent)
         agents[profile.id] = agent
@@ -339,7 +352,9 @@ async def _run_mission(
     if instruction_mode:
         agent = next(iter(agents.values()))
         steps = await agent.compile()
-        await next(iter(models.values())).warm_up()
+        if agent.skills.profile.allowed_backends != {'unitree'} or any(
+                step.skill not in ('move', 'return_home', 'wait', 'status') for step in steps):
+            await next(iter(models.values())).warm_up()
         visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
         if agent.open_detector and visual_targets:
             agent.open_detector.prepare_targets(visual_targets)

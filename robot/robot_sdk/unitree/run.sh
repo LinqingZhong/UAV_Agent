@@ -6,6 +6,7 @@ project=${GO2_PROJECT:-$HOME/uav_agent}
 [ ! -r "$project/go2.env" ] || source "$project/go2.env"
 source "${UNITREE_ROS_SETUP:-$HOME/unitree_ros2/setup.sh}"
 source "${AUTONOMY_SETUP:-$HOME/autonomy_stack_go2/install/setup.bash}"
+if [[ ${1:-gateway} == planner && -n ${GO2_FAR_SETUP:-} ]]; then source "$GO2_FAR_SETUP"; fi
 source "${GO2_EXECUTOR_SETUP:-$here/go2_ws/install/local_setup.bash}"
 cd "$here/.."
 component=${1:-gateway}

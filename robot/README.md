@@ -16,7 +16,7 @@ robot_sdk/
 deploy/owl/         robot.json、uav.sh（机上一键启停）、systemd service、机上/本机部署脚本、详细 README
 deploy/unitree/      Go2 环境安装、远端部署脚本和用户级 systemd 服务
 tests/              SDK 单元测试和集群控制台端到端测试
-tests/unitree_tests/ Go2 模拟网关、点云、航点及底盘接口测试
+tests/unitree_tests/ Go2 机载 SDK 测试、工作站 Agent 仿真及离线回放
 flight_tests/       真机测试脚本（机上 ~/uav_agent/tests/）：read_only_check.sh 只读检查、flight_test.sh 分步试飞
 ```
 

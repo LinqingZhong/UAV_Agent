@@ -736,6 +736,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         fleet = self.server.fleet
+        go2_console = getattr(self.server, 'agent_only', False)
+        agent = self.server.agent
         try:
             if method == 'GET' and path in self.server.assets:
                 content, mime = self.server.assets[path]
@@ -744,12 +746,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(
                     {
                         'devices': fleet.state(),
+                        **({'agent': agent.snapshot()} if go2_console else {}),
                         'config_changed': self.configuration_changed(),
                         'source_changed': self.server.source_changed(),
                     }
                 )
             if method == 'GET' and path == '/api/maps':
                 return self.send(fleet.maps.view())
+            if go2_console and method == 'POST' and path != '/api/agent':
+                raise FleetError('此控制台由 Go2 Agent 独占控制')
+            if method == 'GET' and path == '/api/far':
+                monitor = getattr(self.server, 'far', None)
+                return self.send(monitor.snapshot() if monitor else {'disabled': True})
             if path == '/api/agent' or path.startswith('/api/agent/'):
                 service = self.server.agent
                 if service is None:
@@ -764,12 +772,21 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(self.rfile.read(size))
                     if not isinstance(body, dict):
                         raise FleetError('请求必须是 JSON 对象')
+                if go2_console:
+                    if path != '/api/agent':
+                        return self.send({'error': '找不到接口'}, status=404)
+                    return self.send(agent.submit(body) if method == 'POST' else agent.snapshot())
                 result = service.api(method, path, url.query, body)
                 return self.send(result, 'image/jpeg') if isinstance(result, bytes) else self.send(result)
             if path.startswith('/api/survey') and self.survey_api(
                 method, path, parse_qs(url.query), fleet.survey
             ):
                 return
+            if method == "GET" and path.startswith("/api/projection-preview/"):
+                device = fleet.devices.get(path.rsplit("/", 1)[-1])
+                if device and device.sdk and isinstance(device.link, UnitreeLink):
+                    return self.send(device.link.request("/projection-preview", timeout=2.5))
+                raise FleetError("需要在线的 Go2 网关")
             if method == 'GET' and path.startswith('/api/camera/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:
