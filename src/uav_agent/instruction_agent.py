@@ -29,10 +29,14 @@ def approach_bearing(observation: Observation, box: tuple[int, int, int, int], f
 class InstructionAgent(EdgeAgent):
     """Execute an interpreted instruction with locally generated views and the existing SDK skills."""
 
+    exploration_type = ExplorationMap
+    initial_rear_view = True
+    observation_attempts = 2
+
     def __init__(self, skills: RobotSkills, model: InstructionModel, inbox: PlanInbox, memory: MissionMemory,
                  *, trace_views: bool = False, open_detector: OpenVocabularyDetector | None = None):
         super().__init__(skills, model, inbox, memory)
-        self.exploration = ExplorationMap(self.mission, skills.profile.camera_horizontal_fov_deg)
+        self.exploration = self.exploration_type(self.mission, skills.profile.camera_horizontal_fov_deg)
         self.steps: tuple[Step, ...] = ()
         self.results: list[dict] = []
         self.captures: list[dict] = []
@@ -598,6 +602,14 @@ class InstructionAgent(EdgeAgent):
                     photo.cancel()
                 await asyncio.gather(photo, return_exceptions=True)
 
+    def _candidate_views(self, plan, frame, local_map, trace, bearing, retreat):
+        return self.exploration.candidates(frame, self.last_state, local_map, self._search_height,
+                                           trace=trace, subject_bearing_deg=bearing, retreat_from_subject=retreat)
+
+    def _failed_search_action(self, plan, step):
+        self._view_failures += 1
+        return False
+
     async def _explore(self, plan: Assignment, step: Step, index: int) -> dict:
         initial_map = await self._current(self.skills.read_exploration_map(), plan)
         if initial_map.get('status') != 'ready':
@@ -609,7 +621,8 @@ class InstructionAgent(EdgeAgent):
             self._search_height = frame.to_local(point3(self.last_state['position'], 'search position'))[2]
         captures_before = self._captures_before
         detector = self._visual_detector(step) if step.skill in VISUAL_TARGET_SKILLS else None
-        rear_view_pending = detector is not None and self.mission.exploration_strategy != 'frontier'
+        rear_view_pending = (self.initial_rear_view and detector is not None
+                             and self.mission.exploration_strategy != 'frontier')
         if detector and index not in self._recall_attempted:
             recalled = await self._recall_visual_target(plan, step)
             if recalled is not None:
@@ -686,11 +699,12 @@ class InstructionAgent(EdgeAgent):
                 except RobotUnavailable:
                     raise
                 except SkillError as exc:
-                    self._view_failures += 1
                     self.failures[id_] += 1
                     self._current_attempts[id_] += 1
                     self.record('skill_failed', plan.revision, waypoint=id_, error=str(exc)[:240])
-                    if self._current_attempts[id_] < 2:
+                    if self._failed_search_action(plan, step):
+                        return self._exploration_result(step, 'search_retry_limit', captures_before)
+                    if self._current_attempts[id_] < self.observation_attempts:
                         continue
                     self.exploration.mark_observed(local_position, local_heading)
             if self.actions + 2 > self._exploration_limit:
@@ -738,8 +752,7 @@ class InstructionAgent(EdgeAgent):
                 views = [rear]
                 trace = None
             else:
-                views = self.exploration.candidates(frame, self.last_state, local_map, self._search_height,
-                                                    trace=trace, subject_bearing_deg=bearing, retreat_from_subject=retreat)
+                views = self._candidate_views(plan, frame, local_map, trace, bearing, retreat)
                 if trace is not None:
                     self.view_traces.append(trace)
             if not views:
@@ -767,18 +780,20 @@ class InstructionAgent(EdgeAgent):
             except RobotUnavailable:
                 raise
             except UnconfirmedCorridor as exc:
-                self._view_failures += 1
                 if view is not approach:
                     self.exploration.retry_after[view.cell] = time.monotonic() + 3.0
                 self.record('view_corridor_unconfirmed', plan.revision, waypoint=self.active, error=str(exc)[:240])
+                if self._failed_search_action(plan, step):
+                    return self._exploration_result(step, 'search_retry_limit', captures_before)
             except SkillError as exc:
-                self._view_failures += 1
                 self.failures[self.active] += 1
                 if view.orientation is not None:
                     self.exploration.failed_looks.add((view.cell, view.orientation))
                 elif view is not approach:
                     self.exploration.unreachable.add(view.cell)
                 self.record('skill_failed', plan.revision, waypoint=self.active, error=str(exc)[:240])
+                if self._failed_search_action(plan, step):
+                    return self._exploration_result(step, 'search_retry_limit', captures_before)
         return self._exploration_result(step, 'exploration_budget_reached', captures_before)
 
     def _exploration_result(self, step: Step, reason: str, captures_before: int) -> dict:
@@ -929,7 +944,7 @@ class InstructionAgent(EdgeAgent):
             return {'status': 'inconclusive', 'reason': self._return_reason}
         if step.skill in EXPLORATION_SKILLS:
             if self._exploration_step != index:
-                self.exploration = ExplorationMap(self.mission, self.skills.profile.camera_horizontal_fov_deg)
+                self.exploration = self.exploration_type(self.mission, self.skills.profile.camera_horizontal_fov_deg)
                 self._current_attempts.clear()
                 self._view_failures = 0
                 self._exploration_step = index

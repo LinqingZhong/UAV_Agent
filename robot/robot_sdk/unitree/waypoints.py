@@ -8,7 +8,7 @@ import uuid
 
 
 def route_params(params):
-    if set(params) - {'frame', 'points', 'task_id', 'execution'}:
+    if set(params) - {'frame', 'points', 'task_id', 'execution', 'observe_yaw_rad', 'approach_epoch'}:
         raise ValueError('unknown waypoint parameter')
     frame = params.get('frame')
     if frame not in ('base_link', 'map'):
@@ -31,7 +31,20 @@ def route_params(params):
     execution = params.get('execution', 'preview')
     if execution not in ('preview','live'):
         raise ValueError('execution must be preview or live')
-    return {'frame': frame, 'points': normalized, 'task_id': task_id, 'execution': execution}
+    result = {'frame': frame, 'points': normalized, 'task_id': task_id, 'execution': execution}
+    if 'approach_epoch' in params:
+        epoch = params['approach_epoch']
+        if (frame != 'map' or len(points) != 1 or execution != 'live' or not task_id
+                or not isinstance(epoch,str) or not epoch or 'observe_yaw_rad' in params):
+            raise ValueError('expected one live fusion waypoint with epoch and task_id')
+        result['approach_epoch'] = epoch
+    if 'observe_yaw_rad' in params:
+        angle = params['observe_yaw_rad']
+        if (frame != 'map' or len(points) != 1 or execution != 'live' or not task_id
+                or type(angle) not in (int, float) or not -math.pi <= angle <= math.pi):
+            raise ValueError('expected one live odom anchor, task_id and absolute yaw in radians')
+        result['observe_yaw_rad'] = angle
+    return result
 
 
 class RouteJob:
@@ -70,7 +83,14 @@ class Routes:
         self.tasks = {}
         self.active = None
         self.drive = None
+        self.lidar = self.fusion = None
         self.changed = threading.Condition()
+
+    def approach_source(self, epoch):
+        if epoch.startswith('static:') and self.lidar is not None:
+            from .projection_preview import StaticTargetGuard
+            return StaticTargetGuard(self.lidar)
+        return self.fusion
 
     def submit(self, params):
         params = route_params(params)
@@ -93,6 +113,12 @@ class Routes:
                 reason = self.drive.reason()
                 if reason:
                     raise ConnectionError(reason)
+            if 'observe_yaw_rad' in params and (not self.lidar or not callable(getattr(self.drive, 'turn', None))):
+                raise ConnectionError('observation turns unavailable')
+            if 'approach_epoch' in params:
+                feed = self.approach_source(params['approach_epoch'])
+                if not feed or feed.sample()[0] != params['approach_epoch']:
+                    raise ConnectionError('fusion unavailable or reset')
             job = RouteJob(params)
             if params['execution'] == 'live':
                 job.drive_epoch = self.drive.lease_epoch
@@ -108,7 +134,11 @@ class Routes:
                 for key, value in values.items():
                     setattr(job, key, value)
         try:
-            status, missed = self.backend.follow(job.params, job.cancel, update)
+            if 'observe_yaw_rad' in job.params:
+                from .observation_turn import align
+                status, missed = align(self, job)
+            else:
+                status, missed = self.backend.follow(job.params, job.cancel, update)
             phase = {4: 'succeeded', 5: 'canceled', 6: 'aborted'}.get(status, 'unknown')
             result = {'ros_status': status, 'missed_waypoints': missed}
             ok = phase == 'succeeded' and not missed
@@ -116,6 +146,8 @@ class Routes:
         except Exception as exc:
             phase, result, ok, error = 'failed', None, False, {'message': str(exc)}
         with self.changed:
+            if job.cancel.is_set() and ok:
+                phase, ok, error = 'canceled', False, {'message': 'canceled before completion'}
             job.status, job.phase = ('done' if ok else 'error'), phase
             job.result, job.error, job.t1 = result, error, time.time()
             if self.drive and job.params['execution'] == 'live':
@@ -145,15 +177,10 @@ def future_event(future):
     return ready
 
 
-class WaypointAction:
-    def __init__(self, node, namespace, odom_topic):
-        from nav2_msgs.action import FollowWaypoints
+class OdometryFeed:
+    def __init__(self, node, odom_topic):
         from nav_msgs.msg import Odometry
-        from rclpy.action import ActionClient
         from rclpy.qos import qos_profile_sensor_data
-        self.node = node
-        self.name = namespace.rstrip('/') + '/follow_waypoints'
-        self.client = ActionClient(node, FollowWaypoints, self.name)
         self.odom = None
         self.pose_history = deque(maxlen=150)
         self.odom_sub = node.create_subscription(Odometry, odom_topic, self._odom, qos_profile_sensor_data)
@@ -182,6 +209,16 @@ class WaypointAction:
     def odometry(self):
         sample = self.odom
         return dict(sample[1], received_age_s=round(time.monotonic() - sample[0], 3)) if sample else None
+
+
+class WaypointAction(OdometryFeed):
+    def __init__(self, node, namespace, odom_topic):
+        from nav2_msgs.action import FollowWaypoints
+        from rclpy.action import ActionClient
+        super().__init__(node, odom_topic)
+        self.node = node
+        self.name = namespace.rstrip('/') + '/follow_waypoints'
+        self.client = ActionClient(node, FollowWaypoints, self.name)
 
     def ready(self):
         return self.client.server_is_ready()

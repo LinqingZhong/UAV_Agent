@@ -30,6 +30,81 @@
     </aside>
 
     <div class="workspace">
+      <section id="far-panel" class="panel" hidden aria-label="Go2 FAR 地形与航点">
+        <div class="panel-header"><div><h2>FAR 地形与航点</h2><small id="far-source" class="muted"></small></div>
+          <div class="header-actions"><span id="far-state" class="pill">等待数据</span>
+            <button class="button" id="far-freeze">冻结</button><button class="button" id="far-reset">复位</button></div>
+        </div>
+        <div id="far-layers"></div>
+        <canvas id="far-map" aria-label="FAR 俯视图，滚轮缩放、拖动平移、点击查点"></canvas>
+        <div id="far-points" aria-label="历史航点"></div>
+        <div id="far-info"></div>
+        <div class="muted" id="far-note">滚轮缩放 · 拖动平移 · 点击查点　空白表示缺少观测，绿色为 FAR 空闲采样，未验证整条路线。</div>
+      </section>
+      <section id="agent-panel" class="panel" hidden aria-labelledby="agent-heading">
+        <div class="panel-header">
+          <div><h2 id="agent-heading">Agent 任务</h2><p id="agent-model" class="muted"></p></div>
+          <span class="pill" id="agent-state" role="status"></span>
+        </div>
+        <form id="agent-form">
+          <textarea id="agent-text" rows="2" maxlength="400" required aria-label="自然语言任务">向前移动1米，然后观察当前画面，然后返回起点</textarea>
+          <div class="header-actions">
+            <button class="button primary" id="agent-run">执行仿真</button>
+            <button class="button stop" id="agent-stop" type="button" disabled>取消</button>
+          </div>
+        </form>
+        <div id="go2-live-help" hidden>
+          <span>可直接输入“到达蓝色水瓶，然后返回起点”。仅用于静止物体，目标停靠距离约 1.25 米。未指定返程时停在终点。</span>
+          <button class="button" id="go2-compare" type="button">仅对比拆解</button>
+          <div id="go2-results" hidden>
+            <p>整句模型原始输出（仅对照，不执行）</p><code id="go2-raw"></code>
+            <p>实机候选计划（模型与规则校验）</p><div id="go2-hybrid"></div>
+          </div>
+          <div id="go2-feedback" role="status"></div>
+        </div>
+        <dialog id="go2-confirm" aria-labelledby="go2-review-title">
+          <h3 id="go2-review-title">Go2 实机 · 确认执行计划</h3>
+          <p id="go2-original"></p>
+          <ol id="go2-steps"></ol>
+          <p id="go2-warning"></p>
+          <div class="header-actions">
+            <button type="button" class="button" id="go2-back" autofocus>返回编辑</button>
+            <button type="button" class="button primary" id="go2-start">确认启动实机</button>
+          </div>
+        </dialog>
+        <div class="agent-body">
+          <div class="task-lidar">
+            <div class="map-heading"><h3 id="task-map-title">地面轨迹</h3><span class="muted task-grid">每格 0.5 m</span></div>
+            <div class="task-map-box">
+              <canvas id="agent-track" width="600" height="480" aria-label="仿真轨迹与航点"></canvas>
+              <div class="task-tools" hidden>
+                <button data-zoom="1.3" aria-label="放大">＋</button><button data-zoom="0.769" aria-label="缩小">−</button><button data-zoom="fit">全图</button>
+              </div>
+            </div>
+            <div class="task-legend" hidden>
+              <button data-layer="seen" aria-pressed="true" style="--ink:#7cc99b">已观察</button>
+              <button data-layer="hidden" aria-pressed="true" style="--ink:#e6b54a">遮挡盲区</button>
+              <button data-layer="camera" aria-pressed="true" style="--ink:#3980d1">当前视野</button>
+              <button data-layer="cells" aria-pressed="true" style="--ink:#ac6448">雷达障碍</button>
+              <button data-layer="global" aria-pressed="true" style="--ink:#3864d4">全局规划</button>
+              <button data-layer="local" aria-pressed="true" style="--ink:#df7814">局部路径</button>
+              <button data-layer="track" aria-pressed="true" style="--ink:#007c70">实走轨迹</button>
+              <button data-layer="goals" aria-pressed="true" style="--ink:#284491">航点与转向</button>
+            </div>
+            <div class="task-stops"></div>
+            <p class="muted" id="agent-position"></p>
+          </div>
+          <div class="agent-log">
+            <div class="map-heading"><h3>决策与执行</h3><span class="muted" id="agent-id"></span></div>
+            <p id="agent-plan"></p>
+            <ol id="agent-events"></ol>
+          </div>
+        </div>
+        <details class="agent-history">
+          <summary id="agent-summary"></summary>
+          <div id="agent-history"></div>
+        </details>
+      </section>
       <section aria-labelledby="camera-heading">
         <div class="section-title"><h2 id="camera-heading">实时视角</h2><span id="camera-count" class="muted"></span></div>
         <div id="feeds" class="feeds"></div>
@@ -96,10 +171,30 @@
 
   <template id="camera-template">
     <figure class="panel camera">
-      <figcaption><span class="device-label"><i class="device-dot"></i><b></b></span><span class="view-status"></span></figcaption>
+      <figcaption>
+        <span class="device-label"><i class="device-dot"></i><b></b></span>
+        <label class="projection-toggle" hidden><input type="checkbox" class="projection-on"> 雷达叠加</label>
+        <span class="view-status"></span>
+      </figcaption>
       <div class="camera-frame">
         <img alt="" hidden>
+        <canvas class="projection-layer" width="1920" height="1080" aria-label="原装 RGB 与雷达点云叠加" hidden></canvas>
         <span class="camera-placeholder">等待相机</span>
+      </div>
+      <div class="projection-tools" hidden>
+        <div class="projection-bar">
+          <span class="projection-info"></span>
+          <label><input class="projection-floor" type="checkbox"> 显示地面</label>
+          <button type="button" class="button projection-pause">冻结画面</button>
+        </div>
+        <div class="projection-legend">
+          <span>0–2 m</span><span>2–3.5 m</span><span>3.5–5 m</span><span>5 m 以上</span>
+        </div>
+        <details><summary>投影微调 · 官方安装位姿 / 估算内参与畸变</summary>
+          <div class="projection-fields"></div>
+          <div class="projection-bar"><small>按接收时间近似配对，仅供静态观察。调整不影响控制。</small>
+          <button type="button" class="button projection-reset">恢复估算值</button></div>
+        </details>
       </div>
     </figure>
   </template>

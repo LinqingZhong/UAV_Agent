@@ -68,3 +68,5 @@ SDK 可通过 `dog.camera()` 读取 RGB 图像，通过 `dog.state()["monitor"]`
 ## 仿真验证
 
 在 `robot/` 运行 `python -m unittest discover -s tests/unitree_tests`。普通环境覆盖模拟网关、点云和独立包导入。两个 ROS 集成用例使用回环 DDS 域、模拟 Action 和模拟 Sport 服务；在已加载 Foxy 和新执行器环境的测试机上，分别执行 `python3 tests/unitree_tests/test_foxy_contract.py` 和 `python3 tests/unitree_tests/test_chassis_contract.py`。实机网关、规划器和底盘服务不需要为测试启动。
+
+同一目录下的 `*_test.py` 是工作站 Agent 测试。运行环境和仿真命令见[上层 Agent 说明](../../../src/uav_agent/README.md#unitree-go2-waypoints)。

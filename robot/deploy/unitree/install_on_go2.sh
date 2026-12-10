@@ -16,7 +16,7 @@ for component in planner chassis gateway; do
     echo "Stop go2@$component.service before upgrading the release." >&2; exit 1
   fi
 done
-packages=(git build-essential cmake libyaml-cpp-dev libusb-dev libopencv-dev python3-numpy python3-yaml
+packages=(git build-essential cmake libyaml-cpp-dev libusb-dev libopencv-dev python3-opencv python3-numpy python3-yaml
   python3-colcon-common-extensions ros-foxy-ros-base ros-foxy-nav2-msgs ros-foxy-tf2-ros ros-foxy-tf2-geometry-msgs ros-foxy-tf2-sensor-msgs
   ros-foxy-sensor-msgs-py ros-foxy-perception-pcl ros-foxy-launch-xml ros-foxy-joy
   ros-foxy-rosidl-generator-dds-idl ros-foxy-rmw-cyclonedds-cpp ros-foxy-tf-transformations)
@@ -59,6 +59,10 @@ if [[ ! -r "$planner" ]]; then
   planner="$stack/install/setup.bash"
 fi
 source "$planner"
+# Keep the system FAR and all other consumers of the vendor stack untouched.
+far_src=${GO2_FAR_SOURCE:-$(dirname "$(dirname "$planner")")/src/route_planner/far_planner}
+bash "$runtime/go2_waypoint_executor/patches/build_precise_far.sh" "$far_src" "$release/far_ws"
+source "$release/far_ws/install/local_setup.bash"
 launch="$(ros2 pkg prefix local_planner)/share/local_planner/launch/local_planner.launch"
 for arg in stopDisThre slowDwnDisThre; do
   grep -q "<arg name=\"$arg\"" "$launch" || { echo "Existing local_planner must support $arg (see $patchfile)" >&2; exit 1; }
@@ -66,13 +70,14 @@ done
 mkdir -p "$release/go2_ws"
 (cd "$release/go2_ws"; colcon build --base-paths "$runtime/go2_waypoint_executor" --packages-select go2_waypoint_executor --cmake-args -DBUILD_TESTING=OFF)
 source "$release/go2_ws/install/local_setup.bash"
-(cd "$runtime/.."; /usr/bin/python3 -c 'from unitree import gateway, chassis, map_feed, monitor, planner_map; from nav2_msgs.action import FollowWaypoints')
+(cd "$runtime/.."; /usr/bin/python3 -c 'from unitree import gateway, chassis, map_feed, monitor, planner_map, fusion_feed, approach_limit; import cv2; from nav2_msgs.action import FollowWaypoints')
 umask 077
 if [[ ! -e "$project/unitree.token" ]]; then /usr/bin/python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$project/unitree.token"; fi
 [[ -s "$project/unitree.token" ]] || { echo "Empty unitree.token" >&2; exit 1; }
 if [[ ! -e "$project/go2.json" ]]; then cp "$runtime/robot.json" "$project/go2.json"; fi
 tmp=$(mktemp "$project/go2.env.XXXXXXXX")
 printf 'export UNITREE_ROS_SETUP=%q\nexport AUTONOMY_SETUP=%q\nexport GO2_ROBOT_CONFIG=%q\nexport GO2_EXECUTOR_SETUP=%q\n' "$vendor" "$planner" "$project/go2.json" "$release/go2_ws/install/local_setup.bash" > "$tmp"
+printf 'export GO2_FAR_SETUP=%q\n' "$release/far_ws/install/local_setup.bash" >> "$tmp"
 mv -f "$tmp" "$project/go2.env"
 link="$project/go2-current"
 [[ ! -e "$link" || -L "$link" ]] || { echo "Expected a symlink at $link" >&2; exit 1; }

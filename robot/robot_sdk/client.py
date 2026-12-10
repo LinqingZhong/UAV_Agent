@@ -170,8 +170,19 @@ class RobotClient:
 
 
 class UnitreeClient(RobotClient):
-    def follow_waypoints(self, points, *, frame, task_id=None, wait=0.0, execution="preview"):
+    def projection_frame(self):
+        return self._json('GET', '/projection-preview')
+
+    def fusion_frame(self):
+        return self._json('GET', '/fusion')
+
+    def follow_waypoints(self, points, *, frame, task_id=None, wait=0.0, execution="preview",
+                         observe_yaw_rad=None, approach_epoch=None):
         params = {'points': list(points), 'frame': frame}
+        if approach_epoch is not None:
+            params['approach_epoch'] = approach_epoch
+        if observe_yaw_rad is not None:
+            params['observe_yaw_rad'] = observe_yaw_rad
         if execution != 'preview':
             params['execution'] = execution
         if task_id is not None:

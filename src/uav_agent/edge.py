@@ -11,6 +11,10 @@ from .models import Detection, EdgeModel
 from .robot import RobotSkills, RobotUnavailable, SkillError, TurnNotSettled
 
 
+class InconclusiveObservation(SkillError):
+    """Fresh images were available but did not yield a consistent decision."""
+
+
 class PlanChanged(Exception):
     pass
 
@@ -117,7 +121,7 @@ class EdgeAgent:
         self._assert_current(plan)
         def log_submission(goal):
             self.record('waypoint_submitted', plan.revision, waypoint=waypoint.id, position=preview.position,
-                        yaw=preview.yaw, goal_id=goal.get('id'), map_status=preview.map_status,
+                        yaw=preview.yaw, turn_only=turn_only, goal_id=goal.get('id'), map_status=preview.map_status,
                         direct_clearance_m=preview.direct_clearance_m)
 
         active_goal = None
@@ -200,19 +204,19 @@ class EdgeAgent:
             raise
         self.skills.remember_flown_corridor(preview, self.last_state)
         event = 'view_pose_ready' if self.last_state.get('reached_view_pose') else 'waypoint_arrived'
-        self.record(event, plan.revision, waypoint=waypoint.id, state=self.last_state)
+        self.record(event, plan.revision, waypoint=waypoint.id, state=self.last_state, turn_only=turn_only)
 
     async def _detect_target(self, target: str, observation: Observation) -> Detection:
         return await self.model.detect(target, observation)
 
     async def _inspect(self, plan: Assignment, id_: str, target: str | None = None, *, detector=None, prechecked=None,
-                       confirm_frames: int = 2) -> bool:
+                       confirm_frames: int = 2, max_frames: int = 3, on_sample=None) -> bool:
         confirmed = []
         identities = set()
         negative = 0
         detect = detector or self._detect_target
         target = target or self.mission.target
-        attempts = 1 if confirm_frames == 1 else 3
+        attempts = 1 if confirm_frames == 1 else max_frames
         loop = asyncio.get_running_loop()
 
         async def next_frame():
@@ -249,6 +253,8 @@ class EdgeAgent:
                             camera_request_s=observation.metadata.get('request_elapsed_s'),
                             confirmed=detected.confirmed, uncertain=detected.uncertain, reframe=detected.reframe,
                             detail=detected.detail[:120])
+                if on_sample is not None:
+                    on_sample(detected, evidence)
                 if detected.confirmed:
                     confirmed.append(evidence)
                     if len(confirmed) == confirm_frames:
@@ -269,9 +275,9 @@ class EdgeAgent:
         if len(identities) < 2:
             raise SkillError('camera did not yield two distinct frames')
         if confirmed:
-            raise SkillError('only one frame confirmed the target; retry the viewpoint')
+            raise InconclusiveObservation('only one frame confirmed the target; retry the viewpoint')
         if negative < 2:
-            raise SkillError('camera returned unresolved target evidence; retry the viewpoint')
+            raise InconclusiveObservation('camera returned unresolved target evidence; retry the viewpoint')
         return False
 
     async def _takeoff_if_needed(self, plan: Assignment) -> None:

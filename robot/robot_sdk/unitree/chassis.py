@@ -4,6 +4,7 @@ import math
 import struct
 import time
 
+from .approach_limit import ApproachLimit, sensor_guard
 from geometry_msgs.msg import PointStamped, Twist, TwistStamped
 from rclpy.qos import qos_profile_sensor_data
 from unitree_go.msg import LowState
@@ -183,6 +184,12 @@ class WaypointDrive:
             self.pub.publish(Twist())
             self.moving = False
 
+    def turn(self, rate):
+        cmd = Twist()
+        cmd.angular.z = rate
+        self.pub.publish(cmd)
+        self.moving = True
+
     def manual(self, body, *, release=False):
         seq = body.get('seq')
         if type(seq) is not int or not 0 <= seq < 2**53:
@@ -267,6 +274,11 @@ class WaypointDrive:
                 self.stop()
             elif self.reason():
                 self.interrupt(job, self.reason())
+            elif 'approach_epoch' in job.params:
+                epoch = job.params['approach_epoch']
+                issue = sensor_guard(self.routes.approach_source(epoch), epoch)
+                if issue:
+                    self.interrupt(job, issue)
 
     def command(self, msg):
         now = time.monotonic()
@@ -277,6 +289,8 @@ class WaypointDrive:
             # A stream resuming after a gap cannot resume a previous movement.
             gap = now - self.nav_at
             self.nav_at = now
+            if job and job.phase == 'aligning' and not job.cancel.is_set():
+                return  # Only the turn controller owns the output until it stops.
             if self.manual_until:
                 return
             if not job or job.cancel.is_set() or job.phase != 'tracking' or job.current_waypoint is None:
@@ -291,7 +305,10 @@ class WaypointDrive:
                 self.stop()
                 self.job_id, self.floor_stamp, self.last_stamp = job.id, odom_stamp, 0.
                 self.motion_origin = None
+                self.approach_limit = ApproachLimit(now) if 'approach_epoch' in job.params else None
             if not any((t.linear.x, t.linear.y, t.linear.z, t.angular.x, t.angular.y, t.angular.z)):
+                if self.approach_limit:
+                    self.approach_limit.scale(now, 0., 0.)
                 self.stop()
                 return
             if stamp <= self.floor_stamp:
@@ -314,6 +331,13 @@ class WaypointDrive:
             cmd.angular.z = max(-.55, min(.55, t.angular.z))
             pose = self.routes.backend.odom[1]
             position = pose['position']
+            if self.approach_limit:
+                remaining = math.dist(position[:2], job.params['points'][0][:2])
+                factor = self.approach_limit.scale(now, math.hypot(cmd.linear.x, cmd.linear.y), remaining)
+                if job.params['approach_epoch'].startswith('static:'):
+                    factor = min(factor, .30/max(1e-6,math.hypot(cmd.linear.x,cmd.linear.y)))
+                cmd.linear.x *= factor
+                cmd.linear.y *= factor
             x, y, z, w = pose['orientation_xyzw']
             yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
             if self.motion_origin is None:

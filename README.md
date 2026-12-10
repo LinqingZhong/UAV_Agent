@@ -2,6 +2,8 @@
 
 基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供本地 1B 单机搜索、WRP 云端编排和室内仿真入口。
 
+Unitree Go2 通过集群 UI 接收自然语言任务，工作站 Agent 生成搜索和接近航点，机载 FAR 与局部规划器执行。新设备从[机载 SDK 部署指南](robot/deploy/unitree/README.md)开始。使用现有设备可直接查看[工作站实机入口](src/uav_agent/README.md#workstation-monitor)或[本地仿真](src/uav_agent/README.md#go2-fleet-simulation-on-windows)。
+
 本仓库是当前最新版的完整代码，不包含历史版本。
 
 一句话概括：**云端大模型负责理解任务、做判断，确定性执行器负责计算与控制，边缘小模型负责感知。**系统在 AirSim/UE4 仿真（Town01 小镇、热带海岛）中，用自然语言任务驱动 4 架无人机和 1 辆车。

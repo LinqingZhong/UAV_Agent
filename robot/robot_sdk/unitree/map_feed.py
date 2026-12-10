@@ -50,6 +50,12 @@ class LidarMap:
             self.scans.append((time.monotonic(), stamp, cloud))
 
     def read(self):
+        return self._snapshot(for_turn=False)
+
+    def read_turn(self):
+        return self._snapshot(for_turn=True)
+
+    def _snapshot(self, *, for_turn):
         now = time.monotonic()
         with self.lock:
             if not self.scans:
@@ -60,9 +66,12 @@ class LidarMap:
             if not scans:
                 return {'status': 'stale'}
             epoch, stamp, pose = self.epoch, self.scans[-1][1], self.last_pose
-        points = np.concatenate([cloud_xyz(cloud, max_samples=8192) for cloud in scans])
+        points = np.concatenate([cloud_xyz(cloud, max_samples=65536 if for_turn else 8192) for cloud in scans])
         occupied = occupied_centers(points, self.voxel, 10000, 1000-self.voxel)
         x, y, z, w = pose['orientation_xyzw']
-        return dict(status='ready', format='occupancy3d-v1', frame_id=self.frame, epoch=epoch,
+        result = dict(status='ready', format='occupancy3d-v1', frame_id=self.frame, epoch=epoch,
                     stamp_s=stamp, timestamp_source='sensor', voxel_m=self.voxel, occupied=occupied,
                     position=pose['position'], heading=math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z)))
+        if for_turn:
+            result['turn_points'] = points  # Private snapshot, never part of HTTP map output.
+        return result

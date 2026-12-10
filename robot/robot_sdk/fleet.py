@@ -531,14 +531,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"error": "此控制台只接受本机同源请求"}, status=403)
         path = urlsplit(self.path).path
         fleet = self.server.fleet
+        agent = getattr(self.server, "agent", None)
         try:
             if method == "GET" and path in FILES:
                 filename, mime = FILES[path]
                 return self.send((WEB / filename).read_bytes(), mime)
             if method == "GET" and path == "/api/fleet":
-                return self.send({"devices": fleet.state()})
+                return self.send({"devices": fleet.state(), "agent": agent.snapshot() if agent else None})
+            if method == "GET" and path == "/api/agent" and agent:
+                return self.send(agent.snapshot())
+            if method == "GET" and path == "/api/far":
+                monitor = getattr(self.server, "far", None)
+                return self.send(monitor.snapshot() if monitor else {"disabled": True})
             if method == "GET" and path == "/api/maps":
                 return self.send(fleet.maps.view())
+            if method == "GET" and path.startswith("/api/projection-preview/"):
+                device = fleet.devices.get(path.rsplit("/", 1)[-1])
+                if device and device.sdk and isinstance(device.link, UnitreeLink):
+                    return self.send(device.link.request("/projection-preview", timeout=2.5))
+                raise FleetError("需要在线的 Go2 网关")
             if method == "GET" and path.startswith("/api/camera/"):
                 device = fleet.devices.get(path.rsplit("/", 1)[-1])
                 if device:
@@ -548,13 +559,17 @@ class Handler(BaseHTTPRequestHandler):
                 if device:
                     image = device.map_image()
                     return self.send(image, "image/png" if image.startswith(b"\x89PNG") else "image/jpeg")
-            if method == "POST" and path == "/api/action":
+            if method == "POST" and (path == "/api/action" or (path == "/api/agent" and agent)):
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 8192 or self.headers.get_content_type() != "application/json":
                     raise FleetError("请求必须是 JSON")
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise FleetError("请求必须是 JSON 对象")
+                if path == "/api/agent":
+                    return self.send(agent.submit(data))
+                if getattr(self.server, "agent_only", False):
+                    raise FleetError("此仿真实例由 Agent 独占控制")
                 return self.send({"results": fleet.batch(data)})
             return self.send({"error": "找不到接口"}, status=404)
         except (FleetError, KeyError, ValueError, TypeError, OSError) as exc:

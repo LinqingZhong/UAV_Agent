@@ -18,6 +18,21 @@
 [hidden] { display: none !important; }
 .device-status { overflow-wrap: anywhere; }
 body { margin: 0; }
+body.agent-sim :is(.group-panel, [aria-labelledby="individual-heading"], .switches, .summary > span:last-child) { display: none; }
+#agent-form, .agent-body { display: grid; align-items: center; gap: 16px; padding: 14px 18px; }
+#agent-form { grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--line); }
+#agent-text { font: inherit; line-height: 1.5; resize: vertical; color: inherit; border: 1px solid #cebd97; border-radius: 8px; background: #fffdf7; padding: 9px 12px; }
+.agent-body { align-items: start; grid-template-columns: minmax(0, 39fr) minmax(0, 61fr); }
+#agent-track { display: block; width: 100%; max-height: 265px; object-fit: contain; margin: 9px 0; background: #f8f4e9; border-radius: 9px; }
+#agent-plan { color: #805108; margin: 10px 0; font-weight: 600; overflow-wrap: anywhere; }
+#agent-events { max-height: 226px; overflow: auto; padding: 0; list-style: none; margin: 0; font-size: .93rem; line-height: 1.55; }
+#agent-events li { border-top: 1px solid var(--line); padding: 6px 0; overflow-wrap: anywhere; }
+#agent-events b { color: #146c61; margin-right: 9px; }
+#agent-events .problem b { color: #ae371d; }
+.agent-history { border-top: 1px solid var(--line); padding: 12px 18px; color: var(--muted); }
+.agent-history summary { cursor: pointer; }
+#agent-history button { text-align: left; display: block; background: none; padding: 7px 0; border: 0; color: var(--accent); }
+@media(max-width: 1150px) { .agent-body, #agent-form { grid-template-columns: minmax(0, 1fr); } }
 h1, h2, h3, p, figure { margin: 0; }
 h1 { font-size: 1.19rem; letter-spacing: .035em; }
 h2 { font-size: 1.05rem; font-weight: 650; }
@@ -166,3 +181,60 @@ select { margin-left: 3px; max-width: 104px; }
 .plan-legend span:first-child { color: #78449c; }
 .plan-legend span:nth-child(2) { color: #2359a1; }
 .plan-legend span:nth-child(3) { color: #a94b0b; }
+
+body.go2-projection .workspace > [aria-labelledby="camera-heading"] { order:-1; }
+.projection-layer { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+.projection-toggle { margin-left:auto; }
+.projection-toggle, .projection-tools { accent-color:#087d70; font-size:.9rem; }
+.projection-tools { padding:10px 14px; color:var(--muted); font-variant-numeric:tabular-nums; }
+.projection-tools .button { padding:5px 10px; min-height:30px; font-size:.85rem; }
+.projection-bar, .projection-legend { display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap; }
+.projection-info { color:#08695e; font-weight:600; margin-right:auto; }
+.projection-legend { margin:6px 0 10px; }
+.projection-legend span::before { content:""; display:inline-block; width:10px; height:10px; margin-right:6px; border-radius:50%; background:#ff6540; box-shadow:inset 0 0 0 1px #0002; }
+.projection-legend span:nth-child(2)::before { background:#ffd439; }
+.projection-legend span:nth-child(3)::before { background:#2fe4bb; }
+.projection-legend span:nth-child(4)::before { background:#46cfff; }
+.projection-tools details { border-top:1px solid var(--line); padding-top:8px; }
+.projection-tools summary { cursor:pointer; }
+.projection-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:8px 20px; margin:12px 0; }
+.projection-fields label { display:grid; grid-template-columns:5em minmax(40px,1fr) 4em; align-items:center; }
+.projection-fields output { text-align:right; color:var(--text); }
+.projection-fields input { min-width:0; }
+
+#far-panel {order:-2; overflow:hidden}
+#far-panel .panel-header {flex-wrap:wrap;gap:8px}
+#far-panel .button {min-height:30px; padding:5px 10px; font-size:.85rem}
+#far-map {width:100%; height:clamp(360px,52vh,680px); display:block; background:#fbfaf4; touch-action:none; cursor:crosshair}
+#far-layers,#far-points {display:flex; flex-wrap:wrap; gap:7px 15px; padding:10px 16px; font-size:.84rem}
+#far-layers label {display:inline-flex; align-items:center; gap:5px; cursor:pointer}
+#far-layers input {margin:0; width:14px; height:14px}
+#far-points {gap:6px; padding-bottom:3px}
+#far-points button {font-size:.8rem; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:#fffdf8; cursor:pointer; color:#525951}
+#far-points button.failed {color:#aa3620; border-color:#e6b8a8}
+#far-points button[aria-pressed=true] {color:white;background:#42375e;border-color:#42375e}
+#far-info {padding:7px 16px 4px; font-variant-numeric:tabular-nums; font-size:.9rem}
+#far-note {padding:2px 16px 12px; font-size:.79rem}
+
+/* Go2 task-local occupancy and routes */
+.agent-body.lidar-live { grid-template-columns: minmax(0, 56fr) minmax(0, 44fr); gap:22px; }
+.lidar-live #agent-events { max-height: 340px; }
+.task-map-box { position:relative; }
+.lidar-live #agent-track { height:clamp(300px,32vw,450px); max-height:none; cursor:grab; touch-action:none; border:1px solid var(--line); }
+.lidar-live #agent-track:active { cursor:grabbing; }
+.task-tools,.task-legend,.task-stops { display:flex; flex-wrap:wrap; gap:6px; }
+.task-tools { position:absolute; right:10px; top:10px; }
+.task-lidar button { cursor:pointer; color:#494332; background:#fffdf8; border:1px solid #dfd8c7; font:inherit; font-size:12px; border-radius:6px; padding:5px 8px; }
+.task-lidar button:hover,.task-stops button[aria-pressed=true] { background:#efe5cc; border-color:#be9852; }
+.task-legend button::before { content:"";display:inline-block; width:9px; height:9px; background:var(--ink); border-radius:2px; margin-right:5px; }
+.task-legend button[aria-pressed=false] {opacity:.5;text-decoration:line-through;}
+.task-stops:not(:empty),.lidar-live #agent-position { margin-top:9px; }
+@media (max-width:1050px) { .agent-body.lidar-live { grid-template-columns:minmax(0,1fr); } }
+
+#go2-live-help { padding: 9px 18px; font-size: 14px; color: #725a36; border-bottom: 1px solid var(--line); }
+#go2-feedback:not(:empty) { color: #a43b27; margin-top: 6px; }
+#go2-confirm { width: min(500px, 92vw); padding: 24px; color: inherit; background: #fffcf4; border: 1px solid #cebd97; border-radius: 14px; overflow-wrap: anywhere; }
+#go2-confirm::backdrop { background: rgb(29 25 16 / 46%); }
+#go2-confirm ol { padding-left: 24px; line-height: 1.85; }
+#go2-warning { background: #f8edcf; padding: 12px; border-radius: 8px; line-height: 1.55; }
+#go2-confirm .header-actions { justify-content: flex-end; }

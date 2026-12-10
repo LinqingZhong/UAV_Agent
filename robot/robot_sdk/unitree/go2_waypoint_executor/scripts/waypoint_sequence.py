@@ -12,6 +12,11 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.task import Future
 from std_msgs.msg import Float32
+from visualization_msgs.msg import Marker
+
+
+FINAL_RADIUS_M = .15
+FINAL_PATH_TOLERANCE_M = .12  # FAR reprojection limit, independent of stopping distance.
 
 
 def yaw(q):
@@ -26,7 +31,7 @@ class WaypointSequence(Node):
     def __init__(self):
         super().__init__('waypoint_sequence')
         self.pass_radius = self.declare_parameter('pass_radius_m', 0.30).value
-        self.final_radius = self.declare_parameter('final_radius_m', 0.12).value
+        self.final_radius = self.declare_parameter('final_radius_m', FINAL_RADIUS_M).value
         self.leg_timeout = self.declare_parameter('leg_timeout_s', 120.0).value
         if not all(math.isfinite(v) and v > 0 for v in
                    (self.pass_radius, self.final_radius, self.leg_timeout)):
@@ -39,10 +44,12 @@ class WaypointSequence(Node):
         self.create_subscription(TwistStamped, 'planner_cmd_vel', self.command, 5)
         self.create_subscription(Odometry, 'odometry', self.odometry, qos_profile_sensor_data)
         self.create_subscription(Float32, 'runtime', self.runtime, 5)
+        self.create_subscription(Marker, 'viz_path_topic', self.global_path, qos_profile_sensor_data)
         self.pose = None
         self.odom_at = self.runtime_at = -math.inf
         self.odom_stamp = None
         self.reserved = self.enabled = False
+        self.shift_since = None
         self.waiting_stamp = self.settle_anchor = self.active_goal = None
         self.server = ActionServer(self, FollowWaypoints, 'follow_waypoints', self.execute,
                                    goal_callback=self.accept,
@@ -77,6 +84,41 @@ class WaypointSequence(Node):
         self.sent_at = time.monotonic()
         self.waiting_stamp = self.get_clock().now().nanoseconds
         self.planner_goal.publish(msg)
+
+    def global_path(self, msg):
+        # Only the end of a fresh FAR global path is a destination. The local
+        # path and the intermediate way_point are allowed to deviate for detours.
+        if (not self.active_goal or not self.targets or self.settle_anchor is not None
+                or msg.ns != 'global_path' or msg.type != Marker.LINE_STRIP or msg.action != Marker.ADD
+                or msg.header.frame_id.lstrip('/') not in ('map', 'odom') or len(msg.points) < 2
+                or stamp_ns(msg.header) < self.leg_stamp):
+            return
+        goal = self.targets[self.index].point
+        end = msg.points[-1]
+        gap = math.hypot(end.x-goal.x, end.y-goal.y)
+        radius = (min(self.final_radius, FINAL_PATH_TOLERANCE_M)
+                  if self.index == len(self.targets)-1 else self.pass_radius)
+        if not math.isfinite(gap):
+            self.finish('abort')
+            return
+        stamp = stamp_ns(msg.header)
+        if self.shift_since is not None and stamp <= self.shift_stamp:
+            return
+        if gap > radius:
+            if self.shift_since is None:
+                self.get_logger().warning(f'FAR endpoint differs by {gap:.3f} m; holding')
+                self.shift_since = time.monotonic()
+                self.hold()
+            self.shift_stamp, self.restored = stamp, 0
+        elif self.shift_since is not None:
+            self.shift_stamp = stamp
+            self.restored += 1
+            if self.restored >= 2 and time.monotonic() - self.shift_since < 1.5:
+                # Discard intermediate waypoints queued before recovery.
+                self.waiting_stamp = self.get_clock().now().nanoseconds
+                self.sent_at = time.monotonic()
+                self.shift_since = None
+                self.get_logger().info('FAR original endpoint recovered')
 
     def waypoint(self, msg):
         if self.waiting_stamp is not None and stamp_ns(msg.header) >= self.waiting_stamp:
@@ -136,9 +178,12 @@ class WaypointSequence(Node):
 
     def start_leg(self):
         self.leg_started = time.monotonic()
+        self.shift_since = None
         self.settle_anchor = None
         target = self.targets[self.index]
         target.header.stamp = self.get_clock().now().to_msg()
+        self.leg_stamp = stamp_ns(target.header)
+        self.progress = None
         self.issue(target)
         feedback = FollowWaypoints.Feedback()
         feedback.current_waypoint = self.index
@@ -171,15 +216,33 @@ class WaypointSequence(Node):
             self.get_logger().warning('Route stopped: planner/odometry unavailable or leg timed out')
             self.finish('abort')
             return
+        if self.shift_since is not None:
+            if now - self.shift_since >= 1.5:
+                self.get_logger().warning('FAR endpoint did not recover within 1.5 s')
+                self.finish('abort')
+            return
         target = self.targets[self.index]
         p = self.pose.position
         distance = math.hypot(target.point.x - p.x, target.point.y - p.y)
         last = self.index == len(self.targets) - 1
+        heading = yaw(self.pose.orientation)
+        if self.progress is not None:
+            x, y, angle, since = self.progress
+            turn = math.atan2(math.sin(heading-angle), math.cos(heading-angle))
+            if math.hypot(p.x-x, p.y-y) > .03 or abs(turn) > math.radians(5):
+                self.progress = None
+            elif now-since >= 6. and self.settle_anchor is None and distance > self.final_radius:
+                self.get_logger().warning(f'No waypoint motion for 6 s, remaining {distance:.3f} m')
+                self.finish('abort')
+                return
+        if self.progress is None:
+            self.progress = (p.x, p.y, heading, now)
         if not last and distance <= self.pass_radius:
             self.index += 1
             self.start_leg()
-        elif last and distance <= self.final_radius:
-            heading = yaw(self.pose.orientation)
+        elif last and distance <= self.final_radius + (.01 if self.settle_anchor is not None else 0.):
+            # Enter at 15 cm by default, keep holding through boundary noise up to 16 cm.
+            # The original displacement, heading and odometry dwell checks still apply.
             if self.settle_anchor is None:
                 self.hold()
             else:

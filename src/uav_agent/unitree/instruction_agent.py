@@ -1,0 +1,306 @@
+"""Go2-only instruction execution and visual search."""
+from __future__ import annotations
+
+import math
+import time
+
+from ..edge import InconclusiveObservation
+from ..instruction_agent import InstructionAgent
+from ..instructions import Step
+from ..mission import Waypoint
+from ..robot import SkillError
+from .box_registration import register_box
+from ..models import InternVL
+from .exploration import Go2ExplorationMap
+from .robot import Go2Skills
+from .open_search import DISPATCH_MARGIN_M, return_segments
+from .return_route import shortcut_index
+from .turn_scan import TurnScan, separation
+
+
+class Go2InstructionAgent(InstructionAgent):
+    exploration_type = Go2ExplorationMap
+    initial_rear_view = False
+    observation_attempts = 1
+    confirmation_attempts = 2
+
+    def __init__(self, skills: Go2Skills, model, inbox, memory, **kwargs):
+        if not isinstance(skills, Go2Skills):
+            raise TypeError('Go2InstructionAgent requires Go2Skills')
+        super().__init__(skills, model, inbox, memory, **kwargs)
+        self._alternate_hint = None
+
+    async def _follow_return_route(self, plan, stop_index=0):
+        if (self.skills.robot.execution != 'live' or 'map3d' not in self.skills.profile.capabilities
+                or self.skills.requires_free_space):
+            return await super()._follow_return_route(plan, stop_index)
+        # Navigation also updates _return_route. Do not let it change this traversal.
+        route = tuple(self._return_route)
+        frame = self.skills.frame
+        limit = self.mission.max_leg_m
+        index = len(route)-2
+        epoch = None
+        while index >= stop_index:
+            start = frame.to_local(self.last_state['position'])
+            if math.dist(start[:2], route[stop_index][:2]) < .10:
+                break
+            if index > stop_index and any(
+                    math.dist(start[:2], p[:2]) <= limit-DISPATCH_MARGIN_M
+                    for p in route[stop_index:index]):
+                scan = await self._current(self.skills.read_map(), plan)
+                if epoch and scan.get('epoch') != epoch:
+                    raise SkillError('map changed during Go2 return')
+                epoch = scan.get('epoch')
+                selected = shortcut_index(route, stop_index, index, frame, self.last_state, scan, limit)
+                if selected is not None:
+                    self.record('return_shortcut', plan.revision, skipped=index-selected,
+                                destination=route[selected], distance_m=math.dist(start[:2], route[selected][:2]))
+                    index = selected
+            end = route[index]
+            if math.dist(start[:2], end[:2]) >= .10:
+                for part, offset in enumerate(return_segments(start, end, limit-DISPATCH_MARGIN_M)):
+                    self.active = f'home_leg_{index}_{part}'
+                    await self._navigate_waypoint(plan, Waypoint(self.active, offset, 0.))
+            index -= 1
+
+    def _failed_search_action(self, plan, step):
+        super()._failed_search_action(plan, step)
+        if step.skill != 'find':
+            return False
+        # Each failed navigation or observation was charged at entry.
+        self.actions -= 1
+        self._search_failures = getattr(self, '_search_failures', 0) + 1
+        self.record('search_action_failed', plan.revision, waypoint=self.active,
+                    failures=self._search_failures, actions=self.actions, retry_limit=5)
+        return self._search_failures >= 5
+
+    async def compile(self) -> tuple[Step, ...]:
+        steps = await super().compile()
+        self.steps = ()
+        self.skills.robot.validate_steps(steps)
+        self.steps = steps
+        return steps
+
+    async def _explore(self, plan, step, index):
+        self._search_failures = 0
+        self._alternate_hint = None
+        return await super()._explore(plan, step, index)
+
+    async def _inspect_visual_target(self, plan, view_id, step, detector, *, prechecked=None):
+        self._alternate_hint = None
+        if step.skill != 'find':
+            return await super()._inspect_visual_target(plan, view_id, step, detector, prechecked=prechecked)
+
+        # Only use the generic crop hint for the standard find detector. Custom
+        # detectors (e.g. the tree experiment) apply their own semantic checks.
+        if isinstance(self.model, InternVL) and getattr(detector, 'func', None) == self._detect_target:
+            full_frame = detector
+            reference = None
+            if prechecked and prechecked[1].confirmed and prechecked[1].box:
+                reference = (prechecked[0], prechecked[1].box)
+
+            async def detector(target, observation):
+                nonlocal reference
+                if reference is not None:
+                    prior, old_box = reference
+                    hint = register_box(prior, observation, old_box)
+                    if hint is not None and hint != old_box:
+                        vote = await self.model.detect(target, observation, suggested_box=hint)
+                        self.record('box_registered', plan.revision, original=old_box,
+                                    candidate=hint, confirmed=vote.confirmed)
+                        if vote.confirmed:
+                            return vote
+                result = await full_frame(target, observation)
+                if result.confirmed and result.box:
+                    reference = (observation, result.box)
+                return result
+
+        def remember(detection, evidence):
+            if detection.box and (detection.uncertain or detection.reframe or detection.confirmed):
+                self._alternate_hint = evidence
+
+        try:
+            matched = await self._inspect(plan, view_id, step.text, detector=detector, prechecked=prechecked,
+                                          confirm_frames=2, max_frames=self.confirmation_attempts,
+                                          on_sample=remember)
+        except InconclusiveObservation:
+            if self._alternate_hint is None:
+                raise
+            return False
+        if matched:
+            self._alternate_hint = None
+        return matched
+
+    async def _try_reframe(self, plan, step, id_, detector):
+        if self._alternate_hint is not None:
+            return False  # Prefer a different baseline over another crop at this pose.
+        return await super()._try_reframe(plan, step, id_, detector)
+
+    def _candidate_views(self, plan, frame, local_map, trace, bearing, retreat):
+        hint, self._alternate_hint = self._alternate_hint, None
+        search = self.exploration
+        if hint:
+            self._view_failures += 1
+            if (search.shifts < 2 and hint['odom_epoch'] == frame.epoch
+                    and 0 <= time.time()-hint['observed_at_s'] < 8
+                    and math.dist(hint['observer_pose_m'], self.last_state['position']) < .15):
+                angle = math.remainder(self._observed_bearing(hint)-math.degrees(frame.heading), 360)
+                search.alternate_bearing_deg = angle
+                search.shifts += 1
+                self.record('alternate_view_requested', plan.revision, image=hint['image'],
+                            bearing_deg=round(angle, 1), attempt=search.shifts)
+        try:
+            views = super()._candidate_views(plan, frame, local_map, trace, bearing, retreat)
+            if search.alternate_bearing_deg is not None:
+                self.record('alternate_view_options', plan.revision,
+                            options=[v.context() for v in views if v.waypoint.id.startswith('side_')])
+            return views
+        finally:
+            search.alternate_bearing_deg = None
+
+    def _note_search_frame(self, obs):
+        observe = getattr(self.exploration, 'observe_frame', None)
+        if observe:
+            observe(self.skills.frame, obs)
+
+    async def _scan_turn(self, plan, waypoint, step, detector, start, desired):
+        scan = TurnScan(self, plan, waypoint.id, step.text, detector, start, desired)
+        self.skills.turn_scan = scan
+        try:
+            await self._navigate_waypoint(plan, waypoint, turn_only=True)
+            return await scan.finish()
+        finally:
+            self.skills.turn_scan = None
+            await scan.close()
+
+    def _recheck_heading(self, state):
+        # The shared search deduplicates 90-degree sectors. A positive hint
+        # must get stationary verification even when it lands in a known sector.
+        frame = self.skills.frame
+        cell = self.exploration.cell(frame.to_local(state['position']))
+        direction = round(math.degrees(state['heading']-frame.heading)/90) % 4
+        self.exploration.looked.discard((cell, direction))
+
+    async def _move_to_view(self, plan, view, step, subject_approach):
+        await self._navigate_waypoint(plan, view.waypoint)
+
+    async def _stationary_search(self, plan, waypoint, step, detector):
+        first = await self._preview_photo(plan, step, detector)
+        if first:
+            obs, result, _ = first
+            self._note_search_frame(obs)
+            self.record('arrival_observation', plan.revision, waypoint=waypoint.id,
+                        heading_rad=obs.heading, image=self.memory.store_image(obs),
+                        confirmed=result.confirmed, uncertain=result.uncertain,
+                        box_1000=result.box, target=step.text, detail=result.detail[:120])
+            if result.confirmed:
+                self._recheck_heading(self.last_state)
+                return first  # _inspect still requires a second distinct image.
+
+    async def _wide_search_turn(self, plan, turn, step, detector, start, desired):
+        # A long pivot can drift before reaching the next camera sector.
+        # Capture at the intermediate stop and retain the original odometry anchor.
+        frame = self.skills.frame
+        anchor = tuple(self.last_state['position'])
+        epoch = self.last_state.get('odom_epoch')
+        arc = math.remainder(desired-start, math.tau)
+        mid = start + math.copysign(math.radians(75), arc)
+        first = Waypoint(turn.id+'_scan', frame.to_local(anchor),
+                         math.degrees(math.remainder(mid-frame.heading, math.tau)))
+        hint = await self._scan_turn(plan, first, step, detector, start, mid)
+        state = self.last_state
+        if separation(mid, state['heading']) > math.radians(8):
+            raise SkillError('intermediate observation heading not reached')
+        if state.get('odom_epoch') != epoch:
+            raise SkillError('odometry changed during observation turn')
+        drift = math.dist(anchor, state['position'])
+        remaining = separation(desired, state['heading'])
+        self.record('turn_checkpoint', plan.revision, waypoint=turn.id,
+                    drift_m=round(drift, 4), remaining_deg=round(math.degrees(remaining), 1))
+        if drift > .12:
+            raise SkillError('observation turn position drift')
+        if hint is not None:
+            return mid, hint, None
+        photo = await self._stationary_search(plan, first, step, detector)
+        if photo:
+            return mid, None, photo
+        # Reserve 2 cm for settling. Use the real camera heading for coverage.
+        swept = separation(start, state['heading'])
+        if drift * (1 + remaining / swept) >= .10:
+            if remaining > math.radians(55):
+                raise SkillError('insufficient drift margin for remaining turn')
+            self.record('turn_shortened', plan.revision, waypoint=turn.id, drift_m=drift)
+            self._recheck_heading(state)
+            return mid, None, None
+        final = Waypoint(turn.id, frame.to_local(tuple(state['position'])), turn.yaw_deg)
+        hint = await self._scan_turn(plan, final, step, detector, state['heading'], desired)
+        return desired, hint, None
+
+    async def _navigate_view(self, plan, view, step, detector, *, subject_approach=False):
+        waypoint = view.waypoint
+        frame = self.skills.frame
+        desired = frame.heading + math.radians(waypoint.yaw_deg)
+        search = step.skill == 'find' and detector is not None and not view.transit
+        if view.orientation is None:
+            await self._move_to_view(plan, view, step, subject_approach)
+        if view.transit:
+            return
+        self.last_state = await self._current(self.skills.get_state(), plan)
+        start = self.last_state['heading']
+        error = math.remainder(desired-start, math.tau)
+        if not self.last_state.get('observation_turn'):
+            return
+        if view.orientation is None and abs(error) <= math.radians(8):
+            # Require the normal stationary inspection even for a revisited sector.
+            if search:
+                self._recheck_heading(self.last_state)
+            self.record('observation_aligned', plan.revision, waypoint=waypoint.id,
+                        error_deg=round(math.degrees(error), 1))
+            return
+        turn = waypoint
+        if view.orientation is None:
+            if search:
+                first = await self._stationary_search(plan, waypoint, step, detector)
+                if first:
+                    return first
+            local = frame.to_local(tuple(self.last_state['position']))
+            self.record('observation_turn', plan.revision, waypoint=waypoint.id,
+                        correction_deg=round(math.degrees(error), 1))
+            turn = Waypoint(waypoint.id+'_yaw', local, waypoint.yaw_deg)
+        wide = search and abs(error) > math.radians(90)
+        robot = getattr(self.skills, 'robot', None)
+        if wide and robot is not None:
+            robot.turn_anchor = tuple(self.last_state['position'])
+        try:
+            return await self._finish_observation(plan, turn, waypoint, step, detector, start, desired, search, wide)
+        finally:
+            if wide and robot is not None:
+                robot.turn_anchor = None
+
+    async def _finish_observation(self, plan, turn, waypoint, step, detector, start, desired, search, wide):
+        frame = self.skills.frame
+        if wide:
+            desired, hint, photo = await self._wide_search_turn(plan, turn, step, detector, start, desired)
+            if photo:
+                return photo
+        elif search:
+            hint = await self._scan_turn(plan, turn, step, detector, start, desired)
+        else:
+            await self._navigate_waypoint(plan, turn, turn_only=True)
+            hint = None
+        if separation(desired, self.last_state['heading']) > math.radians(8):
+            raise SkillError('observation heading not reached')
+        if hint is not None:
+            # One bounded revisit, never chain turns or approach from a moving frame.
+            if separation(hint, self.last_state['heading']) > math.radians(8):
+                local = frame.to_local(tuple(self.last_state['position']))
+                bearing = math.degrees(math.remainder(hint-frame.heading, math.tau))
+                revisit = Waypoint(waypoint.id+'_verify', local, bearing)
+                self.record('turn_recheck', plan.revision, waypoint=waypoint.id, yaw_deg=bearing)
+                await self._navigate_waypoint(plan, revisit, turn_only=True)
+                desired = hint
+                if separation(desired, self.last_state['heading']) > math.radians(8):
+                    raise SkillError('recheck heading not reached')
+            self._recheck_heading(self.last_state)
+        self.record('observation_aligned', plan.revision, waypoint=waypoint.id,
+                    error_deg=round(math.degrees(math.remainder(desired-self.last_state['heading'], math.tau)), 1))
