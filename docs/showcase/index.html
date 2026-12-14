@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>室内无人机 Agent · 工作进展</title>
+<style>
+  :root { --ink:#1d2330; --mute:#5b6578; --line:#e3e7ee; --bg:#f6f8fb; --blue:#2f6fdf; --green:#1f9d55; --orange:#e8833a; --red:#d6453d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; color:var(--ink); background:var(--bg); line-height:1.65; }
+  header { background:linear-gradient(120deg,#14213d 0%,#1f3b73 55%,#2f6fdf 100%); color:#fff; padding:56px 0 64px; }
+  .wrap { max-width:1180px; margin:0 auto; padding:0 28px; }
+  header h1 { margin:0 0 8px; font-size:34px; letter-spacing:.5px; }
+  header p { margin:0; opacity:.85; font-size:16px; }
+  nav { position:sticky; top:0; z-index:10; background:rgba(255,255,255,.94); backdrop-filter:blur(6px); border-bottom:1px solid var(--line); }
+  nav .wrap { display:flex; gap:22px; overflow-x:auto; padding-top:12px; padding-bottom:12px; font-size:14px; }
+  nav a { color:var(--mute); text-decoration:none; white-space:nowrap; }
+  nav a:hover { color:var(--blue); }
+  section { padding:44px 0 8px; }
+  h2 { font-size:24px; margin:0 0 6px; }
+  h2 small { font-size:14px; color:var(--mute); font-weight:normal; margin-left:10px; }
+  .lead { color:var(--mute); margin:0 0 22px; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-top:26px; }
+  @media (max-width:860px) { .kpis { grid-template-columns:1fr 1fr; } }
+  .kpi { background:#fff; border-radius:14px; padding:18px 18px 16px; box-shadow:0 6px 22px rgba(20,33,61,.10); }
+  .kpi b { display:block; font-size:28px; line-height:1.2; color:var(--green); white-space:nowrap; }
+  .kpi b.blue { color:var(--blue); } .kpi b.orange { color:var(--orange); }
+  .kpi span { font-size:13px; color:var(--mute); }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:22px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; }
+  @media (max-width:860px) { .grid2,.grid3 { grid-template-columns:1fr; } }
+  img.chart { width:100%; border-radius:8px; }
+  /* timeline */
+  .timeline { position:relative; margin-left:12px; border-left:3px solid #cfd8e6; padding-left:26px; }
+  .tl { position:relative; margin-bottom:22px; }
+  .tl::before { content:""; position:absolute; left:-36px; top:6px; width:15px; height:15px; border-radius:50%; background:var(--blue); border:3px solid #fff; box-shadow:0 0 0 2px var(--blue); }
+  .tl.green::before { background:var(--green); box-shadow:0 0 0 2px var(--green); }
+  .tl.orange::before { background:var(--orange); box-shadow:0 0 0 2px var(--orange); }
+  .tl h3 { margin:0 0 4px; font-size:17px; }
+  .tl .tag { display:inline-block; font-size:12px; padding:1px 9px; border-radius:20px; background:#eaf1ff; color:var(--blue); margin-right:6px; }
+  .tl ul { margin:6px 0 0; padding-left:20px; color:#333; }
+  /* architecture */
+  .arch { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; }
+  .layer { border-radius:12px; padding:16px; border:2px solid; background:#fff; }
+  .layer h4 { margin:0 0 4px; font-size:16px; }
+  .layer .sub { font-size:12px; color:var(--mute); margin-bottom:10px; }
+  .chip { display:block; font-size:13px; padding:6px 10px; border-radius:8px; margin:6px 0; background:#f3f5f9; }
+  .chip.new { background:#e7f6ec; border-left:4px solid var(--green); }
+  .l0 { border-color:#8aa4d6; } .l1 { border-color:#5f8ce6; } .l2 { border-color:#2f6fdf; }
+  .legend { font-size:13px; color:var(--mute); margin-top:10px; }
+  .legend i { display:inline-block; width:12px; height:12px; background:#e7f6ec; border-left:4px solid var(--green); vertical-align:-1px; margin-right:6px; }
+  /* video */
+  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+  .tabs button { border:1px solid var(--line); background:#fff; padding:8px 14px; border-radius:24px; cursor:pointer; font-size:14px; color:var(--mute); }
+  .tabs button.on { background:var(--blue); color:#fff; border-color:var(--blue); }
+  video { width:100%; border-radius:10px; background:#000; display:block; }
+  .vdesc { margin:10px 2px 0; color:#333; font-size:14px; }
+  /* walkthrough */
+  .walk { display:grid; grid-template-columns:2.2fr 1fr; gap:18px; align-items:start; }
+  @media (max-width:860px) { .walk { grid-template-columns:1fr; } }
+  .walk img { width:100%; border-radius:10px; display:block; }
+  .steps { list-style:none; margin:0; padding:0; }
+  .steps li { padding:10px 12px; border-radius:10px; cursor:pointer; margin-bottom:6px; border:1px solid transparent; font-size:14px; }
+  .steps li b { display:block; font-size:13px; color:var(--blue); }
+  .steps li.on { background:#eef4ff; border-color:#c9dafc; }
+  .steps li:hover { background:#f3f6fb; }
+  .ctrl { display:flex; gap:8px; margin-top:10px; }
+  .ctrl button { border:1px solid var(--line); background:#fff; padding:6px 14px; border-radius:8px; cursor:pointer; }
+  /* map slider */
+  .slider-box img { width:100%; max-width:330px; margin:0 auto; border-radius:10px; display:block; background:#22252b; }
+  input[type=range] { width:100%; margin-top:12px; accent-color:var(--blue); }
+  .ticks { display:flex; justify-content:space-between; font-size:13px; color:var(--mute); }
+  /* tables */
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:600; background:#fafbfd; }
+  td.num { font-weight:700; color:var(--green); white-space:nowrap; }
+  .gallery { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+  @media (max-width:860px) { .gallery { grid-template-columns:1fr 1fr; } }
+  .gallery figure { margin:0; background:#fff; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+  .gallery img { width:100%; display:block; cursor:zoom-in; }
+  .gallery figcaption { padding:8px 12px 10px; font-size:13px; color:#333; }
+  #lightbox { position:fixed; inset:0; background:rgba(0,0,0,.85); display:none; align-items:center; justify-content:center; z-index:50; cursor:zoom-out; }
+  #lightbox img { max-width:94vw; max-height:92vh; border-radius:8px; }
+  footer { color:var(--mute); font-size:13px; padding:36px 0 50px; }
+  code { background:#eef1f6; padding:1px 6px; border-radius:5px; font-size:13px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <h1>室内无人机 Agent · 工作进展</h1>
+    <p>建图前置的室内 agent → 适配真机框架 real_uav_agent（LiDAR 实时建图、EGO 规划语义、地面本体、云端视觉）&nbsp;·&nbsp; 2026 年 12 月</p>
+  </div>
+</header>
+
+<nav><div class="wrap">
+  <a href="#overview">总览</a><a href="#timeline">工作时间线</a><a href="#arch">系统架构</a><a href="#videos">回放视频</a>
+  <a href="#walk">一次搜索的决策过程</a><a href="#map">LiDAR 实时建图</a><a href="#results">实验结果</a><a href="#speed">速度优化</a>
+  <a href="#gallery">画面集锦</a><a href="#run">复现</a>
+</div></nav>
+
+<div class="wrap" id="overview">
+  <div class="kpis">
+    <div class="kpi"><b>10/10</b><span>real agent 工具箱搜索（不限时）</span></div>
+    <div class="kpi"><b>7/7</b><span>real agent 两机围捕小车（120 s）</span></div>
+    <div class="kpi"><b>10/10</b><span>突发障碍避障（无人机 + 地面模式），无碰撞</span></div>
+    <div class="kpi"><b class="blue">4/10</b><span>real agent 工具箱搜索（180 s 限时）</span></div>
+    <div class="kpi"><b class="orange">5/5</b><span>自研 agent 两机围捕（120 s）</span></div>
+    <div class="kpi"><b class="orange">10/15</b><span>自研 agent 工具箱搜索（180 s）</span></div>
+    <div class="kpi"><b class="blue">~5,400 行</b><span>新增 / 修改代码（两个代码库）</span></div>
+    <div class="kpi"><b class="blue">140+ 轮</b><span>阶段 2 仿真评测（搜索、围捕、避障）</span></div>
+  </div>
+</div>
+
+<section id="timeline"><div class="wrap">
+  <h2>工作时间线</h2>
+  <p class="lead">两个阶段：先在自研框架上把室内两个任务做通，再把能力迁移到真机用的 real_uav_agent，并完成三点对齐要求。</p>
+  <div class="timeline">
+    <div class="tl orange">
+      <h3><span class="tag">阶段 1</span>自研室内 agent：建图前置 + 两个室内任务</h3>
+      <ul>
+        <li>建图技能 <code>map_room</code>：触地标定地面 → 原地一圈 → 信息增益探索；地图 + 候选清单交给云端规划。</li>
+        <li>工具箱搜索：建图期间关键帧流式送云端（Qwen3.8）普查，多视角交会定位，抵近后近距复核 → <b>10/15</b>。</li>
+        <li>两机围捕：ArUco 几何定位（误差中位数 0.43 → 0.16 m），共享轴两侧占位，到位后按预测轨迹保持 → <b>5/5</b>。</li>
+        <li>交付：任务报告 + 成功回放视频。</li>
+      </ul>
+    </div>
+    <div class="tl">
+      <h3><span class="tag">阶段 2</span>适配 real_uav_agent（真机框架）</h3>
+      <ul>
+        <li>按它的机载 SDK 接口实现 AirSim 版 System 0，agent 侧代码与真机共用。</li>
+        <li>云端视觉接入它的开放词表检测接口；新增 <code>map_area</code> 建图前置技能、家具巡视、近距复核。</li>
+        <li>新增两机围捕 team 技能（它的指令模式只支持单机）→ <b>7/7</b>。</li>
+      </ul>
+    </div>
+    <div class="tl">
+      <h3><span class="tag">阶段 2</span>三点对齐要求</h3>
+      <ul>
+        <li><b>雷达点云建图</b>：仿真加入按 Livox MID360 参数的 LiDAR，地图只来自点云（0.1 m 体素 + 射线清空）。</li>
+        <li><b>实时更新与避障</b>：每 0.1 s 更新地图、检查前方路径，新障碍先刹车再重规划 → 突发障碍 <b>10/10</b> 无碰撞。</li>
+        <li><b>地面本体 + EGO backend</b>：backend 报告 <code>ego_planner</code> 语义；地面模式固定高度、只能绕行。</li>
+        <li>室外：用点云在线生成高程图（与原 DSM 同接口），下倾 LiDAR 一圈覆盖任务区 60%。</li>
+      </ul>
+    </div>
+    <div class="tl green">
+      <h3><span class="tag">阶段 2</span>搜索可靠性与速度</h3>
+      <ul>
+        <li>干扰物按深度定位排除、拍照前最终复核、深度直飞拍照位、拍照距离与评测口径对齐 → 不限时搜索 <b>4/10 → 10/10</b>。</li>
+        <li>飞控滞后补偿 + 减速曲线：航段用时缩短 36–47%；云端精简输出选项：单次调用 2.7× 提速。</li>
+        <li>录像与回放工具：<code>--record</code> + <code>airsim_video</code>，自动生成本页的回放视频。</li>
+      </ul>
+    </div>
+  </div>
+</div></section>
+
+<section id="arch"><div class="wrap">
+  <h2>系统架构 <small>real_uav_agent 三层结构，绿色为本阶段新增</small></h2>
+  <p class="lead">不改它的主流程，新能力都放在它预留的扩展位上；仿真与真机只差 System 0 的实现。</p>
+  <div class="arch">
+    <div class="layer l2">
+      <h4>System 2 · 云端</h4><div class="sub">Qwen3.8-27B（vLLM）</div>
+      <span class="chip new">任务文本改写：中文任务 → 它的指令语法</span>
+      <span class="chip new">关键帧普查：框出相似物体，逐部件报颜色</span>
+      <span class="chip new">近距复核：部件看不到判"未知"，不许猜</span>
+      <span class="chip new">围捕参数解析：半径 / 夹角 / 高度 / 保持时间</span>
+    </div>
+    <div class="layer l1">
+      <h4>System 1 · 机载 agent</h4><div class="sub">InstructionAgent + 1B 边缘模型</div>
+      <span class="chip">指令编译 · 前沿探索 · 语义记忆 · 拍照测距</span>
+      <span class="chip new">map_area 建图前置技能 + 家具巡视</span>
+      <span class="chip new">干扰物位置排除 · 拍照前最终复核</span>
+      <span class="chip new">深度直飞拍照位</span>
+      <span class="chip new">encircle 两机围捕 team 技能</span>
+    </div>
+    <div class="layer l0">
+      <h4>System 0 · 机载 SDK（仿真实现）</h4><div class="sub">state / camera / local_map / goal / command</div>
+      <span class="chip new">LiDAR 点云体素地图（实时更新）</span>
+      <span class="chip new">EGO 语义规划：收目标点、自规划、报到达</span>
+      <span class="chip new">路径检查 · 刹车 · 重规划 · 卡住加余量</span>
+      <span class="chip new">地面模式：固定高度，只能绕行</span>
+      <span class="chip new">录像：帧 + 位姿 + 路径 + 地图</span>
+    </div>
+  </div>
+  <div class="legend"><i></i>本阶段新增 · 灰色为它原有能力</div>
+</div></section>
+
+<section id="videos"><div class="wrap">
+  <h2>回放视频</h2>
+  <p class="lead">左上：无人机相机；左下：agent 每一步的判断；右侧：飞行中建出的地图与航迹（北向上）。</p>
+  <div class="card">
+    <div class="tabs" id="vtabs"></div>
+    <video id="vplayer" controls preload="metadata"></video>
+    <p class="vdesc" id="vdesc"></p>
+  </div>
+</div></section>
+
+<section id="walk"><div class="wrap">
+  <h2>一次搜索的决策过程 <small>real agent · 不限时 · 303 s 成功</small></h2>
+  <p class="lead">点击右侧步骤，或用 ← → 键切换。</p>
+  <div class="walk">
+    <div><img id="wimg" alt="walkthrough"></div>
+    <div>
+      <ul class="steps" id="wsteps"></ul>
+      <div class="ctrl"><button id="wprev">← 上一步</button><button id="wnext">下一步 →</button><button id="wplay">▶ 自动播放</button></div>
+    </div>
+  </div>
+</div></section>
+
+<section id="map"><div class="wrap">
+  <h2>LiDAR 实时建图 <small>拖动滑块看地图随飞行长出来</small></h2>
+  <p class="lead">地图只来自仿真 LiDAR 点云：深灰为未探测，浅色为已探测的自由空间，黑色为障碍。蓝线为航迹，红叉为排除的干扰物。</p>
+  <div class="grid2">
+    <div class="card slider-box">
+      <img id="mimg" alt="map">
+      <input type="range" id="mrange" min="0" max="4" value="0" step="1">
+      <div class="ticks"><span>起飞</span><span>建图中</span><span>排除干扰物</span><span>回访目标</span><span>拍照成功</span></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">地图怎么来的</h3>
+      <ul>
+        <li>LiDAR 按 Livox MID360 设置：360° 水平，−7°~+52° 垂直，10 Hz。</li>
+        <li>每帧点云按扫描自带位姿转到地图坐标，0.1 m 体素做 log-odds 占据；沿射线清空自由空间，挪走的障碍会被清掉。</li>
+        <li>规划在飞行高度切片上做 A*，按机身半径膨胀；被遮挡的背面当障碍（"阴影"）。</li>
+        <li>每 0.1 s 检查前方 2 m 路径和下一秒运动，被新障碍挡住先刹车再重规划。</li>
+        <li>地面高度靠落地标定（MID360 只能下看 7°，看不到脚下的地面）。</li>
+      </ul>
+      <img class="chart" src="media/chart_nav.png" alt="nav">
+    </div>
+  </div>
+</div></section>
+
+<section id="results"><div class="wrap">
+  <h2>实验结果 <small>全部由基准自带评测器判定</small></h2>
+  <div class="grid2">
+    <div class="card"><img class="chart" src="media/chart_progress_real.png" alt=""></div>
+    <div class="card"><img class="chart" src="media/chart_progress_p1.png" alt=""></div>
+  </div>
+  <div class="grid2" style="margin-top:18px">
+    <div class="card"><img class="chart" src="media/chart_times.png" alt=""></div>
+    <div class="card">
+      <table>
+        <tr><th>任务 / 测试</th><th>结果</th><th>备注</th></tr>
+        <tr><td>real agent · 工具箱搜索（不限时）</td><td class="num">10/10</td><td>97–584 s，中位 286 s</td></tr>
+        <tr><td>real agent · 工具箱搜索（180 s）</td><td class="num">4/10</td><td>124–156 s</td></tr>
+        <tr><td>real agent · 两机围捕（120 s）</td><td class="num">7/7</td><td>41–77 s</td></tr>
+        <tr><td>突发障碍 · 搜索场景无人机</td><td class="num">5/5</td><td>航线前方突然放 0.6×0.6×2.2 m 方块</td></tr>
+        <tr><td>突发障碍 · 围捕场景无人机</td><td class="num">3/3</td><td>0.4 m 机型</td></tr>
+        <tr><td>突发障碍 · 地面模式</td><td class="num">2/2</td><td>高度保持 ±3 cm，只绕行</td></tr>
+        <tr><td>自研 agent · 两机围捕（120 s）</td><td class="num">5/5</td><td>75–101 s</td></tr>
+        <tr><td>自研 agent · 工具箱搜索（180 s）</td><td class="num">10/15</td><td>62–165 s，中位 125 s</td></tr>
+        <tr><td>室外 · LiDAR 在线高程图（Town01）</td><td class="num">60%</td><td>一圈覆盖任务区比例；66% 格高程误差 ≤ 3 m</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="card" style="margin-top:18px">
+    <h3 style="margin-top:0">感知选型依据（阶段 1，离线数据集，真值来自场景清单）</h3>
+    <table>
+      <tr><th>指标</th><th>1B</th><th>4B</th><th>云端 Qwen3.8</th></tr>
+      <tr><td>画面中有无工具箱：检出 / 误报</td><td>119/120 / 40/60</td><td>103/120 / 4/60</td><td>—</td></tr>
+      <tr><td>提手颜色正确（短边 12 px / 48 px）</td><td>3/98 / 46/98</td><td>47/98 / 66/98</td><td>—</td></tr>
+      <tr><td>关键帧普查：找到工具箱 / 壳色对 / 柄色对</td><td>—</td><td>—</td><td>28/31 / 28/28 / 24/28</td></tr>
+    </table>
+    <p class="vdesc">结论：识别交给云端、几何定位交给 ArUco 与深度，机载小模型只做快速筛选。</p>
+  </div>
+</div></section>
+
+<section id="speed"><div class="wrap">
+  <h2>速度优化</h2>
+  <div class="grid2">
+    <div class="card"><img class="chart" src="media/chart_controller.png" alt="">
+      <p class="vdesc">速度环滞后补偿（0.7 s）+ 按剩余距离的减速曲线，到点不再过冲回调。避障回归 5/5 无碰撞。</p></div>
+    <div class="card"><img class="chart" src="media/chart_cloud.png" alt="">
+      <p class="vdesc">云端延迟主要取决于输出 token 数（图像 512–960 px 延迟相同）。精简输出 2.7× 更快，作为可选项（<code>--compact</code>）。</p></div>
+  </div>
+</div></section>
+
+<section id="gallery"><div class="wrap">
+  <h2>画面集锦 <small>点击放大</small></h2>
+  <div class="gallery" id="gal"></div>
+</div></section>
+
+<section id="run"><div class="wrap">
+  <h2>代码与复现</h2>
+  <div class="card">
+    <table>
+      <tr><th>内容</th><th>位置</th></tr>
+      <tr><td>real_uav_agent 适配</td><td><code>/shared2/wrp_uav/real_uav_agent</code>（本地分支 <code>wrp-indoor-adapt</code>）</td></tr>
+      <tr><td>新增模块</td><td><code>cloud_vision.py</code> <code>airsim_robot.py</code> <code>airsim_run.py</code> <code>encircle.py</code> <code>airsim_record.py</code> <code>airsim_video.py</code></td></tr>
+      <tr><td>自研室内 agent</td><td><code>/shared2/wrp_uav/uav_agent</code>（<code>run_indoor.py</code> <code>indoor_skills.py</code> <code>indoor_map.py</code> <code>lidar_dsm.py</code>）</td></tr>
+      <tr><td>实验结果</td><td><code>/shared2/wrp_uav/results/real_agent/airsim/</code>、<code>/shared2/wrp_uav/results/indoor/</code></td></tr>
+    </table>
+<pre style="background:#14213d;color:#e6edf7;padding:16px;border-radius:10px;overflow:auto;font-size:13px;margin-top:16px">cd /shared2/wrp_uav/bench_1204
+export PYTHONPATH=$PWD:/shared2/wrp_uav/real_uav_agent/src:/shared2/wrp_uav/real_uav_agent/robot
+python -m uav_agent.airsim_run mission --case indoor_toolbox_search_unlimited --port 59231 --gpu 0 \
+       --cloud-vision-url http://127.0.0.1:18000/v1 --rounds 5 --record --output OUT
+python -m uav_agent.airsim_video OUT/&lt;round&gt;          # 生成回放视频
+python -m uav_agent.airsim_run encircle --case indoor_encirclement --port 59241 --gpu 1 --output OUT
+python -m uav_agent.airsim_run nav-test --port 59231 --gpu 0 --obstacle [--ground 0.35] --output OUT</pre>
+    <p class="vdesc">真机：在它原有 harness 配置里加 <code>"cloud_vision": {"base_url": ..., "model": "qwen3.8-27b"}</code> 即启用上述搜索能力；不加则保持原行为。原有单元测试全部通过。</p>
+  </div>
+</div></section>
+
+<footer><div class="wrap">室内无人机 Agent · 工作进展 · 2026-12</div></footer>
+
+<div id="lightbox"><img alt=""></div>
+
+<script>
+const VIDEOS = [
+  { name: 'real agent · 搜索（303 s）', src: 'media/real_search_303s.mp4', poster: 'media/real_search_303s_60.jpg',
+    desc: '不限时工具箱搜索，5 倍速。建图期间云端普查认出目标并排除 3 个干扰物（红叉）；近距复核通过后，深度测距 2.8 m → 规划器直飞到拍照位；实时点云触发刹车 12 次、重规划 64 次，全程无碰撞，303 s 成功。' },
+  { name: 'real agent · 搜索（153 s）', src: 'media/real_search_153s.mp4', poster: 'media/real_search_153s_35.jpg',
+    desc: '另一轮不限时搜索，4 倍速。建图后用家具巡视逐个近看桌子（远处看不清桌上的小物），找到黄壳黑柄目标，153 s 成功。' },
+  { name: '自研 agent · 两机围捕', src: 'media/p1_encircle.mp4', poster: 'media/p1_encircle_35.jpg',
+    desc: '阶段 1 自研 agent，2 倍速。两机建图 → 看到 ArUco 标记定位小车 → 共享轴两侧占位围捕 → 编队到位后按预测轨迹保持，81 s 成功。' },
+  { name: '自研 agent · 工具箱搜索', src: 'media/p1_search.mp4', poster: 'media/p1_search_40.jpg',
+    desc: '阶段 1 自研 agent，2 倍速。建图期间流式普查找到黄壳黑柄目标（双视角交会定位）→ 抵近拍照，116 s 成功。紫色三角为回放标注的真值，agent 看不到。' },
+];
+const tabs = document.getElementById('vtabs'), player = document.getElementById('vplayer'), vdesc = document.getElementById('vdesc');
+VIDEOS.forEach((v, k) => {
+  const b = document.createElement('button'); b.textContent = v.name;
+  b.onclick = () => { [...tabs.children].forEach(x => x.classList.remove('on')); b.classList.add('on');
+    player.src = v.src; player.poster = v.poster; vdesc.textContent = v.desc; };
+  tabs.appendChild(b); if (k === 0) b.click();
+});
+
+const STEPS = [
+  { img: 'real_search_303s_5', t: '0–13 s · 起飞与任务理解', d: '云端把中文任务改写成它的指令语法：起飞 → 建图 → 找到并拍照 → 降落。LiDAR 开始建图，第一张关键帧送云端普查。' },
+  { img: 'real_search_303s_20', t: '42–75 s · 建图期间的云端普查', d: '普查认出"橙壳黑柄"（不符）→ 按深度定位排除；另一帧"黄壳黑柄"符合 → 记住视点。6 个关键帧后建图完成，回到看到目标的视点。' },
+  { img: 'real_search_303s_40', t: '93–153 s · 近距复核 + 深度直飞', d: '近距复核：外壳黄、提手黑 → 通过。深度测得 2.85 m，超出 1.6 m 的拍照距离 → 规划器一段直飞 1.5 m 到拍照位，途中实时避障。' },
+  { img: 'real_search_303s_60', t: '205–228 s · 排除干扰物', d: '普查看到不符的部件（如蓝色提手、橙色外壳）→ 按深度定位记下位置，之后检测落在那里一律跳过，不再追它。' },
+  { img: 'real_search_303s_78', t: '267–297 s · 回访目标视点', d: '再排除一个远处干扰物后回到目标视点；近距复核（外壳黄、提手黑）通过，深度 2.8 m → 再次直飞靠近。' },
+  { img: 'real_search_303s_89', t: '303 s · 拍照，评测成功', d: '目标完整入画、距离合格，评测器判定成功。右侧星形为拍照目标，红叉为一路排除的干扰物。' },
+];
+const wimg = document.getElementById('wimg'), wsteps = document.getElementById('wsteps');
+let wi = 0, timer = null;
+STEPS.forEach((s, k) => { const li = document.createElement('li'); li.innerHTML = `<b>${s.t}</b>${s.d}`; li.onclick = () => showStep(k); wsteps.appendChild(li); });
+function showStep(k) { wi = (k + STEPS.length) % STEPS.length; wimg.src = `media/${STEPS[wi].img}.jpg`;
+  [...wsteps.children].forEach((li, j) => li.classList.toggle('on', j === wi)); }
+document.getElementById('wprev').onclick = () => showStep(wi - 1);
+document.getElementById('wnext').onclick = () => showStep(wi + 1);
+document.getElementById('wplay').onclick = (e) => {
+  if (timer) { clearInterval(timer); timer = null; e.target.textContent = '▶ 自动播放'; return; }
+  e.target.textContent = '⏸ 暂停'; timer = setInterval(() => showStep(wi + 1), 3500); };
+document.addEventListener('keydown', e => { if (e.key === 'ArrowRight') showStep(wi + 1); if (e.key === 'ArrowLeft') showStep(wi - 1); });
+showStep(0);
+
+const mimg = document.getElementById('mimg'), mrange = document.getElementById('mrange');
+mrange.oninput = () => { mimg.src = `media/map_${mrange.value}.jpg`; };
+[0, 1, 2, 3, 4].forEach(k => { new Image().src = `media/map_${k}.jpg`; });   // preload
+mrange.oninput();
+
+const GALLERY = [
+  ['target_photo.jpg', 'agent 拍下的目标：桌上的黄壳黑柄工具箱'],
+  ['real_search_303s_78_cam.jpg', '桌下的相似工具箱：提手被桌面挡住，只看外壳无法区分 → 要求部件看清才拍'],
+  ['real_search_153s_35_cam.jpg', '家具巡视：逐个近看桌子，远处看不清的小物在这里被认出'],
+  ['p1_encircle_cams.jpg', '自研 agent 围捕：两机相机里的 ArUco 标记小车'],
+  ['p1_search_61_cam.jpg', '自研 agent 搜索：抵近拍照'],
+  ['map_growth.jpg', 'LiDAR 地图随飞行长出来（5 个时刻）'],
+  ['real_search_303s_40.jpg', '回放画面：近距复核通过 → 深度直飞'],
+  ['p1_encircle_43.jpg', '回放画面：自研 agent 围捕编队到位'],
+  ['p1_search_40.jpg', '回放画面：自研 agent 建图 + 流式普查'],
+];
+const gal = document.getElementById('gal'), lb = document.getElementById('lightbox');
+GALLERY.forEach(([f, c]) => { const fig = document.createElement('figure');
+  fig.innerHTML = `<img src="media/${f}" loading="lazy" alt=""><figcaption>${c}</figcaption>`;
+  fig.querySelector('img').onclick = () => { lb.querySelector('img').src = `media/${f}`; lb.style.display = 'flex'; };
+  gal.appendChild(fig); });
+lb.onclick = () => lb.style.display = 'none';
+</script>
+</body>
+</html>

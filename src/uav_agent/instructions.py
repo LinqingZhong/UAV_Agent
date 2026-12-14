@@ -25,7 +25,7 @@ WHOLE_SUBJECT = re.compile(r'完整(?:的)?|整个|整棵|整颗|全景|\b(?:who
 CURRENT_SCENE = re.compile(r'(?:(?:the|this|that)\s+)?(?:(?:current|surrounding)\s+)?(?:scene|view|area|room)|'
                            r'当前(?:画面|场景)|眼前(?:的)?(?:画面|场景)', re.I)
 VISUAL_TARGET_SKILLS = frozenset({'find', 'photograph_object'})
-EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey'}
+EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey', 'map_area'}
 MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
 WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
 
@@ -225,6 +225,8 @@ class Step:
             return cls(skill, height_m=height)
         if skill in ('return_home', 'land', 'status'):
             return cls(skill)
+        if skill == 'map_area':
+            return cls(skill, text='Map the reachable area and look at everything once.')
         raise ValueError(f'unsupported instruction skill {skill!r}')
 
 

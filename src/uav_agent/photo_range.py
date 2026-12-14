@@ -16,7 +16,7 @@ class PhotoRange:
 
 
 def photo_approach_distance(measured: PhotoRange, limits: tuple[float, float],
-                            box: tuple[int, int, int, int], *, retreat: bool) -> float:
+                            box: tuple[int, int, int, int], *, retreat: bool, cap_m: float = 1.5) -> float:
     """Use the range estimate and leave room in the frame for the next photo."""
     midpoint = sum(limits) / 2
     if retreat:
@@ -24,7 +24,7 @@ def photo_approach_distance(measured: PhotoRange, limits: tuple[float, float],
     extent = max(box[2] - box[0], box[3] - box[1])
     # Project the box conservatively with the closest plausible distance and keep an 18% margin.
     framing_limit = measured.lower_m * (1 - extent / 820)
-    return min(1.5, max(0.30, min(measured.lower_m - midpoint, framing_limit)))
+    return min(cap_m, max(0.30, min(measured.lower_m - midpoint, framing_limit)))
 
 
 def horizontal_angle(box: tuple[int, int, int, int], field_of_view_deg: float) -> float:
