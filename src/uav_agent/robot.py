@@ -84,7 +84,21 @@ class Observation:
         if len(valid) < 4 or len(valid) < 0.6 * crop.size:
             return None
         low, median, high = np.percentile(valid, [25, 50, 75])
-        return round(float(median / 1000), 3) if high - low <= 450 else None
+        if high - low <= 450:
+            return round(float(median/1000), 3)
+        # mixed surfaces (a small subject before its background, or a loose box): the nearest depth band that holds at
+        # least a fifth of the box; a thin sliver of a nearer object does not qualify, the background lies behind
+        whole = depth[np.ix_((y >= y1) & (y <= y2), (x >= x1) & (x <= x2))]
+        whole = whole[np.isfinite(whole) & (whole > 0)]
+        if len(whole) < 5:
+            return None
+        edges = np.arange(whole.min(), whole.max() + 150, 150)
+        counts, edges = np.histogram(whole, bins=edges)
+        for count, start in zip(counts, edges):
+            if count >= 0.2 * len(whole):
+                band = whole[(whole >= start) & (whole < start + 300)]
+                return round(float(np.median(band)/1000), 3)
+        return None
 
 
 @dataclass(frozen=True)

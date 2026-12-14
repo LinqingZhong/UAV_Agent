@@ -115,7 +115,7 @@ class MissionMemory:
             condition += f' AND {confirmed} = 1'
         rows = self.db.execute(
             f"""SELECT payload FROM semantic_sightings WHERE {condition}
-            ORDER BY {confirmed} DESC, timestamp DESC LIMIT ?""",
+            ORDER BY {confirmed} DESC, COALESCE(json_extract(payload, '$.score'), 0) DESC, timestamp DESC LIMIT ?""",
             (*params, limit),
         )
         return [json.loads(row[0]) for row in rows]

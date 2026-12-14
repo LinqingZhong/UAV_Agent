@@ -64,6 +64,7 @@ class InternVL:
 
     def __init__(self, path: str, device: str = 'cuda:0'):
         self.path, self.device = path, device
+        self.frame_margin = 25                               # 0-1000 units a complete subject keeps from the image edge
         self._lock = threading.Lock()
         self.model = None
 
@@ -290,7 +291,7 @@ class InternVL:
                     return Detection(False, box, 'required text unverified: ' + read[:80])
                 detail = read[:120]
         minimum_size = 0 if approach or required_text else 260
-        clipped = min(x1, y1, 1000 - x2, 1000 - y2) < 25
+        clipped = min(x1, y1, 1000 - x2, 1000 - y2) < self.frame_margin
         if (
             (require_full_outline and clipped)
             or max(x2 - x1, y2 - y1) < minimum_size

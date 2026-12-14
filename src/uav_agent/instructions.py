@@ -41,7 +41,7 @@ CURRENT_SCENE = re.compile(
     re.I,
 )
 VISUAL_TARGET_SKILLS = frozenset({'find', 'photograph_object'})
-EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey', 'continuous_survey'}
+EXPLORATION_SKILLS = VISUAL_TARGET_SKILLS | {'survey', 'continuous_survey', 'map_area'}
 MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
 SAVED_MAP_SKILLS = frozenset({'load_map', 'start_mapping', 'save_map'})
 WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
