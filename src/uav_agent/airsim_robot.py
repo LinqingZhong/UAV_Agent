@@ -314,6 +314,9 @@ class AirSimWorld:
         # the search map uses the stock AirSim quadrotor (~1 m span); the encirclement map scales it to 0.4 m
         self.body_radius = body_radius_m
         self.recorder = None                                # airsim_record.Recorder for review videos
+        self.last_frames: dict[str, tuple[float, bytes]] = {}  # latest direct camera frame per vehicle (recording)
+        self.team: dict | None = None                       # team-skill state published for recording
+        self.team_events: list = []
 
     # ---------------------------------------------------------------- frames
     def to_harness(self, ned) -> tuple[float, float, float]:
@@ -359,8 +362,9 @@ class AirSimWorld:
             await asyncio.to_thread(self.env.act, {v: a for v, a in actions.items() if a})
             for_agent = self.image_request.is_set()
             # frames the recorder asks for are not handed to the agent (it gets only frames taken after its request)
-            with_images = (for_agent or (self.recorder is not None and self.recorder.due())) \
-                and time.time() >= self.blind_until
+            # the recorder only takes observation frames when the agent uses them too (direct requests: never)
+            recording = self.recorder is not None and self.camera_source == 'env' and self.recorder.due()
+            with_images = (for_agent or recording) and time.time() >= self.blind_until
             if with_images and for_agent:
                 self.image_request.clear()
             self.obs = await asyncio.to_thread(self.env.observe, 30, include_images=with_images)
@@ -403,6 +407,7 @@ class AirSimWorld:
         pil.save(buf, 'JPEG', quality=90)
         d = np.asarray(depth.image_data_float, np.float32).reshape(depth.height, depth.width)
         coarse = _grid(d, grid)
+        self.last_frames[v] = (now, buf.getvalue())
         return buf.getvalue(), {'stamp_s': now, 'stamp': now, 'capture_pose': pose, 'sim_time_s': self.obs.time_s,
                                 'aligned_depth_mm': np.round(coarse * 1000).astype(int).tolist(), 'depth_full': d}
 

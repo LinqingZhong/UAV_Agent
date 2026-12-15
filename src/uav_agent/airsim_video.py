@@ -37,7 +37,7 @@ class Text:
     def runs(self, s):
         out = []
         for ch in s:
-            lat = ord(ch) < 0x2000 or 0x2190 <= ord(ch) < 0x2700     # arrows, maths, stars: DejaVu has them
+            lat = ord(ch) < 0x2070 or 0x2190 <= ord(ch) < 0x2800  # Latin, punctuation (dashes), arrows, maths, ticks: DejaVu     # arrows, maths, stars: DejaVu has them
             if out and out[-1][0] == lat:
                 out[-1][1] += ch
             else:

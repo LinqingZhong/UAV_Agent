@@ -323,11 +323,16 @@ async def encircle(args) -> dict:
         vehicles = list(obs.vehicles)
         world = AirSimWorld(env, client, vehicles, body_radius_m=_body_radius(args.case), profiles=_profiles(args.case),
                             max_speed=0.78, log=events.append)
+        world.team_events = events
+        world.camera_source = 'direct'                      # before the loop starts: no observation images at all
+        if args.record:
+            from .airsim_record import Recorder
+            summary['record_dir'] = str(args.output / time.strftime('rec_%Y%m%d-%H%M%S'))
+            world.recorder = Recorder(Path(summary['record_dir']))
         world_task = asyncio.create_task(world.run())
         await _wait_ready(world, 45)
         for v in vehicles:
             world.pitch_deg[v] = math.degrees(case['scene']['camera'].get('pitch_rad', 0.0))
-        world.camera_source = 'direct'
         robots = {v: AirSimRobot(world, v) for v in vehicles}
         team = EncircleTeam(world, robots, params, events.append)
         team_task = asyncio.create_task(team.run(deadline))
@@ -339,6 +344,11 @@ async def encircle(args) -> dict:
         summary.update(success=bool(rep.get('success')), sim_time_s=round(world.obs.time_s - t_sim0, 1), evaluator_report=rep,
                        events=[e for e in events if e.get('what') not in ('replan', 'path')][-40:], world_error=world.error,
                        replans=sum(1 for e in world.events if e['what'] == 'replan'))
+        if world.recorder is not None:
+            world.recorder.close()
+            Path(summary['record_dir'], 'result.json').write_text(json.dumps(
+                {**{k: summary.get(k) for k in ('success', 'sim_time_s', 'parsed', 'task')}, 'sim_start_s': t_sim0},
+                ensure_ascii=False, default=str))
     return summary
 
 
@@ -362,6 +372,7 @@ def main(argv=None) -> int:
     e.add_argument('--instruction', help='override the case task text')
     e.add_argument('--cloud-vision-url', default='http://127.0.0.1:18000/v1')
     e.add_argument('--cloud-model', default='qwen3.8-27b')
+    e.add_argument('--record', action='store_true', help='record frames, poses, paths, map and team state for a video')
     m = sub.choices['mission']
     m.add_argument('--instruction', help='override the case task text')
     m.add_argument('--edge-model', default='/data/wrp/models/InternVL3_5-1B-HF')
