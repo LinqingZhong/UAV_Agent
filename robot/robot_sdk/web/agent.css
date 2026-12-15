@@ -78,6 +78,7 @@
 .agent-device-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .agent-camera, .agent-operator { margin-top: 15px; }
 .agent-operator { padding: 12px; }
+#manual-controls[data-busy="true"] { position: sticky; top: 6px; z-index: 2; }
 .agent-operator p { margin: 6px 0 10px; line-height: 1.5; }
 .agent-operator-actions, .agent-dialog-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .agent-page dialog {
@@ -103,5 +104,5 @@
   .agent-new { max-width: 180px; margin-bottom: 8px; }
   #sessions { display: flex; overflow-x: auto; }
   .agent-history-item { width: min(46vw, 200px); flex: 0 0 auto; }
-  .agent-operator { position: sticky; bottom: 0; }
+  #manual-controls[data-busy="true"] { bottom: 0; }
 }

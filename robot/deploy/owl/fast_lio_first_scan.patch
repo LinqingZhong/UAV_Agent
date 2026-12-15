@@ -1,0 +1,46 @@
+--- a/src/FAST_LIO/src/IMU_Processing.hpp
++++ b/src/FAST_LIO/src/IMU_Processing.hpp
+@@ -74,9 +74,9 @@
+   V3D mean_acc;
+   V3D mean_gyr;
+   V3D angvel_last;
+-  V3D acc_s_last;
++  V3D acc_s_last = V3D::Zero();
+   double start_timestamp_;
+-  double last_lidar_end_time_;
++  double last_lidar_end_time_ = 0.0;
+   int    init_iter_num = 1;
+   bool   b_first_frame_ = true;
+   bool   imu_need_init_ = true;
+@@ -107,6 +107,9 @@
+   mean_acc      = V3D(0, 0, -1.0);
+   mean_gyr      = V3D(0, 0, 0);
+   angvel_last       = Zero3d;
++  acc_s_last.setZero();
++  last_lidar_end_time_ = 0.0;
++  b_first_frame_ = true;
+   imu_need_init_    = true;
+   start_timestamp_  = -1;
+   init_iter_num     = 1;
+@@ -339,7 +342,10 @@
+   double t1,t2,t3;
+   t1 = omp_get_wtime();
+ 
+-  if(meas.imu.empty()) {return;};
++  // A skipped frame must never pass the previous cloud back to mapping.
++  if (!cur_pcl_un_) return;
++  cur_pcl_un_->clear();
++  if (meas.imu.empty()) return;
+   ROS_ASSERT(meas.lidar != nullptr);
+ 
+   if (imu_need_init_)
+@@ -355,6 +361,9 @@
+     if (init_iter_num > MAX_INI_COUNT)
+     {
+       cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
++      // The initial state belongs to the end of the stationary scan.
++      // Keep the previous IMU sample for interpolation, not as an earlier state epoch.
++      last_lidar_end_time_ = meas.lidar_end_time;
+       imu_need_init_ = false;
+ 
+       cov_acc = cov_acc_scale;

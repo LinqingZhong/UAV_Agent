@@ -13,7 +13,7 @@ ACTION_CLAUSE = re.compile(
     r'[,，]?\s*(?:然后|接着|最后|随后|并且|再(?=飞|去|找|拍|返回))\s*|'
     r'(?:[,，]\s*|\band\s+|并(?=返回|降落|起飞|移动|悬停|拍照))(?='
     r'find\b|search\b|survey\b|inspect\b|turn\b|move\b|go\b|return\b|land\b|take\s*off\b|wait\b|'
-    r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|向|左转|右转|转向|返回|降落|起飞|悬停|拍照|观察|报告|找)',
+    r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|前进|后退|向|左转|右转|转向|返回|降落|起飞|(?:原地)?悬停|等待|拍照|观察|报告|找)',
     re.IGNORECASE,
 )
 TAKEOFF_WITH_HOLD = re.compile(
@@ -46,10 +46,10 @@ MAP_SKILLS = EXPLORATION_SKILLS | {'move', 'return_home'}
 SAVED_MAP_SKILLS = frozenset({'load_map', 'start_mapping', 'save_map'})
 WAIT_SECONDS = re.compile(r'(\d+(?:\.\d+)?)\s*(?:seconds?\b|sec\b|s\b|秒)', re.I)
 MAP_AREA_INSTRUCTION = re.compile(
-    r'(?:请\s*)?(?P<area>全局|在(?P<directions>.+?)范围(?:内)?)?建图\s*[,，]?\s*'
+    r'(?:请\s*)?(?P<area>全局|当前档案范围|局部|在(?P<directions>.+?)范围(?:内)?)?建图\s*[,，]?\s*'
     r'(?:然后|接着|并)?\s*保存(?:地图)?为\s*(?P<name>.+)'
 )
-MAP_AREA_WITHOUT_NAME = re.compile(r'(?:请\s*)?(?:全局|在.+?范围(?:内)?)?建图')
+MAP_AREA_WITHOUT_NAME = re.compile(r'(?:请\s*)?(?:全局|当前档案范围|局部|在.+?范围(?:内)?)?建图')
 MAP_AREA_DIRECTION = re.compile(r'(前方|后方|左侧|右侧)\s*(\d+(?:\.\d+)?)\s*米')
 
 
@@ -251,7 +251,7 @@ def motion_arguments(clause: str) -> dict:
         re.I,
     )
     directions = (
-        r'\b(?:forward|forwards|ahead)\b|向前|往前',
+        r'\b(?:forward|forwards|ahead)\b|向前|往前|前进',
         r'\b(?:backward|backwards|back)\b|向后|往后|后退',
         r'\bleft\b|向左|往左|左移',
         r'\bright\b|向右|往右|右移',

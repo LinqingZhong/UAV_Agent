@@ -1,0 +1,79 @@
+--- a/src/mavros/mavros/src/plugins/imu.cpp
++++ b/src/mavros/mavros/src/plugins/imu.cpp
+@@ -89,6 +89,7 @@
+ 		static_press_pub = imu_nh.advertise<sensor_msgs::FluidPressure>("static_pressure", 10);
+ 		diff_press_pub = imu_nh.advertise<sensor_msgs::FluidPressure>("diff_pressure", 10);
+ 		imu_raw_pub = imu_nh.advertise<sensor_msgs::Imu>("data_raw", 10);
++		imu_sensor_pub = imu_nh.advertise<sensor_msgs::Imu>("data_sensor", 100);
+ 
+ 		// Reset has_* flags on connection change
+ 		enable_connection_cb();
+@@ -111,6 +112,7 @@
+ 
+ 	ros::Publisher imu_pub;
+ 	ros::Publisher imu_raw_pub;
++	ros::Publisher imu_sensor_pub;
+ 	ros::Publisher magn_pub;
+ 	ros::Publisher temp_imu_pub;
+ 	ros::Publisher temp_baro_pub;
+@@ -534,12 +536,6 @@
+ 	 */
+ 	void handle_scaled_imu(const mavlink::mavlink_message_t *msg, mavlink::common::msg::SCALED_IMU &imu_raw)
+ 	{
+-		if (has_hr_imu)
+-			return;
+-
+-		ROS_INFO_COND_NAMED(!has_scaled_imu, "imu", "IMU: Scaled IMU message used.");
+-		has_scaled_imu = true;
+-
+ 		auto imu_msg = boost::make_shared<sensor_msgs::Imu>();
+ 		auto header = m_uas->synchronized_header(frame_id, imu_raw.time_boot_ms);
+ 
+@@ -548,6 +544,26 @@
+ 		auto accel_frd = Eigen::Vector3d(Eigen::Vector3d(imu_raw.xacc, imu_raw.yacc, imu_raw.zacc) * MILLIG_TO_MS2);
+ 		auto accel_flu = ftf::transform_frame_aircraft_baselink<Eigen::Vector3d>(accel_frd);
+ 
++		// SCALED_IMU uses calibrated vehicle_imu without EKF bias subtraction.
++		// HIGHRES_IMU is EKF-corrected on this PX4 firmware: feeding it to
++		// an external estimator whose pose returns to EKF creates a feedback loop.
++		imu_msg->header = header;
++		tf::vectorEigenToMsg(gyro_flu, imu_msg->angular_velocity);
++		tf::vectorEigenToMsg(accel_flu, imu_msg->linear_acceleration);
++		imu_msg->orientation_covariance = unk_orientation_cov;
++		imu_msg->angular_velocity_covariance = angular_velocity_cov;
++		imu_msg->linear_acceleration_covariance = linear_acceleration_cov;
++		for (unsigned i = 0; i < 3; ++i) {
++			imu_msg->angular_velocity_covariance[i * 4] += 1.e-6 / 12.;
++			imu_msg->linear_acceleration_covariance[i * 4] += MILLIG_TO_MS2 * MILLIG_TO_MS2 / 12.;
++		}
++		imu_sensor_pub.publish(imu_msg);
++
++		if (has_hr_imu)
++			return;
++		ROS_INFO_COND_NAMED(!has_scaled_imu, "imu", "IMU: Scaled IMU message used.");
++		has_scaled_imu = true;
++
+ 		//std::cout << "TIGER handle_scaled_imu\n";
+ 		publish_imu_data_raw(header, gyro_flu, accel_flu, accel_frd);
+ 
+--- a/src/mavros/mavros/launch/px4_visquad.launch
++++ b/src/mavros/mavros/launch/px4_visquad.launch
+@@ -32,5 +32,7 @@
+ 		<param name="startup_px4_usb_quirk" value="true" />
+ 	</include>
+ 
+-        <node pkg="mavros" type="mavcmd" name="long" args="long 511 105 3000 0 0 0 0 0" />
++        <!-- Keep EKF-corrected diagnostics at 10 Hz; independent calibrated IMU at 200 Hz. -->
++        <node pkg="mavros" type="mavcmd" name="highres_imu_rate" args="long 511 105 100000 0 0 0 0 0" />
++        <node pkg="mavros" type="mavcmd" name="sensor_imu_rate" args="long 511 26 5000 0 0 0 0 0" />
+ </launch>
+--- a/src/FAST_LIO/config/mid360.yaml
++++ b/src/FAST_LIO/config/mid360.yaml
+@@ -1,6 +1,6 @@
+ common:
+     lid_topic:  "/livox/lidar"
+-    imu_topic:  "/mavros/imu/data_raw"
++    imu_topic:  "/mavros/imu/data_sensor"
+     time_sync_en: false    # ONLY turn on when external time synchronization is really not possible
+     time_offset_lidar_to_imu:  0 #.012872 # Time offset between lidar and IMU calibrated by other algorithms, e.g. LI-Init (can be found in README).
+                                   # This param will take effect no matter what time_sync_en is. So if the time offset is not known exactly, please set as 0.0

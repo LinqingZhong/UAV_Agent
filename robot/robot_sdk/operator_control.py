@@ -19,9 +19,15 @@ class OperatorControl:
         self.error = None
         self.takeoff_cancel = threading.Event()
         self.landing_job = None
+        self.link_watch = None
         self.revoked = set()
 
     def authorize(self, owner):
+        if self.link_watch is not None and (
+            self.link_watch.expired or self.link_watch.stop.is_set()
+            or time.monotonic() - self.link_watch.beat >= self.link_watch.TIMEOUT
+        ):
+            raise SafetyError('Agent link heartbeat has expired')
         if (owner is not None and owner != self.owner) or (
             self.owner is not None and (owner != self.owner or self.phase != 'running')
         ):
@@ -32,9 +38,12 @@ class OperatorControl:
         return state.get('grounded') is True and state.get('armed') is False
 
     def view(self):
-        return {'phase': self.phase, 'error': self.error}
+        status = {'phase': self.phase, 'error': self.error}
+        if self.link_watch is not None:
+            status['link_watch'] = self.link_watch.view()
+        return status
 
-    def request(self, owner, action):
+    def request(self, owner, action, *, sequence=None):
         if not isinstance(owner, str) or not re.fullmatch('[0-9a-f]{32}', owner):
             raise ControlError('invalid Agent run ID')
         with self.lock:
@@ -63,16 +72,37 @@ class OperatorControl:
                         self.revoked.add(owner)
                     return {'phase': 'idle', 'error': None}
                 raise SafetyError('Agent run does not own this aircraft')
+            elif action == 'link_watch':
+                from .agent_link import AgentLinkWatch
+
+                if self.link_watch is not None:
+                    return self.view()
+                if self.phase != 'running' or not self.grounded(self.service.robot.state()):
+                    raise SafetyError('link monitor must start before flight')
+                self.link_watch = AgentLinkWatch(self, owner)
+                try:
+                    self.link_watch.thread.start()
+                except Exception:
+                    self.link_watch = None
+                    raise
+            elif action == 'link_beat':
+                if self.link_watch is None:
+                    raise SafetyError('Agent link monitor is unavailable')
+                self.link_watch.renew(sequence)
             elif action == 'release':
                 if (
                     self.service.motion_lock.locked()
                     or self.phase in ('stopping', 'landing')
                     or (self.landing_job and self.landing_job.status == 'running')
+                    or (self.link_watch and self.link_watch.pending)
                 ):
                     raise SafetyError('aircraft is still finishing an operation')
                 if not self.grounded(self.service.robot.state()):
                     raise SafetyError('landing and disarm are unverified')
                 self.revoked.add(owner)
+                if self.link_watch is not None:
+                    self.link_watch.stop.set()
+                    self.link_watch = None
                 self.owner, self.phase, self.intent, self.error = None, 'idle', None, None
             elif action == 'land' and self.phase == 'stopping':
                 self.intent, self.phase = 'land', 'landing'
@@ -102,7 +132,11 @@ class OperatorControl:
             else:
                 state = robot.state()
                 if state.get('mode') == 'OFFBOARD' and state.get('localisation_ok') is True:
-                    robot.hover()
+                    prepare = getattr(robot, 'prepare_operator_landing', None)
+                    if self.intent == 'land' and callable(prepare):
+                        prepare()
+                    else:
+                        robot.hover()
             if not self.service.motion_lock.acquire(timeout=8):
                 raise SafetyError('interrupted motion has not stopped')
             try:

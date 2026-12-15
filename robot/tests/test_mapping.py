@@ -4,12 +4,13 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Struct
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sdk.mapping import FusionMap
 from robot_sdk.owl.map_feed import MapFeed, cloud_xyz, observed_free_voxels
+from robot_sdk.owl.telemetry import Telemetry
 
 
 def frame(stamp, occupied, *, epoch='boot-0', free=None, position=(0.2, 0.2, 0.2)):
@@ -28,6 +29,40 @@ def frame(stamp, occupied, *, epoch='boot-0', free=None, position=(0.2, 0.2, 0.2
 
 
 class FusionTest(unittest.TestCase):
+    def test_free_ray_origin_uses_active_lio_translation_unless_explicitly_configured(self):
+        active = [-0.000396, -0.026798, 0.075160]
+        ros = Struct(get_param=Mock(return_value=active))
+        feed = MapFeed(None)
+        feed._resolve_lidar_offset(ros, '')
+        self.assertEqual(feed.lidar_offset_m.tolist(), active)
+        feed._resolve_lidar_offset(ros, '')
+        ros.get_param.assert_called_once()
+        explicit = MapFeed(None, {'lidar_offset_m': [0, 0, 0]})
+        explicit._resolve_lidar_offset(ros, '')
+        self.assertEqual(explicit.lidar_offset_m.tolist(), [0, 0, 0])
+        ros.get_param.return_value = [0, math.nan, 0]
+        with self.assertRaises(ValueError):
+            MapFeed(None)._resolve_lidar_offset(ros, '')
+
+    def test_registered_scan_pose_interpolates_lidar_height_and_fences_stale_or_reset_data(self):
+        tele = Telemetry(track_observations=True)
+        tele._vision_yaw, tele._vision_t = 0., 100.
+        for stamp in (20., 20.1):
+            tele._odom_history.append(dict(stamp_s=stamp, position=(1, 2, .83), velocity=(0, 0, -.17),
+                quaternion=(0, 0, 0, 1), heading=0., frame='world', epoch=0))
+        tele._vision_heights.extend([('world', 0, 20., 100., .50), ('world', 0, 20.1, 100., .51)])
+        with patch('robot_sdk.owl.telemetry.time.time', return_value=100.):
+            pose = tele.mapping_pose(20.05, 0)
+            self.assertAlmostEqual(pose['position'][2], .505)
+            self.assertAlmostEqual(pose['velocity'][2], .1)
+            self.assertEqual(tele.observation_pose(20.05, 0)['position'][2], .83)
+            self.assertIsNone(tele.mapping_pose(20.2, 0))
+            self.assertIsNone(tele.mapping_pose(20.05, 1))
+            tele._vision_heights.clear()
+            self.assertIsNone(tele.mapping_pose(20.05, 0))
+        with patch('robot_sdk.owl.telemetry.time.time', return_value=101.):
+            self.assertIsNone(tele.mapping_pose(20.05, 0))
+
     def test_ordered_local_snapshots_fuse_into_shared_frame(self):
         shared = (0.25, 0.25, 0.25)
         fusion = FusionMap({'OWL': (0.0, 0.0, 0.0, 0.0), 'DOG': (1.0, 0.0, 0.0, 90.0)}, {'voxel_m': 0.1})
@@ -119,6 +154,17 @@ class FusionTest(unittest.TestCase):
             self.assertEqual(scan['context'], dict(session=feed.session, frame='world', epoch=1))
             self.assertEqual(scan['points'], [[1.5, 0.0, 0.95]])
             self.assertEqual(scan['position'], [0.0, 0.0, 0.95])
+            telemetry.mapping_pose = lambda at, epoch: dict(telemetry.observation_pose(at, epoch),
+                                                          position=(0, 0, .60))
+            feed.height_reference = 'vision'
+            with patch('robot_sdk.owl.map_feed.observed_free_voxels', wraps=observed_free_voxels) as carve:
+                self.assertEqual(feed.read_free()['free_status'], 'ready')
+                self.assertAlmostEqual(carve.call_args.args[0][2], .60)
+            self.assertEqual(feed.read_scan()['position'], [0., 0., .60])
+            telemetry.mapping_pose = lambda at, epoch: None
+            self.assertEqual(feed.read_free()['free_status'], 'stale')
+            self.assertEqual(feed.read_scan()['status'], 'stale')
+            feed.height_reference = 'odometry'
             header.stamp = Struct(to_sec=lambda: stamp - 1.0)
             self.assertEqual(feed.read_free()['free_status'], 'stale')
             self.assertEqual(feed.read_scan()['status'], 'stale')

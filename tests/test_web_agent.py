@@ -76,6 +76,11 @@ class ScriptedAircraft:
     def velocity_status(self):
         return {'active': False}
 
+    def failsafe_land(self):
+        self.commands.append('failsafe_land')
+        self.airborne = False
+        return {'ok': True}
+
     def takeoff(self, height_m=None, timeout_s=40, *, cancelled=None):
         self.commands.append('takeoff')
         self.takeoff_pending.set()
@@ -164,6 +169,21 @@ class FlightConsoleTest(unittest.TestCase):
         camera.start()
         self.addCleanup(camera.stop)
         self.session = self.request('/api/agent/sessions', {'devices': ['OWL-01', 'OWL-02']})
+        self.presence_enabled = True
+        self.presence_stop = threading.Event()
+
+        def heartbeat():
+            while not self.presence_stop.wait(.15):
+                if self.presence_enabled:
+                    for run in self.console.history.actives():
+                        try:
+                            self.request('/api/agent/runs/' + run['id'] + '/presence', {})
+                        except Exception:
+                            pass
+
+        self.presence_thread = threading.Thread(target=heartbeat, daemon=True)
+        self.presence_thread.start()
+        self.addCleanup(self.presence_stop.set)
 
     def test_cli_holds_sdk_ownership_and_recovers_when_execution_raises(self):
         link = self.fleet.devices['OWL-01'].link
@@ -192,6 +212,37 @@ class FlightConsoleTest(unittest.TestCase):
         self.assertFalse(self.aircraft.airborne)
         self.assertIsNone(self.sdk.operator.owner)
         self.assertIsNone(robot.client.agent_run)
+
+    def test_heartbeat_response_after_release_preserves_completion(self):
+        run = self.console.history.add_run(self.session['id'], 'late-heartbeat', 'OWL-01', '查看状态')
+        rid = run['id']
+        def release_then_fail(*args):
+            self.console._update(rid, status='completed', acquired=0)
+            raise OSError('Agent run does not own this aircraft')
+
+        with self.console.lock, patch.object(self.console, '_reconcile', side_effect=release_then_fail):
+            self.console._update(rid, status='running', acquired=1)
+            snapshot = self.console._updated_run(rid)
+            self.console._recover_run(snapshot, True)
+        final = self.console._updated_run(rid)
+        self.assertEqual((final['status'], final['intent'], final['error']), ('completed', None, None))
+
+    def test_browser_heartbeat_loss_lands_onboard_without_operator_request(self):
+        run = self.submit('起飞')
+        until(lambda: self.aircraft.airborne)
+        self.presence_enabled = False
+        until(lambda: 'failsafe_land' in self.aircraft.commands)
+        self.assertFalse(self.aircraft.airborne)
+        self.assertTrue(self.sdk.operator.takeoff_cancel.is_set())
+
+    def test_console_heartbeat_forwarding_stops_and_onboard_monitor_still_lands(self):
+        self.submit('起飞')
+        until(lambda: self.aircraft.airborne)
+        self.console.closing.set()
+        self.console.wake.set()
+        self.console.monitor.join(timeout=2)
+        until(lambda: 'failsafe_land' in self.aircraft.commands)
+        self.assertFalse(self.aircraft.airborne)
 
     def second_sdk(self):
         aircraft = ScriptedAircraft()

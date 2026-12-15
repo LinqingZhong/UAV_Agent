@@ -30,6 +30,7 @@ API mirrors owl.control.Control so OwlRobot/teleop/server do not care which back
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -37,9 +38,12 @@ from typing import Any, Dict, Optional
 
 from . import topics
 from .control import ControlError, SafetyError  # one exception hierarchy for both backends
+from .hover_compensation import HoverCompensation
 from .telemetry import Telemetry
 
 STREAM_HZ = 20.0
+LOGGER = logging.getLogger('rosout.robot_sdk.native')
+GIMBAL_TOL_RAD = math.radians(2)
 WARM_S = 1.2  # TJK warm(): stream must have run this long before requesting OFFBOARD
 TAKEOFF_SPEED_MPS = 0.3
 TAKEOFF_LEAD_M = 0.2  # reference may lead measured z by this much during take-off
@@ -48,6 +52,9 @@ TAKEOFF_PROGRESS_TIMEOUT_S = 10.0
 TAKEOFF_SETTLE_M = 0.03  # Allow this much height error in either direction.
 TAKEOFF_SETTLE_S = 0.35
 TAKEOFF_OVERSHOOT_M = 0.15  # Abort above this measured error. It is not a physical ceiling.
+TAKEOFF_CORRECTION_SPEED_MPS = 0.08
+TAKEOFF_VZ_DISAGREEMENT_MPS = 0.35
+TAKEOFF_VZ_DISAGREEMENT_S = 0.5
 YAW_RUNAWAY_DPS = (
     75.0  # unsolicited heading turn faster than this, averaged over >= YAW_RUNAWAY_S -> AUTO.LAND
 )
@@ -59,6 +66,11 @@ ALT_TRIM_K = 0.5  # hold mode: slow outer integral on the altitude error (refere
 ALT_TRIM_MAX_M = 1.0  # how far the published z reference may be trimmed below/above the hold
 PHYSICAL_ALT_ERROR_GAIN = 1.0
 PHYSICAL_ALT_TRIM_M = 0.18
+PHYSICAL_VZ_BIAS_MAX_MPS = 0.25
+PHYSICAL_VZ_BIAS_RATE_MPS2 = 0.25
+PHYSICAL_VZ_BIAS_TAU_S = 1.5
+ALIGNED_VZ_BIAS_TAU_S = 0.5  # ~0.32 Hz cutoff, below the 0.6-0.7 Hz hover oscillation
+HOLD_VZ_BIAS_TAU_S = 0.35  # ~0.45 Hz, only for a corroborated height excursion
 VENDOR_CONTROLLERS = ('/captain', '/mavros_controller')
 
 
@@ -90,6 +102,7 @@ class NativeControl:
         flight_height_reference: str = 'odometry',
         takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
         takeoff_lead_m: float = TAKEOFF_LEAD_M,
+        horizontal_velocity_compensation: bool = False,
     ):
         self.tele = telemetry
         self.hover_height_m = float(hover_height_m)
@@ -100,6 +113,8 @@ class NativeControl:
         if flight_height_reference not in ('odometry', 'vision'):
             raise ValueError('flight_height_reference must be odometry or vision')
         self.flight_height_reference = flight_height_reference
+        if horizontal_velocity_compensation and flight_height_reference != 'vision':
+            raise ValueError('horizontal velocity compensation requires vision height and position')
         self.takeoff_speed_mps = float(takeoff_speed_mps)
         self.takeoff_lead_m = float(takeoff_lead_m)
         for name, value, maximum in (
@@ -109,6 +124,11 @@ class NativeControl:
             if not math.isfinite(value) or not 0 < value <= maximum:
                 raise ValueError(f'{name} must be finite and in (0, {maximum}]')
         self._vision_ground: tuple | None = None
+        self._flight_height_offset: float | None = None
+        self._height_velocity_bias = 0.0
+        self._height_velocity_at = None
+        self._height_velocity_log_at = -math.inf
+        self._horizontal_compensation = HoverCompensation(horizontal_velocity_compensation)
         self.captain_ok = False  # not used by this backend; kept for the facade
         self.captain_ok = True  # health()/gate read this as "control chain ready"
         self.captain_note = 'native mavros backend (no Captain task ids)'
@@ -116,6 +136,11 @@ class NativeControl:
         self._pub = self._srv_mode = self._srv_arm = None
         self._lock = threading.Lock()
         self._hold: Optional[Dict[str, float]] = None  # the reference: x, y, z (world), yaw (world)
+        self._settled_hold = None
+        # None outside a prepared handover. Once invalid, stay on the
+        # controller-frame fallback until this handover ends.
+        self._landing_hold = None
+        self._last_controller_hold = None
         self._goal: Optional[Dict[str, Any]] = None  # set by set_goal/goto; the reference slides toward it
         self._conflicts: set = set()
         self._stream_since: Optional[float] = None
@@ -126,6 +151,10 @@ class NativeControl:
         self._pub_gimbal = None
         self._pub_gimbal_angle = self._gimbal_imu_sub = None
         self._gimbal_feedback = None
+        self._gimbal_feedback_source_stamp = None
+        self._gimbal_feedback_source_age = 0.0
+        self._gimbal_command_sent = False
+        self._gimbal_timed_out = False
         self._gimbal_condition = threading.Condition()
         self._gimbal_command_lock = threading.Lock()
         self._ground_z: Optional[float] = None
@@ -206,21 +235,72 @@ class NativeControl:
                 handle.unregister()
 
     def _on_gimbal_imu(self, message) -> None:
+        # ROS receipt time alone can turn a queued/replayed IMU into a new
+        # acknowledgement. Compare ROS timestamps only with the ROS clock;
+        # monotonic time remains the local timeout/freshness clock.
+        header = getattr(message, 'header', None)
+        source_stamp = None
+        source_age = 0.0
+        if header is not None:
+            source_stamp = header.stamp.to_sec()
+            source_age = self._ros.Time.now().to_sec() - source_stamp
+            if not (math.isfinite(source_stamp) and source_stamp > 0 and 0 <= source_age < 0.5):
+                return
         q = message.orientation
         length = math.hypot(q.x, q.y, q.z, q.w)
         if not 0.9 <= length <= 1.1:
             return
-        sine = 2 * (q.w * q.y - q.x * q.z) / (length * length)
-        pitch = math.asin(max(-1.0, min(1.0, sine)))
+        # OWL publishes a pure Y rotation, including when the camera hangs
+        # past vertical. asin folds 112 degrees onto a plausible 68 degrees.
+        pitch = math.atan2(2 * (q.w * q.y - q.x * q.z), length * length - 2 * (q.y * q.y + q.z * q.z))
         with self._gimbal_condition:
+            previous_stamp = self._gimbal_feedback_source_stamp
+            if source_stamp is not None and previous_stamp is not None and source_stamp <= previous_stamp:
+                return
             self._gimbal_feedback = time.monotonic(), pitch
+            self._gimbal_feedback_source_stamp = source_stamp
+            self._gimbal_feedback_source_age = source_age
+            if abs(pitch - self._gimbal_pitch) <= GIMBAL_TOL_RAD:
+                self._gimbal_timed_out = False
             self._gimbal_condition.notify_all()
 
     @property
-    def gimbal_pitch(self) -> float:
+    def gimbal_pitch(self) -> Optional[float]:
+        return self.gimbal_status()['usable_pitch']
+
+    def gimbal_status(self) -> Dict[str, Any]:
         with self._gimbal_condition:
             sample = self._gimbal_feedback
-        return sample[1] if sample and time.monotonic() - sample[0] < 0.5 else self._gimbal_pitch
+            source_stamp = self._gimbal_feedback_source_stamp
+            source_age = self._gimbal_feedback_source_age
+            absolute = self._pub_gimbal_angle is not None
+            commanded = self._gimbal_pitch if self._gimbal_command_sent or not absolute else None
+            timed_out = self._gimbal_timed_out
+        age = None if sample is None else max(0.0, time.monotonic() - sample[0])
+        total_age = None if age is None else age + source_age
+        fresh = total_age is not None and total_age < 0.5
+        measured = None if sample is None else sample[1]
+        fault = None
+        if absolute:
+            if not fresh:
+                fault = 'feedback_stale'
+            elif not (
+                topics.GIMBAL_MIN_PITCH_RAD - GIMBAL_TOL_RAD
+                <= measured
+                <= topics.GIMBAL_MAX_PITCH_RAD + GIMBAL_TOL_RAD
+            ):
+                fault = 'pitch_out_of_range'
+            elif timed_out:
+                fault = 'target_not_reached'
+        return dict(
+            commanded_pitch=commanded,
+            measured_pitch=measured,
+            usable_pitch=None if fault else (measured if absolute else commanded),
+            feedback_age_s=total_age,
+            feedback_source_stamp_s=source_stamp,
+            feedback_fresh=fresh,
+            fault=fault,
+        )
 
     def _on_rx(self, _msg) -> None:
         self._rx_count += 1
@@ -247,19 +327,29 @@ class NativeControl:
         return max(0, self._rx_count - self._tx_count - 1)
 
     # ------------------------------------------------------------------ vendor conflict handling
-    def _scan_conflicts(self) -> None:
+    def _scan_conflicts(self, *, required=False) -> None:
         import rosgraph
 
         try:
-            _, pubs, _ = rosgraph.Master('/robot_sdk').getSystemState()
-            for topic, names in pubs:
-                if topic == topics.t('setpoint_raw'):
-                    # Only the vendor controllers count: stale registrations from dead nodes linger in the master
-                    # until their sockets time out, and they stream nothing.
-                    self._conflicts = set(n for n in names if n in VENDOR_CONTROLLERS)
-        except Exception:
-            self._conflicts = set()
-        self._conflicts = {n for n in self._conflicts if n in VENDOR_CONTROLLERS}
+            pubs, _, _ = rosgraph.Master('/robot_sdk').getSystemState()
+            topic = getattr(self._pub, 'resolved_name', topics.t('setpoint_raw'))
+            self._conflicts = {
+                name for path, names in pubs if path == topic
+                for name in names if name in VENDOR_CONTROLLERS
+            }
+        except Exception as exc:
+            if required:
+                raise SafetyError('takeoff: cannot verify setpoint publishers') from exc
+
+    def _check_takeoff_publishers(self) -> None:
+        # A vendor controller can launch after SDK startup and stay silent
+        # until OFFBOARD. A zero pre-switch message count alone is insufficient.
+        self._scan_conflicts(required=True)
+        if self._conflicts:
+            raise SafetyError(
+                'takeoff: conflicting setpoint publishers: ' + ', '.join(sorted(self._conflicts))
+                + '; restart the SDK on the ground after vendor startup completes'
+            )
 
     def _stop_vendors(self) -> None:
         """TJK prepare.py: on the ground and disarmed, stop the vendor controllers so they stop streaming
@@ -352,8 +442,6 @@ class NativeControl:
             and snap['battery_fraction'] < need_battery
         ):
             raise SafetyError(f'{what}: battery {snap["battery_fraction"]:.0%} below {need_battery:.0%}')
-        # Registered-but-silent publishers are not a conflict (mavros_controller registers the topic and streams
-        # nothing in POSCTL); takeoff() measures the real foreign stream rate before requesting OFFBOARD.
 
     def _wait(
         self,
@@ -391,6 +479,27 @@ class NativeControl:
                 self._ros.logerr_throttle(5.0, f'[owl-native] setpoint tick failed: {exc}')
             r.sleep()
 
+    def _settled_hold_valid(self, s) -> bool:
+        """The uninterrupted vision-height hold after takeoff or validated arrival."""
+        anchor = self._settled_hold
+        return bool(
+            anchor is not None
+            and anchor[0] is self._hold
+            and anchor[1:] == (s.get('odom_epoch'), s.get('odom_frame'))
+            and self._goal is None
+            and self._vel is None
+            and self._z_lock is not None
+            and not self._takeoff_climb
+            and not self.yaw_runaway
+            and s.get('armed')
+            and s.get('mode') == 'OFFBOARD'
+            and s.get('odom_fresh')
+            and s.get('vision_fresh')
+            and s.get('localisation_ok')
+            and not s.get('jump_recent')
+            and (self.height_reference_status(s) or {}).get('ready', False)
+        )
+
     def _tick(self) -> None:
         s = self.tele.snapshot()
         now = time.monotonic()
@@ -398,6 +507,19 @@ class NativeControl:
             hold = dict(self._hold) if self._hold else None
             goal = self._goal
             landing = self._landing
+            original = self._hold
+            from_settled = self._settled_hold is not None and self._settled_hold[0] is original
+            last = self._last_controller_hold
+            has_encoded_hold = last is not None and last[0] is original
+            frame = (s.get('odom_epoch'), s.get('odom_frame'))
+            if self._landing_hold == 'active' and not self._settled_hold_valid(s):
+                self._landing_hold = 'fallback'
+            # A stream tick can run between operator preparation and land(),
+            # while waiting for the motion lock or validating a descent goal.
+            # Leave the actual landing flag (including yaw protection) alone.
+            handing_over = landing or self._landing_hold is not None
+            keep_landing_hold = self._landing_hold == 'active'
+            takeoff_climb = self._takeoff_climb
             vel = dict(self._vel) if self._vel else None
             if vel and vel['deadline'] and now > vel['deadline']:
                 self._vel = vel = None  # deadman: back to position hold where we are
@@ -497,10 +619,12 @@ class NativeControl:
         # fixed). Lower the published reference until the *measured* z stops rising; every fresh reference
         # (hover / deadman / goal / take-off) clears it. Kept across legs so it can converge; a goal, take-off
         # or landing clears it.
+        # The landing RPC can precede the FCU mode transition. The saved Z
+        # remains a vision coordinate until OFFBOARD actually ends.
         if (
             goal is None
-            and not landing
-            and not self._takeoff_climb
+            and (not handing_over or keep_landing_hold)
+            and not takeoff_climb
             and s['armed']
             and s['mode'] == 'OFFBOARD'
             and s['odom_fresh']
@@ -510,8 +634,22 @@ class NativeControl:
             if self.flight_height_reference == 'odometry':
                 z = self._trim_altitude(hold['z'], s['position'][2], dt)
             else:
-                z = self._physical_altitude_command(hold['z'], s.get('vision_height'), dt)
+                z = self._physical_altitude_command(
+                    hold['z'], s.get('vision_height'), dt, controller_z=s['position'][2],
+                )
             hold = dict(hold, z=z)
+            if self._settled_hold_valid(s):
+                self._last_controller_hold = (original, frame, hold)
+        elif handing_over and s['armed'] and (from_settled or has_encoded_hold):
+            # Never send a vision-frame Z as a PX4 setpoint if vision goes
+            # stale during the mode change. Do not reuse a previous epoch.
+            if has_encoded_hold and last[1] == frame and frame[0] is not None and not s.get('jump_recent'):
+                hold = last[2]
+            else:
+                x, y, z = s['position']
+                if not s['odom_fresh'] or not all(math.isfinite(v) for v in (x, y, z, s['heading'])):
+                    return
+                hold = dict(x=x, y=y, z=z, yaw=s['heading'])
         self._publish(hold, s=s)
         self._last_out = now
         if self._stream_since is None:
@@ -527,13 +665,24 @@ class NativeControl:
         self._z_trim = max(-limit, min(limit, self._z_trim + ALT_TRIM_K * error * dt))
         return reference_z + self._z_trim
 
-    def _physical_altitude_command(self, reference_z, vision, dt):
+    def _physical_altitude_command(self, reference_z, vision, dt, *, command_z_limits=None, controller_z=None):
+        offset = controller_z - vision['z'] if vision is not None and controller_z is not None else 0.0
+        controller_reference = reference_z + offset
         correction = self._z_trim
         if vision is not None:
             self._trim_altitude(reference_z, vision['z'], dt, PHYSICAL_ALT_TRIM_M)
             correction = self._z_trim + PHYSICAL_ALT_ERROR_GAIN * (reference_z - vision['z'])
         correction = max(-PHYSICAL_ALT_TRIM_M, min(PHYSICAL_ALT_TRIM_M, correction))
-        return max(self.ground_z + self.min_height_m, reference_z + correction)
+        command = max(self.ground_z + self.min_height_m + offset, controller_reference + correction)
+        if command_z_limits is not None:
+            lower, upper = command_z_limits
+            limited = max(lower, min(upper, command))
+            if limited != command and vision is not None:
+                # Back-calculate the integral so saturation does not carry into the next segment.
+                trim = limited - controller_reference - PHYSICAL_ALT_ERROR_GAIN * (reference_z - vision['z'])
+                self._z_trim = max(-PHYSICAL_ALT_TRIM_M, min(PHYSICAL_ALT_TRIM_M, trim))
+            command = limited
+        return command
 
     def _publish_hold(self, s: Dict[str, Any], yaw_rate: float = 0.0) -> None:
         self._publish(
@@ -541,6 +690,77 @@ class NativeControl:
             yaw_rate=yaw_rate,
             s=s,
         )
+
+    def _height_velocity_correction(self, s, *, position_control=True):
+        """Express vertical feed-forward in the velocity estimate consumed by PX4.
+
+        PX4 adds position feedback to feed-forward, then subtracts its estimated
+        velocity. A biased EKF vz must not become real climb in a LiDAR height hold.
+        Estimate only the slow bias: vision vz is a trailing position difference
+        over 0.2-0.4 s, whereas PX4 vz is instantaneous. Following their raw
+        difference would feed real motion back into the setpoint and replace
+        PX4's velocity damping with a delayed measurement. The low-pass remains
+        below the observed 0.6-0.7 Hz hover oscillation; bounds and slew limiting
+        are retained, as is the calibrated height-difference guard.
+        """
+        reference = self.height_reference_status(s) if s is not None else None
+        vision = s.get('vision_height') if s is not None else None
+        if not (
+            position_control and reference and reference['ready']
+            and s['armed'] and s['mode'] == 'OFFBOARD' and s.get('odom_fresh')
+            and (
+                (not self._landing and self._landing_hold is None)
+                or (self._landing_hold == 'active' and self._settled_hold_valid(s))
+            )
+            and vision['vz_mps'] is not None
+            and math.isfinite(vision['vz_mps']) and math.isfinite(s['velocity'][2])
+        ):
+            self._height_velocity_bias = 0.0
+            self._height_velocity_at = None
+            return 0.0
+        now = time.monotonic()
+        dt = min(0.1, max(0.0, now - self._height_velocity_at)) if self._height_velocity_at is not None else 0.0
+        self._height_velocity_at = now
+        # Fade in after leaving the floor; do not react to rotor vibration on the ground.
+        blend = max(0.0, min(1.0, (reference['height_m'] - 0.1) / 0.2))
+        difference = s['velocity'][2] - vision['vz_mps']
+        # Use the PX4 integral over the exact LiDAR difference interval.
+        # Only matched samples use the faster filter. Missing history falls
+        # back to the original slow path, never to instantaneous cancellation.
+        matched = vision.get('window_vz_mps')
+        visual = vision.get('window_vision_vz_mps', vision['vz_mps'])
+        aligned = (matched is not None and math.isfinite(matched)
+                   and visual is not None and math.isfinite(visual))
+        residual = matched - visual if aligned else difference
+        tau = ALIGNED_VZ_BIAS_TAU_S if aligned else PHYSICAL_VZ_BIAS_TAU_S
+        target = blend * residual
+        # Follow a changing bias earlier only when the matched interval shows
+        # motion away from a stationary height lock and the bias update would
+        # oppose that motion. Do not increase gain on a climb or a handover.
+        if (aligned and not self._landing and self._landing_hold is None
+                and self._settled_hold_valid(s) and getattr(self, '_request', None) is None):
+            error = vision['z'] - self._z_lock
+            change = target - self._height_velocity_bias
+            if (.012 <= abs(error) <= .06 and abs(visual) >= .01 and error * visual > 0
+                    and abs(change) >= .015 and change * error < 0):
+                tau = HOLD_VZ_BIAS_TAU_S
+        step = PHYSICAL_VZ_BIAS_RATE_MPS2 * dt
+        delta = -math.expm1(-dt / tau) * (target - self._height_velocity_bias)
+        # Bound the filtered state, not each input sample: clipping the transient
+        # difference first would change its mean when a nonzero bias is present.
+        corrected = self._height_velocity_bias + max(-step, min(step, delta))
+        self._height_velocity_bias = max(-PHYSICAL_VZ_BIAS_MAX_MPS, min(PHYSICAL_VZ_BIAS_MAX_MPS, corrected))
+        if now >= self._height_velocity_log_at:
+            LOGGER.info(
+                'height_velocity controller_vz_mps=%.3f vision_vz_mps=%.3f '
+                'difference_mps=%.3f correction_mps=%.3f height_m=%.3f aligned=%s residual_mps=%.3f '
+                'tau_s=%.2f remaining_mps=%.3f',
+                s['velocity'][2], vision['vz_mps'], difference,
+                self._height_velocity_bias, reference['height_m'], aligned, residual,
+                tau, residual - self._height_velocity_bias,
+            )
+            self._height_velocity_log_at = now + 0.5
+        return self._height_velocity_bias
 
     @staticmethod
     def _ekf_yaw_offset(s: Dict[str, Any]) -> float:
@@ -581,6 +801,20 @@ class NativeControl:
         else:
             vx, vy, vz = world_to_map(*velocity)
             m.velocity.x, m.velocity.y, m.velocity.z = vx, vy, vz
+        m.velocity.z += self._height_velocity_correction(
+            s, position_control=velocity is None or acceleration is not None,
+        )
+        horizontal = self._horizontal_compensation.update(
+            dict(s, height_reference=self.height_reference_status(s)) if s is not None else {},
+            time.monotonic(), self._hold,
+            allowed=(velocity is None and acceleration is None and self._goal is None
+                     and self._vel is None and not self.yaw_runaway
+                     and self.flight_height_reference == 'vision'),
+            handing_over=self._landing or self._landing_hold is not None,
+        )
+        hx, hy, _ = world_to_map(*horizontal, 0.)
+        m.velocity.x += hx
+        m.velocity.y += hy
         ax, ay, az = world_to_map(*acceleration) if acceleration is not None else (0.0, 0.0, 0.0)
         m.acceleration_or_force.x, m.acceleration_or_force.y, m.acceleration_or_force.z = ax, ay, az
         m.yaw = yaw_to_map(hold['yaw'] + (self._ekf_yaw_offset(s) if s else 0.0))
@@ -694,9 +928,15 @@ class NativeControl:
             self._z_trim = 0.0
             self._z_lock = None
             self._takeoff_climb = True
+            self._settled_hold = None
+            self._landing_hold = None
+            self._last_controller_hold = None
+            self._flight_height_offset = None
             self._hold = dict(
                 x=s0['position'][0], y=s0['position'][1], z=s0['position'][2], yaw=s0['heading']
             )
+            takeoff_hold = self._hold
+            self._horizontal_compensation.begin(s0, takeoff_hold)
         # warm the stream, then OFFBOARD, then arm (TJK software_takeoff.prepare order)
         deadline = time.monotonic() + 5.0
         while not self._warm():
@@ -713,8 +953,22 @@ class NativeControl:
             raise SafetyError(
                 f'takeoff: {foreign} foreign setpoints/s on {topics.t("setpoint_raw")} (Captain/mavros_controller/TJK owl_ego streaming?); stop them or start with stop_vendors=True'
             )
+        self._check_takeoff_publishers()
+        check_cancelled()
         self._set_mode('OFFBOARD')
-        time.sleep(0.3)
+        # Reuse the existing mode-settling interval to detect late streams.
+        late = self._foreign_stream_during(0.3)
+        check_cancelled()
+        try:
+            if late:
+                raise SafetyError(f'takeoff: {late} foreign setpoints in 0.3 s after OFFBOARD')
+            self._check_takeoff_publishers()
+        except SafetyError:
+            check_cancelled()
+            state = self.tele.snapshot()
+            if state['mode'] == 'OFFBOARD' and state['armed'] is False:
+                self._set_mode('POSCTL')
+            raise
         check_cancelled()
         try:
             self._arm(True)
@@ -724,12 +978,15 @@ class NativeControl:
         self._wait(lambda q: q['armed'], 3.0, 'arming telemetry', abort_if_localisation_lost=False)
         # climb: the reference leads the measured height by <= TAKEOFF_LEAD_M at TAKEOFF_SPEED
         target_z = z0 + height_m
-        climb_z = s0['position'][2]
+        climb_z = z0
         progress_z, progress_t = z0, time.monotonic()
         timeout_s = min(timeout_s, 30.0)
         deadline = progress_t + timeout_s
         reached_altitude = False
         settled_since = None
+        settled_offset_min = settled_offset_max = None
+        next_height_log = progress_t
+        velocity_disagreement_since = None
         previous_vision = (s0['vision_height']['stamp_s'], s0['vision_height']['z']) if reference else None
         while True:
             check_cancelled()
@@ -755,7 +1012,36 @@ class NativeControl:
                 if dt < 0 or abs(measured_z - previous_vision[1]) > 0.12 + 1.2 * dt:
                     self._abort_takeoff_with_land('takeoff: FAST-LIO height jumped')
                 previous_vision = sample_stamp, measured_z
+                # OWL-02: the FCU reported descent while LiDAR measured ascent;
+                # the bounded velocity correction saturated before the height limit.
+                # Require persistence to tolerate the trailing LiDAR derivative.
+                disagreement = (
+                    measured_z - z0 > 0.2 and measured_vz is not None
+                    and abs(s['velocity'][2] - measured_vz) > TAKEOFF_VZ_DISAGREEMENT_MPS
+                )
+                if disagreement:
+                    if velocity_disagreement_since is None:
+                        velocity_disagreement_since = sample_stamp
+                    if sample_stamp - velocity_disagreement_since >= TAKEOFF_VZ_DISAGREEMENT_S:
+                        self._abort_takeoff_with_land(
+                            f'takeoff: vertical velocity disagreement persists: '
+                            f'PX4={s["velocity"][2]:.3f} m/s, FAST-LIO={measured_vz:.3f} m/s'
+                        )
+                else:
+                    velocity_disagreement_since = None
             error_m = measured_z - target_z
+            offset_z = s['position'][2] - measured_z
+            command_z = self._hold['z'] if self._hold is not None else float('nan')
+            diagnostic = (
+                f'measured_height_m={measured_z - z0:.3f} target_height_m={height_m:.3f} '
+                f'vision_z_m={measured_z:.3f} controller_z_m={s["position"][2]:.3f} '
+                f'command_z_m={command_z:.3f} offset_z_m={offset_z:.3f} '
+                f'progress_height_m={progress_z - z0:.3f} progress_age_s={now - progress_t:.2f} '
+                f'trim_m={self._z_trim:.3f} measured_vz_mps={measured_vz}'
+            )
+            if now >= next_height_log:
+                LOGGER.info('takeoff_height %s', diagnostic)
+                next_height_log = now + 0.5
             if error_m > TAKEOFF_OVERSHOOT_M:
                 self._abort_takeoff_with_land(
                     f'takeoff altitude overshoot: {measured_z - z0:.2f} m measured, {height_m:.2f} m target'
@@ -766,33 +1052,48 @@ class NativeControl:
             if not reached_altitude and now - progress_t > TAKEOFF_PROGRESS_TIMEOUT_S:
                 self.hover()
                 raise ControlError(
-                    f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s'
+                    f'takeoff has no measured upward progress within {TAKEOFF_PROGRESS_TIMEOUT_S:.0f} s; '
+                    f'{diagnostic}'
                 )
             with self._lock:
                 check_cancelled()
                 h = self._hold
+                previous_command_z = h['z']
                 lead_z = measured_z
-                if reference is not None:
-                    # Use the current controller reference at lift-off and blend into vision as the aircraft rises.
-                    ground_weight = max(0.0, 1 - max(0.0, measured_z - z0) / 0.20)
-                    lead_z += ground_weight * max(0.0, s['position'][2] - measured_z)
                 climb_z = min(target_z, climb_z + self.takeoff_speed_mps * 0.05, lead_z + self.takeoff_lead_m)
-                h['z'] = climb_z
+                h['z'] = climb_z + (offset_z if reference is not None else 0.0)
                 if reference is not None and climb_z >= target_z - 1e-6:
-                    trim_dt = 0.05 if measured_z > target_z or self._z_trim < 0 else 0.0
-                    h['z'] = min(target_z, self._physical_altitude_command(target_z, s['vision_height'], trim_dt))
+                    # Correct a below-target hover without accelerating a climb that is still progressing.
+                    # The actual-height overshoot guard remains independent of the controller reference.
+                    rising = measured_vz is None or measured_vz > TAKEOFF_CORRECTION_SPEED_MPS
+                    trim_dt = 0.05 if error_m >= 0 or not rising else 0.0
+                    corrected_z = self._physical_altitude_command(
+                        target_z, s['vision_height'], trim_dt, controller_z=s['position'][2],
+                    )
+                    if rising:
+                        corrected_z = min(target_z + offset_z, corrected_z)
+                    correction_speed = min(self.takeoff_speed_mps, TAKEOFF_CORRECTION_SPEED_MPS)
+                    h['z'] = min(corrected_z, previous_command_z + correction_speed * 0.05)
             settled = (
                 measured_z - z0 > 0.3
                 and measured_vz is not None and abs(measured_vz) < 0.1
                 and climb_z >= target_z - 1e-6
                 and abs(error_m) <= TAKEOFF_SETTLE_M
-                and (reference is None or abs(s['position'][2] - measured_z) <= 0.06)
+                and (reference is None or abs(offset_z) <= PHYSICAL_ALT_TRIM_M)
                 and (s.get('in_air') is None or s['in_air'])
             )
             if settled:
                 if settled_since is None:
                     settled_since = sample_stamp
+                    settled_offset_min = settled_offset_max = offset_z
+                settled_offset_min = min(settled_offset_min, offset_z)
+                settled_offset_max = max(settled_offset_max, offset_z)
+                if reference is not None and settled_offset_max - settled_offset_min > TAKEOFF_SETTLE_M:
+                    settled_since = sample_stamp
+                    settled_offset_min = settled_offset_max = offset_z
                 if sample_stamp - settled_since >= TAKEOFF_SETTLE_S:
+                    if reference is not None:
+                        self._flight_height_offset = (settled_offset_min + settled_offset_max) / 2
                     break
             else:
                 settled_since = None
@@ -802,7 +1103,7 @@ class NativeControl:
                 speed = f'{measured_vz:.2f} m/s' if measured_vz is not None else 'unavailable'
                 raise ControlError(
                     f'timeout ({timeout_s:.0f}s) {phase}: {measured_z - z0:.2f} m measured, '
-                    f'{height_m:.2f} m target, vz {speed}'
+                    f'{height_m:.2f} m target, vz {speed}; {diagnostic}'
                 )
             time.sleep(0.05)
         with self._lock:
@@ -812,6 +1113,16 @@ class NativeControl:
                 self._hold['z'] = target_z
             self._z_lock = target_z  # a later hover()/deadman keeps the take-off height, not "wherever
             # the settle check fired" (Owl 2026-12-03: fired 9 cm low)
+            self._takeoff_climb = False  # switch the stored hold to map height atomically
+            epoch = s0.get('odom_epoch')
+            if (
+                reference is not None
+                and epoch is not None
+                and epoch == s.get('odom_epoch')
+                and s0.get('odom_frame') == s.get('odom_frame')
+                and self._hold is takeoff_hold
+            ):
+                self._settled_hold = (takeoff_hold, epoch, s.get('odom_frame'))
         return {
             'ok': True,
             'height_m': round(measured_z - z0, 2),
@@ -861,6 +1172,9 @@ class NativeControl:
         with self._lock:
             self._goal = None
             self._landing = bool(self.yaw_runaway)  # a runaway landing is never cancelled by hover()
+            self._settled_hold = None
+            self._landing_hold = None
+            self._last_controller_hold = None
             self._vel = None
             self._takeoff_climb = False
             z = s['position'][2]
@@ -870,6 +1184,13 @@ class NativeControl:
             self._hold = dict(
                 x=s['position'][0], y=s['position'][1], z=self._hold_z(z), yaw=s['heading']
             )
+            if self.flight_height_reference == 'vision' and s['armed'] and s['mode'] == 'OFFBOARD':
+                # An interrupted manoeuvre must brake at the current XY. The
+                # height lock can still be in vision coordinates at this point.
+                frame = (s.get('odom_epoch'), s.get('odom_frame'))
+                measured = dict(self._hold, z=s['position'][2])
+                if all(math.isfinite(v) for v in measured.values()):
+                    self._last_controller_hold = (self._hold, frame, measured)
         return {
             'ok': True,
             'cmd': 'hold',
@@ -1023,10 +1344,25 @@ class NativeControl:
         with self._lock:
             self._hold = None
             self._landing = False
+            self._settled_hold = None
+            self._landing_hold = None
+            self._last_controller_hold = None
             self._z_trim = 0.0
             self._z_lock = None
             self._takeoff_climb = False
         return {'ok': True, 'landed': True, 'landed_z': round(s['position'][2], 2), 'mode': s['mode']}
+
+    def failsafe_land(self):
+        """Request FCU landing without a preceding waypoint descent."""
+        s = self.tele.snapshot()
+        if not s['armed']:
+            return {'ok': True, 'requested': False}
+        if s['mode'] == 'AUTO.LAND':
+            return {'ok': True, 'requested': False, 'mode': 'AUTO.LAND'}
+        if s['mode'] != 'OFFBOARD':
+            raise SafetyError('aircraft has left OFFBOARD; verify the active controller')
+        self._start_autoland()
+        return {'ok': True, 'requested': True, 'mode': 'AUTO.LAND'}
 
     def land_smooth(self, descend_to_m: float = 0.4, timeout_s: float = 60.0) -> Dict[str, Any]:
         s = self.tele.snapshot()
@@ -1043,28 +1379,59 @@ class NativeControl:
         if not topics.GIMBAL_MIN_PITCH_RAD <= pitch <= topics.GIMBAL_MAX_PITCH_RAD:
             raise ControlError(f'gimbal pitch {math.degrees(pitch):.0f} deg outside range')
         with self._gimbal_command_lock:
-            if self._pub_gimbal_angle is not None and self._pub_gimbal_angle.get_num_connections():
-                sent = time.monotonic()
-                self._pub_gimbal_angle.publish(
-                    self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch))
-                )
-                deadline = sent + 2.0
+            if self._pub_gimbal_angle is not None:
+                if not self._pub_gimbal_angle.get_num_connections():
+                    raise ControlError('absolute gimbal controller is disconnected')
                 with self._gimbal_condition:
+                    sent = time.monotonic()
+                    sent_source = self._ros.Time.now().to_sec() if self._ros is not None else None
+                    deadline = sent + 2.0
+                    next_send, attempts = sent, 0
                     while True:
+                        now = time.monotonic()
+                        if now >= next_send and attempts < 3:
+                            self._pub_gimbal_angle.publish(
+                                self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch))
+                            )
+                            self._gimbal_pitch = pitch  # Last published target, even if confirmation times out.
+                            self._gimbal_command_sent = True
+                            attempts += 1
+                            LOGGER.info('gimbal_command target_rad=%.4f attempt=%d source_stamp_s=%s',
+                                        pitch, attempts, sent_source)
+                            next_send = now + 0.6
                         feedback = self._gimbal_feedback
-                        if feedback and feedback[0] >= sent and abs(feedback[1] - pitch) <= math.radians(2):
+                        source_stamp = self._gimbal_feedback_source_stamp
+                        source_after_command = source_stamp is None or (
+                            sent_source is not None and source_stamp >= sent_source
+                        )
+                        if (feedback and feedback[0] >= sent and source_after_command
+                                and self.gimbal_status()['feedback_fresh']
+                                and abs(feedback[1] - pitch) <= GIMBAL_TOL_RAD):
                             measured = feedback[1]
+                            self._gimbal_timed_out = False
                             break
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            raise ControlError('gimbal did not reach the requested pitch')
-                        self._gimbal_condition.wait(remaining)
+                            self._gimbal_timed_out = True
+                            status = self.gimbal_status()
+                            LOGGER.error('gimbal_timeout target_rad=%.4f attempts=%d status=%s',
+                                         pitch, attempts, status)
+                            raise ControlError(
+                                f'gimbal did not reach the requested pitch: target={pitch:.4f} rad, '
+                                f'measured={status["measured_pitch"]}, feedback_age_s={status["feedback_age_s"]}, '
+                                f'fault={status["fault"]}, attempts={attempts}'
+                            )
+                        self._gimbal_condition.wait(min(remaining, max(0.01, next_send-time.monotonic()))
+                                                    if attempts < 3 else remaining)
                 self._gimbal_pitch = pitch
+                LOGGER.info('gimbal_reached target_rad=%.4f measured_rad=%.4f attempts=%d', pitch, measured, attempts)
                 return {
                     'ok': True,
                     'pitch': pitch,
                     'pitch_deg': round(math.degrees(pitch), 1),
                     'measured_pitch': measured,
+                    'feedback_confirmed': True,
+                    'attempts': attempts,
                 }
             self._pub_gimbal.publish(self._Float32(data=pitch - self._gimbal_pitch))
             self._gimbal_pitch = pitch

@@ -271,6 +271,8 @@ def compact_state(state: dict) -> dict:
         'odom_frame',
         'odom_stamp_s',
         'gimbal_pitch',
+        'gimbal',
+        'camera_source',
         'localization_session',
         'height_reference',
     )
@@ -474,13 +476,31 @@ class RobotSkills:
             if not observation.metadata.get('aligned_depth_mm'):
                 raise SkillError('configured photo distance requires a timestamp-matched aligned depth frame')
 
+    @staticmethod
+    def _check_camera(state: dict) -> None:
+        # Only the gimbal camera depends on this feedback. Raw SDK frames
+        # remain available for diagnosis, including while the camera is down.
+        gimbal = state.get('gimbal') or {}
+        if state.get('camera_source') != 'gimbal' or not gimbal.get('fault'):
+            return
+        reason = gimbal['fault']
+        if reason == 'feedback_stale':
+            raise RobotUnavailable('云台没有新鲜角度反馈，无法确认相机朝向', reason='gimbal_unavailable')
+        pitch = gimbal.get('measured_pitch')
+        angle = f'，实测 {math.degrees(pitch):.1f}°' if type(pitch) in (int, float) else ''
+        issue = '角度越界' if reason == 'pitch_out_of_range' else '未到达指令角度'
+        raise RobotUnavailable(f'云台{issue}{angle}，请检查云台回位', reason='gimbal_unavailable')
+
     async def observe(self, *, in_flight: bool = False) -> Observation:
         self.require('camera')
         before = None if in_flight else await self._localized()
+        if before is not None:
+            self._check_camera(before)
         camera_started = time.monotonic()
         jpeg, metadata = await self.robot.camera()
         request_s = time.monotonic() - camera_started
         state = await self._localized()
+        self._check_camera(state)
         capture = metadata.get('capture_pose')
         aligned = (
             isinstance(capture, dict)
@@ -546,7 +566,7 @@ class RobotSkills:
     ) -> tuple[WaypointPreview, dict]:
         local_map = await self.read_map()
         state = await self._localized(moving=True)
-        start = point3(state['position'], 'position')
+        start = self.navigation_position(state)
         target = self.frame.to_world(waypoint.offset)
         distance = math.dist(start, target)
         velocity = point3(state['linear_velocity'], 'velocity')
@@ -605,7 +625,7 @@ class RobotSkills:
         since = time.monotonic()
         while time.monotonic() < deadline:
             state = await self._localized(moving=True)
-            position = point3(state['position'], 'position')
+            position = self.navigation_position(state)
             velocity = state.get('linear_velocity', state.get('velocity'))
             vx, vy, vz = point3(velocity, 'velocity') if isinstance(velocity, (list, tuple)) else (0, 0, 0)
             navigation = state.get('navigation') or {}
@@ -637,7 +657,7 @@ class RobotSkills:
             raise SkillError('waypoint outside the initialized mission frame')
         if 'flight' in self.profile.capabilities and not state.get('airborne'):
             raise SkillError('waypoint requires established flight')
-        start = point3(state['position'], 'position')
+        start = self.navigation_position(state)
         yaw = math.remainder(self.frame.heading + math.radians(waypoint.yaw_deg), 2 * math.pi)
         if turn_only:
             start = self.navigation_position(state)
@@ -688,7 +708,7 @@ class RobotSkills:
     ) -> bool:
         if preview.verified_origin is None:
             return False
-        reached = point3(state['position'], 'measured endpoint')
+        reached = self.navigation_position(state)
         if (
             not partial
             and math.dist(reached, preview.position) > 0.15
@@ -704,7 +724,7 @@ class RobotSkills:
     ) -> WaypointPreview:
         local = await self.read_map()
         state = await self._localized(moving=True)
-        start = point3(state['position'], 'position')
+        start = self.navigation_position(state)
         if not self.profile.require_planner or (state.get('planner') or {}).get('ready') is not True:
             raise UnconfirmedCorridor('return through a flown corridor requires a live obstacle planner')
         if local.get('status') != 'ready' or (
@@ -767,7 +787,7 @@ class RobotSkills:
                 recent.append(local)
                 await asyncio.sleep(0.15)
                 state = await self._localized(moving=True)
-                start = point3(state['position'], 'position')
+                start = self.navigation_position(state)
                 local = await self.read_map()
         raise UnconfirmedCorridor(issue)
 
@@ -779,7 +799,7 @@ class RobotSkills:
         recent = []
         for _ in range(3):
             state = await self._localized(moving=True)
-            start = point3(state['position'], 'position')
+            start = self.navigation_position(state)
             local = await self.read_exploration_map()
             if state.get('odom_frame') and local.get('frame_id') != state['odom_frame']:
                 raise SkillError('local map and odometry frames differ')
@@ -853,7 +873,7 @@ class RobotSkills:
             if handover and (successor := await handover(goal, state)) is not None:
                 goal, position, yaw = successor
                 deadline = time.monotonic() + timeout
-            measured = point3(state['position'], 'position')
+            measured = self.navigation_position(state)
             distance = math.dist(measured, position)
             yaw_error = abs(math.remainder(state['heading'] - yaw, 2 * math.pi))
             if on_approach and distance < 0.15 and yaw_error < math.radians(8):
@@ -928,7 +948,7 @@ class RobotSkills:
             or (state.get('odom_frame') and local.get('frame_id') != state['odom_frame'])
         ):
             raise SkillError('takeoff clearance needs a current occupancy map in the odometry frame')
-        x, y, z = point3(state['position'], 'position')
+        x, y, z = self.navigation_position(state)
         if self.height_reference is not None:
             z = self.frame.position[2]
         half_voxel = number(local.get('voxel_m'), 'map voxel size') / 2
@@ -953,6 +973,7 @@ class RobotSkills:
         state = await self._localized(moving=True)
         if state.get('armed') is not False or state.get('grounded') is not True:
             raise SkillError('takeoff requires a disarmed aircraft on the ground')
+        self._check_camera(state)
         clearance = await self.verify_takeoff_clearance(state)
         self.flight_owned = self.motion_attempted = True
         result = await self._job('takeoff', 30, height_m=self.mission.takeoff_height)

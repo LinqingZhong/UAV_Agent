@@ -65,24 +65,36 @@ def observed_free_voxels(origin, returns, *, voxel_m=FREE_VOXEL_M, max_range_m=3
     along = np.arange(voxel_m / 2, max_range_m, voxel_m / 2)
     indices, depth_indices = np.where(along[None, :] <= stop[:, None])
     points = origin + unit[indices] * along[depth_indices, None]
-    cells = np.unique(np.floor(points / voxel_m).astype(np.int32), axis=0)
-    occupied = {tuple(cell) for cell in np.floor(hits / voxel_m).astype(np.int32)}
-    free = [cell for cell in cells if tuple(cell) not in occupied]
+    cells = np.floor(points / voxel_m).astype(np.int64)
+    occupied = np.floor(hits / voxel_m).astype(np.int64)
+    # Scalar cell keys avoid sorting a large structured XYZ array and Python tuple
+    # membership for every ray sample. All carving ranges and hit margins stay identical.
+    combined = np.vstack((cells, occupied))
+    lower = combined.min(axis=0)
+    shape = combined.max(axis=0) - lower + 1
+    keys = np.ravel_multi_index((cells-lower).T, shape)
+    hit_keys = np.ravel_multi_index((occupied-lower).T, shape)
+    free_keys = np.setdiff1d(np.unique(keys), hit_keys, assume_unique=False)
+    free = np.column_stack(np.unravel_index(free_keys, shape)) + lower
     if len(free) > max_voxels:
-        free.sort(key=lambda cell: np.linalg.norm((cell + 0.5) * voxel_m - origin))
-    return np.round((np.asarray(free[:max_voxels]) + 0.5) * voxel_m, 4).tolist()
+        order = np.argsort(np.linalg.norm((free + 0.5) * voxel_m - origin, axis=1), kind='stable')
+        free = free[order]
+    return np.round((free[:max_voxels] + 0.5) * voxel_m, 4).tolist()
 
 
 class MapFeed:
     """Capture a map snapshot only while the console requests one."""
 
-    def __init__(self, telemetry, config=None):
+    def __init__(self, telemetry, config=None, *, height_reference='odometry'):
         config = config or {}
         self.tele = telemetry
+        self.height_reference = height_reference
         self.topic = config.get('topic', '/ego_planner_node/grid_map/occupancy')
         self.free_cloud_topic = config.get('free_cloud_topic', '/ego_planner_node/grid_map/cloud')
         self.survey_cloud_topic = config.get('survey_cloud_topic', self.free_cloud_topic)
-        # Default translation from OWL's FAST-LIO MID360 configuration, expressed in the odometry body axes.
+        # Resolve the active FAST-LIO calibration on the first scan, after ROS has started.
+        # Keep the legacy value only for deployments without that parameter; explicit config wins.
+        self._lidar_offset_resolved = 'lidar_offset_m' in config
         self.lidar_offset_m = np.asarray(
             config.get('lidar_offset_m', (0.000814, 0.028230, 0.103396)), dtype=float
         )
@@ -101,11 +113,28 @@ class MapFeed:
     def session(self):
         return self._session
 
+    def _scan_pose(self, stamp, epoch):
+        recover = self.tele.mapping_pose if self.height_reference == 'vision' else self.tele.observation_pose
+        return recover(stamp, epoch)
+
+    def _resolve_lidar_offset(self, rospy, namespace):
+        if self._lidar_offset_resolved:
+            return
+        value = np.asarray(
+            rospy.get_param(namespace.rstrip('/') + '/mapping/extrinsic_T', self.lidar_offset_m.tolist()),
+            dtype=float,
+        )
+        if value.shape != (3,) or not np.isfinite(value).all():
+            raise ValueError('FAST-LIO mapping/extrinsic_T must contain three finite coordinates')
+        self.lidar_offset_m = value
+        self._lidar_offset_resolved = True
+
     def read_scan(self, namespace=''):
         """Export one registered scan and its capture-time pose in the live odometry frame."""
         import rospy
         from sensor_msgs.msg import PointCloud2
 
+        self._resolve_lidar_offset(rospy, namespace)
         frame, epoch = self.tele.localization_frame()
         context = dict(session=self.session, frame=frame, epoch=epoch)
         if not frame or not self.tele.snapshot()['localisation_ok']:
@@ -115,12 +144,12 @@ class MapFeed:
         except rospy.ROSException:
             return dict(status='waiting', context=context)
         stamp = cloud.header.stamp.to_sec()
-        pose = self.tele.observation_pose(stamp, epoch)
+        pose = self._scan_pose(stamp, epoch)
         if pose is None and -0.03 <= rospy.Time.now().to_sec() - stamp <= 0.35:
             # The registered scan can arrive just before the odometry needed to interpolate its pose.
             for _ in range(4):
                 time.sleep(0.02)
-                pose = self.tele.observation_pose(stamp, epoch)
+                pose = self._scan_pose(stamp, epoch)
                 if pose is not None:
                     break
         if (
@@ -165,6 +194,7 @@ class MapFeed:
         import rospy
         from sensor_msgs.msg import PointCloud2
 
+        self._resolve_lidar_offset(rospy, namespace)
         base = self.read(namespace)
         if base.get('status') != 'ready':
             return base
@@ -183,8 +213,17 @@ class MapFeed:
         ):
             return {**base, 'free_status': 'stale'}
         pose_stamp, position, velocity, rotation, frame, epoch = pose
-        recover_pose = getattr(self.tele, 'observation_pose', None)
+        recover_pose = self._scan_pose
         matched = recover_pose(stamp, epoch) if recover_pose else None
+        if matched is None and self.height_reference == 'vision':
+            # A scan may precede the bracketing pose samples by one callback.
+            for _ in range(4):
+                time.sleep(0.02)
+                matched = recover_pose(stamp, epoch)
+                if matched is not None:
+                    break
+            if matched is None:
+                return {**base, 'free_status': 'stale'}
         if matched is not None:
             pose_stamp, position, velocity, rotation, frame = (
                 matched[key] for key in ('stamp_s', 'position', 'velocity', 'quaternion', 'frame')
@@ -255,6 +294,12 @@ class MapFeed:
             if header_time and not -0.05 <= now - header_time <= 1.0:
                 return {'status': 'stale'}
             points = cloud_xyz(cloud)
+            position = s['position']
+            if self.height_reference == 'vision':
+                vision = s.get('vision_height')
+                if vision is None or (vision['frame'], vision['epoch']) != (frame, epoch):
+                    return {'status': 'stale'}
+                position = (*position[:2], vision['z'])
             points = points[np.max(np.abs(points), axis=1) <= self.tele.max_position_m]
             voxels = np.unique(np.floor(points / self.voxel_m).astype(np.int32), axis=0)
             voxels = voxels[:: max(1, math.ceil(len(voxels) / self.max_points))]
@@ -267,7 +312,7 @@ class MapFeed:
                 timestamp_source='sensor' if header_time else 'receipt',
                 voxel_m=self.voxel_m,
                 occupied=np.round((voxels + 0.5) * self.voxel_m, 4).tolist(),
-                position=s['position'],
+                position=position,
                 heading=s['heading'],
             )
             self._received = time.monotonic()

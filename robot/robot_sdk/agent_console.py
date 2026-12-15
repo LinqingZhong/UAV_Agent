@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
@@ -62,6 +63,10 @@ class RunControl:
     sent: tuple | None = None
     unknown: threading.Event = field(default_factory=threading.Event)
     stop_requested: threading.Event = field(default_factory=threading.Event)
+    present: float = 0.
+    link_watch: bool = False
+    presence_sequence: int = 0
+    heartbeat_sequence: int = -1
 
 
 class AgentConsole:
@@ -89,7 +94,7 @@ class AgentConsole:
         self.wake = threading.Event()
         self.closing = threading.Event()
         for active in self.history.actives():
-            self.controls[active['id']] = RunControl()
+            self.controls[active['id']] = RunControl(link_watch=True)
             if active['device'] in fleet.devices:
                 fleet.devices[active['device']].agent_run = active['id']
         self.monitor = threading.Thread(target=self._monitor, daemon=True, name='agent-recovery')
@@ -145,7 +150,7 @@ class AgentConsole:
             ):
                 raise ValueError('该设备执行线程尚未退出')
             run = self.history.add_run(session_id, request_id, device_id, instruction.strip())
-            control = self.controls[run['id']] = RunControl()
+            control = self.controls[run['id']] = RunControl(present=time.monotonic())
             control.worker = threading.Thread(
                 target=self._run, args=(run,), daemon=True, name=f'agent-{device_id}'
             )
@@ -270,6 +275,8 @@ class AgentConsole:
         minimum = max(profile.profile.min_battery, sdk_minimum if sdk_minimum is not None else 0.30)
         try:
             await asyncio.to_thread(verify_operator_api, client)
+            if (await asyncio.to_thread(client.health)).get('agent_link_api') != 1:
+                raise ValueError('机上 SDK 不支持普通 Agent 任务失联降落')
             state = await asyncio.to_thread(client.state)
             self._check_state(state, minimum)
             await prepare(agent)
@@ -284,6 +291,14 @@ class AgentConsole:
                     step.text for step in agent.steps if step.skill in ('find', 'photograph_object')
                 )
             )
+            deadline = time.monotonic() + 1.5
+            while not control.presence_sequence and time.monotonic() < deadline:
+                if self._updated_run(run_id)['intent']:
+                    return 'cancelled', None
+                await asyncio.sleep(.05)
+            with self.lock:
+                if not control.presence_sequence or time.monotonic() - control.present >= 1.5:
+                    raise ValueError('未收到页面心跳，保持锁桨')
             with self.lock:
                 if self.history.run(run_id)['intent']:
                     return 'cancelled', None
@@ -295,6 +310,13 @@ class AgentConsole:
                 if exc.status == 400:
                     self._update(run_id, acquired=0)
                 raise
+            with self.lock:
+                if time.monotonic() - control.present >= 1.5:
+                    raise ValueError('页面心跳已超时，请保持 Agent 页面连接')
+            await asyncio.to_thread(client.operator, 'link_watch')
+            with self.lock:
+                control.link_watch = True
+                self.wake.set()
             with self.lock:
                 if self.history.run(run_id)['intent']:
                     return 'cancelled', None
@@ -385,7 +407,9 @@ class AgentConsole:
             for run in runs:
                 control = self.controls[run['id']]
                 executing = control.worker and control.worker.is_alive()
-                if not run['acquired'] or (run['status'] not in RECOVERY and not run['intent']):
+                if not run['acquired'] or (
+                    run['status'] not in RECOVERY and not run['intent'] and not control.link_watch
+                ):
                     continue
                 if control.recovery and control.recovery.is_alive():
                     continue
@@ -401,12 +425,31 @@ class AgentConsole:
         try:
             self._reconcile(run, executing)
         except (FleetError, RobotClientError, OSError, ValueError, KeyError) as exc:
-            self.controls[run['id']].unknown.set()
-            self._update(run['id'], status='unverified', error=f'状态未确认 · {exc}')
+            with self.lock:
+                # A queued heartbeat can arrive after grounded release. Never
+                # overwrite the terminal result of an already released run.
+                if not self.history.run(run['id'])['acquired']:
+                    return
+                control = self.controls[run['id']]
+                control.unknown.set()
+                fields = {}
+                if control.link_watch:
+                    control.stop_requested.set()
+                    fields['intent'] = 'land'
+                self.history.update(run['id'], status='unverified', error=f'状态未确认 · {exc}', **fields)
 
     def _reconcile(self, run, executing):
+        if not self._updated_run(run['id'])['acquired']:
+            return
         client = self._client(run)
         control = self.controls[run['id']]
+        if control.link_watch and not control.unknown.is_set():
+            with self.lock:
+                sequence = control.presence_sequence
+                fresh = time.monotonic() - control.present < 1.5
+            if fresh and sequence > control.heartbeat_sequence:
+                client.operator('link_beat', sequence=sequence)
+                control.heartbeat_sequence = sequence
         request = (run['id'], run['intent'])
         if run['intent'] and request != control.sent:
             remote = client.operator(run['intent'])
@@ -415,6 +458,12 @@ class AgentConsole:
         else:
             remote = client.operator('status')
         phase = remote['phase']
+        if (remote.get('link_watch') or {}).get('expired'):
+            control.stop_requested.set()
+            control.unknown.set()
+            if run['intent'] != 'land':
+                self._update(run['id'], intent='land', error=remote.get('error'))
+                run = dict(run, intent='land')
         state = client.state()
         if phase in ('stopping', 'landing'):
             self._update(run['id'], status=phase, error=None)
@@ -498,6 +547,14 @@ class AgentConsole:
         if len(parts) >= 3 and parts[0] == 'runs':
             with self.lock:
                 run = self.history.run(parts[1])
+                if method == 'POST' and parts[2:] == ['presence']:
+                    control = self.controls.get(run['id'])
+                    if not control or run != self.history.active(run['device']):
+                        raise ValueError('任务已结束')
+                    control.present = time.monotonic()
+                    control.presence_sequence += 1
+                    self.wake.set()
+                    return {'ok': True}
             if method == 'POST' and len(parts) == 3 and parts[2] in ('stop', 'land'):
                 return self.interrupt(run['id'], parts[2])
             if method == 'GET' and parts[2:] == ['events']:

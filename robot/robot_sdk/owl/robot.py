@@ -55,13 +55,16 @@ class OwlRobot:
         flight_height_reference: str = 'odometry',
         takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
         takeoff_lead_m: float = TAKEOFF_LEAD_M,
+        horizontal_velocity_compensation: bool = False,
     ):
+        if horizontal_velocity_compensation and backend not in ('native', 'ego_planner'):
+            raise ValueError('horizontal velocity compensation requires the native or ego_planner backend')
         self.tele = Telemetry(
             track_observations=True,
             **({'max_position_m': max_position_m} if max_position_m is not None else {}),
         )
         self.cam = Camera(camera, aligned_range=aligned_range)
-        self.map_feed = MapFeed(self.tele, mapping)
+        self.map_feed = MapFeed(self.tele, mapping, height_reference=flight_height_reference)
         if backend == 'native':
             self.ctrl = NativeControl(
                 self.tele,
@@ -75,6 +78,7 @@ class OwlRobot:
                 flight_height_reference=flight_height_reference,
                 takeoff_speed_mps=takeoff_speed_mps,
                 takeoff_lead_m=takeoff_lead_m,
+                horizontal_velocity_compensation=horizontal_velocity_compensation,
             )
         elif backend == 'ego_planner':
             from .ego import EgoControl
@@ -91,6 +95,7 @@ class OwlRobot:
                 flight_height_reference=flight_height_reference,
                 takeoff_speed_mps=takeoff_speed_mps,
                 takeoff_lead_m=takeoff_lead_m,
+                horizontal_velocity_compensation=horizontal_velocity_compensation,
                 ego=ego,
             )
         elif backend == 'captain':
@@ -162,7 +167,7 @@ class OwlRobot:
             kind=self.kind,
             captain=self.ctrl.captain_ok,
             goal=self.ctrl.current_goal(),
-            gimbal_pitch=getattr(self.ctrl, 'gimbal_pitch', self.ctrl._gimbal_pitch),
+            camera_source=self.cam.source,
             ground_z=self.ground_z,
             backend=self.backend,
             localization_session=self.map_feed.session,
@@ -173,9 +178,14 @@ class OwlRobot:
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
         if self.backend in ('ego_planner', 'native'):
+            snap['gimbal'] = self.ctrl.gimbal_status()
+            snap['gimbal_pitch'] = snap['gimbal']['usable_pitch']
+            snap['horizontal_compensation'] = self.ctrl._horizontal_compensation.status()
             reference = self.ctrl.height_reference_status(snap)
             if reference is not None:
                 snap['height_reference'] = reference
+        else:
+            snap['gimbal_pitch'] = self.ctrl._gimbal_pitch
         return snap
 
     def health(self) -> Dict[str, Any]:
@@ -199,10 +209,16 @@ class OwlRobot:
             'backend': self.backend,
         }
 
+    def failsafe_land(self):
+        return self.ctrl.failsafe_land()
+
     def camera(
         self, with_depth: bool = False, *, include_range: bool = False
     ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         rgb, depth, meta = self.cam.grab(depth=with_depth, include_range=include_range)
+        if self.cam.source == 'gimbal' and self.backend in ('ego_planner', 'native'):
+            # Current status at readout, not an attitude interpolated to the image timestamp.
+            meta['gimbal'] = self.ctrl.gimbal_status()
         if self.backend == 'ego_planner' and 'stamp_s' in meta:
             epoch = self.tele.localization_frame()[1]
             pose = self.tele.observation_pose(meta['stamp_s'], epoch)
@@ -226,6 +242,14 @@ class OwlRobot:
 
     def hover(self) -> Dict[str, Any]:
         return self.ctrl.hover()
+
+    def prepare_operator_landing(self) -> None:
+        """Interrupt motion without replacing an already settled takeoff reference."""
+        prepare = getattr(self.ctrl, 'prepare_operator_landing', None)
+        if callable(prepare):
+            prepare()
+        else:
+            self.hover()
 
     def land(self, timeout_s: float = 60.0) -> Dict[str, Any]:
         return self.ctrl.land(timeout_s)

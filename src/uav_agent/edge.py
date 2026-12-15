@@ -190,7 +190,7 @@ class EdgeAgent:
                 self.record(
                     'waypoint_passed', plan.revision, waypoint=waypoint.id, goal_id=goal['id'],
                     next_waypoint=candidate.id, position=state['position'],
-                    velocity=state.get('linear_velocity'), goal_distance_m=math.dist(state['position'], preview.position),
+                    velocity=state.get('linear_velocity'), goal_distance_m=math.dist(self.skills.navigation_position(state), preview.position),
                 )
                 if on_handover:
                     on_handover(waypoint, state)
@@ -201,7 +201,7 @@ class EdgeAgent:
                 return successor, preview.position, preview.yaw
             if navigation.get('id') != goal['id'] or navigation.get('state') != 'executing':
                 return None
-            distance = math.dist(state['position'], preview.position)
+            distance = math.dist(self.skills.navigation_position(state), preview.position)
             if not considered and distance <= 0.95:
                 considered = True
                 next_waypoint = await lookahead(waypoint, state)

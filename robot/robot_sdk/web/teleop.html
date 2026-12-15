@@ -60,6 +60,7 @@ input{background:#0b0f14;color:var(--fg);border:1px solid var(--line);border-rad
       <b>偏航 / 模式 / 解锁</b><span id="mode">-</span>
       <b>电量 / 电压</b><span id="bat">-</span>
       <b>Captain / 定位</b><span id="health">-</span>
+      <b>云台俯仰</b><span id="pitch">-</span>
       <b>键盘控制</b><span id="tele">未激活</span>
     </div>
     <div id="banner"></div>
@@ -71,8 +72,9 @@ input{background:#0b0f14;color:var(--fg);border:1px solid var(--line);border-rad
       <button class="danger" id="b_land" onclick="cmd('land',{},90,'直接降落')">直接降落</button>
       <button onclick="cmd('return_home',{},120,'返回原点')">返回原点</button>
       <label style="margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--dim)"><input type="checkbox" id="velmode" onchange="velModeToggle(this.checked)"> 速度模式（按住=恒速飞，松开=悬停）</label>
-<button onclick="gimbal(-10)">云台 -10°</button>
+      <button onclick="gimbal(-10)">云台 -10°</button>
       <button onclick="gimbal(10)">云台 +10°</button>
+      <button id="center-gimbal" hidden onclick="cmd('set_gimbal',{pitch:0},5,'云台回零')">云台回零</button>
     </div>
     <div class="keys" id="keys"></div>
     <div id="msg"></div>
@@ -163,6 +165,12 @@ function render(){
   const batCls = bat === null || bat === undefined ? '' : (bat < 0.2 ? 'color:var(--bad);font-weight:600' : (bat < 0.3 ? 'color:var(--warn)' : ''));
   $('bat').innerHTML = '<span style="' + batCls + '">' + (bat === null || bat === undefined ? '-' : (bat*100).toFixed(0) + '%') + '</span> / ' + (s.battery_voltage === null || s.battery_voltage === undefined ? '-' : s.battery_voltage.toFixed(1) + ' V');
   $('health').textContent = (s.captain ? '在线' : '未运行') + ' / 定位' + (s.localisation_ok ? '正常' : locWhy);
+  const g = s.gimbal;
+  const fault = {feedback_stale:'反馈失效',pitch_out_of_range:'角度越界',target_not_reached:'未到位'}[g?.fault];
+  const measured = g?.feedback_fresh && Number.isFinite(g.measured_pitch);
+  $('pitch').textContent = [measured ? (g.measured_pitch*180/Math.PI).toFixed(1)+'°' : '', fault].filter(Boolean).join(' · ') || '无实测反馈';
+  $('pitch').style.color = fault ? 'var(--bad)' : '';
+  $('center-gimbal').hidden = !measured;
   const t = tele || {};
   $('tele').textContent = t.active ? ('运动中 ' + (t.keys||[]).map(k => NAMES[k] || k).join('+') + '  目标 ' + (t.target ? [t.target.x, t.target.y, t.target.z].map(v => v.toFixed(2)).join(' ') : '-')) : ('未激活' + (t.last_stop ? '（' + t.last_stop + '）' : '') + (t.last_error ? '  错误: ' + t.last_error : ''));
   const active = new Set((t && t.keys) || []);
@@ -248,7 +256,10 @@ async function cmd(op, params, wait, label){
     bannerReason = () => label + ' 失败: ' + e.message + (e.status === 401 ? '（token 不对）' : (e.status === 400 ? '' : ''));
   } finally { busy = false; setBusy(false); }
 }
-function gimbal(d){ if(!state) return; cmd('set_gimbal', {pitch: (state.gimbal_pitch || 0) + d * Math.PI / 180}, 5, '云台 ' + (d > 0 ? '+' : '') + d + '°'); }
+function gimbal(d){
+  if(!Number.isFinite(state?.gimbal_pitch)) return log('云台角度不可用，请检查反馈或回零');
+  cmd('set_gimbal', {pitch: state.gimbal_pitch + d * Math.PI / 180}, 5, '云台 ' + (d > 0 ? '+' : '') + d + '°');
+}
 
 // ---- waypoints: relative (body: forward/left/up -> service-side move_by) or absolute (world goto); home = where it took off
 let homePos = null, wpTarget = null, trail = [];

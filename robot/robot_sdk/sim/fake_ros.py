@@ -134,7 +134,7 @@ class Spy:
         q = (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
         self.subs['/mavros/vision_pose/pose'](
             _Msg(
-                header=_Msg(frame_id='world'),
+                header=_Msg(frame_id='world', stamp=_Time.now()),
                 pose=_Msg(position=_Msg(x=x, y=y, z=z), orientation=_Msg(x=q[0], y=q[1], z=q[2], w=q[3])),
             )
         )

@@ -15,6 +15,21 @@ from .robot import Observation
 
 BOX = re.compile(r'\[\[?\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]')
 YES = re.compile(r'^\s*yes\b', re.IGNORECASE)
+COLOR_ALIASES = {
+    'red': '红色', 'green': '绿色', 'blue': '蓝色', 'yellow': '黄色',
+    'orange': '橙色', 'purple': '紫色', 'pink': '粉色', 'brown': '棕色',
+    'black': '黑色', 'white': '白色', 'gray': '灰色',
+}
+COLOR_WORD = re.compile(
+    r'\b(?:' + '|'.join((*COLOR_ALIASES, 'grey')) + r')\b|'
+    + '|'.join(COLOR_ALIASES.values()), re.I,
+)
+
+
+def color_names(text: str) -> set[str]:
+    aliases = {value: key for key, value in COLOR_ALIASES.items()}
+    return {aliases.get(word, 'gray' if word == 'grey' else word)
+            for word in (m[0].lower() for m in COLOR_WORD.finditer(text))}
 
 
 @dataclass(frozen=True)
@@ -121,6 +136,29 @@ class InternVL:
     async def select(self, target: str, choices: list[dict], context: dict) -> str:
         return await asyncio.to_thread(self._select, target, choices, context)
 
+    def _color_issue(self, target: str, image, box) -> str | None:
+        required = color_names(target)
+        if not required:
+            return None
+        width, height = image.size
+        x1, y1, x2, y2 = box
+        crop = image.crop((max(0, x1-55)*width//1000, max(0, y1-55)*height//1000,
+                           min(1000, x2+55)*width//1000, min(1000, y2+55)*height//1000))
+        # Do not repeat the desired color: a yes/no question about the complete
+        # target previously accepted a red tree as a green tree on the real camera.
+        # Foliage, rather than the trunk/pot or the crop's largest background region,
+        # defines a tree's color. Keep the desired color out of this independent check.
+        foliage = bool(re.search(r'树|植物|盆栽|\b(?:tree|plant|foliage)\b', target, re.I))
+        prompt = ('What color are the leaves of the tree or plant in this crop? '
+                  'Ignore the trunk and background. '
+                  if foliage else 'List the visible colors of the main object in this crop. Ignore the background. ')
+        observed = self._generate(prompt + 'Reply only with color names, or unknown if unclear.', 16, crop)
+        remainder = COLOR_WORD.sub('', observed.lower())
+        remainder = re.sub(r'\band\b|[\s,，;；/、.&]+', '', remainder)
+        if remainder or not required <= color_names(observed):
+            return 'required color unverified: ' + observed[:80]
+        return None
+
     def _detect(
         self, target: str, observation: Observation, suggested_box: tuple[int, int, int, int] | None = None
     ) -> Detection:
@@ -167,6 +205,8 @@ class InternVL:
             check = self._generate(
                 f'Does this crop actually show "{target}"? Answer Yes or No. If uncertain answer No.', 8, crop
             )
+            if YES.match(check) and (issue := self._color_issue(target, image, suggested_box)):
+                return Detection(False, suggested_box, issue, uncertain=True)
         accepted = bool(YES.match(check))
         return Detection(accepted, (x1, y1, x2, y2), check[:120], uncertain=not accepted)
 
@@ -227,6 +267,8 @@ class InternVL:
             x1, y1, x2, y2 = box
             if not (0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000):
                 return Detection(False, detail='grounding box outside accepted range', uncertain=True)
+            if issue := self._color_issue(target, original, box):
+                return Detection(False, box, issue, uncertain=True)
             detail = 'full outline confirmed' if require_full_outline else 'subject confirmed'
             if required_text:
                 width, height = original.size

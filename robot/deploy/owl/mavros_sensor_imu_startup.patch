@@ -1,0 +1,13 @@
+--- a/mavros.sh
++++ b/mavros.sh
+@@ -12,7 +12,9 @@
+ 
+ #set IMU rate to 200
+ rosservice call /mavros/set_stream_rate 0 15 1
+-rosrun mavros mavcmd long 511 105 3000 0 0 0 0 0
++# Do not feed EKF-corrected HIGHRES_IMU back into FAST-LIO.
++rosrun mavros mavcmd long 511 105 100000 0 0 0 0 0
++rosrun mavros mavcmd long 511 26 5000 0 0 0 0 0
+ rosrun mavros mavcmd long 511 32 33333 0 0 0 0 0
+ #set home origin
+ #rostopic pub -1 /mavros/global_position/set_gp_origin geographic_msgs/GeoPointStamped -f $HOMEDIR/gp_origin.msg &

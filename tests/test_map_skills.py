@@ -638,13 +638,13 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
         async def read_state():
             sample = await state()
             x, y, z = sample['position']
-            return {**sample, 'position': [x, y, z + (0.02 if sample['armed'] else 0.16)],
-                    'height_reference': reference}
+            return {**sample, 'position': [x, y, z + (0.10 if sample['armed'] else 0.16)],
+                    'height_reference': {**reference, 'height_m': z}}
 
         async def run_command(operation, **params):
             job = await command(operation, **params)
             if operation == 'takeoff':
-                job['result']['height_reference'] = reference
+                job['result']['height_reference'] = {**reference, 'height_m': robot.position[2]}
             return job
 
         with patch.object(robot, 'state', read_state), patch.object(robot, 'command', run_command):
@@ -653,6 +653,7 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'completed', result)
         self.assertEqual(agent.skills.frame.position[2], 0.0)
         self.assertEqual(result['results'][1]['search_height_m'], agent.mission.takeoff_height)
+        self.assertLessEqual(max(point[2] for point in robot.history), agent.mission.takeoff_height + 0.01)
         self.assertEqual(result['cleanup'], 'grounded')
 
     async def test_global_map_area_requires_height_limits_on_the_sdk(self):
@@ -921,3 +922,8 @@ class MapInstructionTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, '需要地图名称'):
             model._compile_instruction('全局建图')
+        for phrase in ('当前档案范围建图', '局部建图'):
+            self.assertEqual(model._compile_instruction(phrase + '，保存为 room')['steps'],
+                             [{'skill': 'map_area', 'map_name': 'room'}])
+            with self.assertRaisesRegex(ValueError, '需要地图名称'):
+                model._compile_instruction(phrase)

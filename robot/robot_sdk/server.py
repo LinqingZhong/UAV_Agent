@@ -264,12 +264,13 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         **health,
                         'operator_api': OPERATOR_API_VERSION,
+                        'agent_link_api': 1,
                         'trajectory_bounds_api': 1,
                         'trajectory_height_bounds_api': 1,
                     }
                 )
             if method == 'POST' and path == '/operator':
-                return self._json(self.svc.operator.request(owner, body.get('action')))
+                return self._json(self.svc.operator.request(owner, body.get('action'), sequence=body.get('sequence')))
             if method == 'GET' and path == '/state':
                 return self._json(
                     {
@@ -297,6 +298,13 @@ class Handler(BaseHTTPRequestHandler):
                 aligned = query.get('range', ['0'])[0] == '1'
                 camera_options = {'include_range': True} if aligned else {}
                 rgb, dep, meta = self.svc.robot.camera(with_depth=depth, **camera_options)
+                # Keep the operator's raw preview available to diagnose a failed camera.
+                gimbal = meta.get('gimbal') or {}
+                if owner and gimbal.get('fault'):
+                    if not gimbal.get('feedback_fresh'):
+                        raise CameraError('云台反馈失效，无法确认相机朝向')
+                    degrees = math.degrees(gimbal['measured_pitch'])
+                    raise CameraError(f'云台角度异常，实测 {degrees:.1f}°，请检查云台回位')
                 import cv2
 
                 ok, buf = cv2.imencode('.jpg', rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -453,6 +461,7 @@ def main() -> None:
         max_vel_mps=float(cfg.get('max_vel_mps', 1.0)),
         min_height_m=float(cfg.get('min_height_m', 0.3)),
         flight_height_reference=cfg.get('flight_height_reference', 'odometry'),
+        horizontal_velocity_compensation=cfg.get('horizontal_velocity_compensation', False),
         takeoff_speed_mps=float(cfg.get('takeoff_speed_mps', 0.3)),
         takeoff_lead_m=float(cfg.get('takeoff_lead_m', 0.2)),
         yaw_rate_dps=float(cfg.get('yaw_rate_dps', 45.0)),

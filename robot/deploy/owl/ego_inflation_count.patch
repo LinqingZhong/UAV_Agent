@@ -1,0 +1,47 @@
+--- a/plan_env/include/plan_env/grid_map.h
++++ b/plan_env/include/plan_env/grid_map.h
+@@ -262,6 +262,10 @@
+ inline void GridMap::changeInfBuf(const bool dir, const int inf_buf_idx, const Eigen::Vector3i global_idx)
+ {
+   int inf_grid = mp_.inf_grid_;
++  // An occupied center owns exactly one contribution to each neighbor.
++  const bool marked = md_.occupancy_buffer_inflate_[inf_buf_idx] >= GRID_MAP_OBS_FLAG;
++  if (dir == marked)
++    return;
+   if (dir)
+     md_.occupancy_buffer_inflate_[inf_buf_idx] += GRID_MAP_OBS_FLAG;
+   else
+@@ -306,13 +310,28 @@
+           ++md_.occupancy_buffer_inflate_[id_inf_buf];
+         else
+         {
+-          --md_.occupancy_buffer_inflate_[id_inf_buf];
+-          if (md_.occupancy_buffer_inflate_[id_inf_buf] > 65000) // An error case
++          auto &cell = md_.occupancy_buffer_inflate_[id_inf_buf];
++          // The high marker belongs to the center, never to a neighbor.
++          if (cell != 0 && cell != GRID_MAP_OBS_FLAG)
+           {
+-            ROS_ERROR("A negtive value of nearby obstacle number! reset the map.");
+-            fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_);
+-            fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0L);
++            --cell;
++            continue;
+           }
++          // A missing contribution used to underflow uint16_t, erase the
++          // whole map, then repeat for each remaining cell of this stencil.
++          // Recount only this cell from surviving obstacle centers.
++          ROS_WARN_THROTTLE(2.0, "Recounting inconsistent obstacle inflation cell");
++          int count = 0;
++          for (int x = -inf_grid; x <= inf_grid; ++x)
++            for (int y = -inf_grid; y <= inf_grid; ++y)
++              for (int z = -inf_grid; z <= inf_grid; ++z)
++              {
++                const Eigen::Vector3i center = id_inf + Eigen::Vector3i(x, y, z);
++                if (isInBuf(center) &&
++                    md_.occupancy_buffer_inflate_[globalIdx2InfBufIdx(center)] >= GRID_MAP_OBS_FLAG)
++                  ++count;
++              }
++          cell += count;
+         }
+ #endif
+       }

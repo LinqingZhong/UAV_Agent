@@ -51,8 +51,9 @@ class Telemetry:
         self._odom_history = deque(maxlen=4096) if track_observations else None
         self._odom_epoch = 0
         self._vision_yaw: Optional[float] = None  # FAST-LIO heading (same world frame as odom)
-        self._vision_t = 0.0
+        self._vision_t = 0.0  # sample time in the local receipt clock, including ROS transport age
         self._vision_heights: deque = deque(maxlen=32)
+        self._vision_position = None
         self._mode, self._armed = 'UNKNOWN', False
         self._battery: Dict[str, float] = {}
         self._rc_t = 0.0
@@ -184,36 +185,62 @@ class Telemetry:
                 self._home_z = p.z
 
     def _vision_fresh_now(self, now: float) -> bool:
-        return self._vision_yaw is not None and 0.0 <= now - self._vision_t < self._stale_s
+        return (
+            self._vision_yaw is not None
+            and bool(self._vision_heights)
+            and 0.0 <= now - self._vision_t < self._stale_s
+            and (self._odom is None or self._vision_heights[-1][0] == self._odom['frame'])
+        )
 
     def _cb_vision(self, msg) -> None:
-        q = msg.pose.orientation
-        yaw = topics.yaw_from_quaternion(q.x, q.y, q.z, q.w)
         header = getattr(msg, 'header', None)
         stamp = getattr(header, 'stamp', None)
-        stamp_s = stamp.to_sec() if stamp is not None else None
         frame = getattr(header, 'frame_id', '').lstrip('/')
-        z = getattr(getattr(msg.pose, 'position', None), 'z', None)
+        if not frame or stamp is None:
+            return
+        stamp_s = stamp.to_sec()
+        q, p = msg.pose.orientation, msg.pose.position
+        position = (p.x, p.y, p.z)
+        if not all(math.isfinite(v) for v in (*position, q.x, q.y, q.z, q.w, stamp_s)):
+            return
+        if stamp_s <= 0 or not any((q.x, q.y, q.z, q.w)):
+            return
+        yaw = topics.yaw_from_quaternion(q.x, q.y, q.z, q.w)
         with self._lock:
-            prev, now = self._vision_yaw, time.time()
-            if (
+            now = time.time()
+            ros_now = self._ros.Time.now().to_sec() if self._ros is not None else now
+            age = ros_now - stamp_s
+            if not 0 <= age < self._stale_s:
+                return
+            previous = self._vision_heights[-1] if self._vision_heights else None
+            if previous and stamp_s <= previous[2]:
+                return
+            # PX4 odometry can continue through a lidar outage. The first fresh
+            # scan afterwards cannot establish continuity with the old map.
+            discontinuity = previous is not None and (
+                previous[0] != frame
+                or stamp_s - previous[2] >= self._stale_s
+                or not 0 <= now - previous[3] < self._stale_s
+            )
+            if discontinuity and previous[1] == self._odom_epoch:
+                self._odom_epoch += 1
+                if self._odom_history is not None:
+                    self._odom_history.clear()
+            if discontinuity or (
                 self._vision_fresh_now(now)
-                and abs(math.remainder(yaw - prev, 2 * math.pi)) > self._max_yaw_jump_rad
+                and abs(math.remainder(yaw - self._vision_yaw, 2 * math.pi)) > self._max_yaw_jump_rad
             ):
                 self._jumps += 1
                 self._last_jump_t = now
             self._vision_yaw = yaw
-            self._vision_t = now
-            if frame and stamp_s and math.isfinite(stamp_s) and z is not None and math.isfinite(z):
-                epoch = self._odom_epoch
-                if self._vision_heights and self._vision_heights[-1][:2] != (frame, epoch):
-                    self._vision_heights.clear()
-                if not self._vision_heights or stamp_s > self._vision_heights[-1][2]:
-                    self._vision_heights.append((frame, epoch, stamp_s, now, float(z)))
+            self._vision_t = now - age
+            if previous and previous[:2] != (frame, self._odom_epoch):
+                self._vision_heights.clear()
+            self._vision_heights.append((frame, self._odom_epoch, stamp_s, now, float(p.z)))
+            self._vision_position = position
             if self._odom_history and 0 <= now - self._odom_t <= 0.035:
-                header_stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
                 sample = self._odom_history[-1]
-                if header_stamp is None or abs(header_stamp.to_sec() - sample['stamp_s']) <= 0.035:
+                if abs(stamp_s - sample['stamp_s']) <= 0.035:
                     sample['heading'] = yaw
 
     def _cb_state(self, msg) -> None:
@@ -251,7 +278,7 @@ class Telemetry:
     def latest_stamped_pose(self):
         with self._lock:
             odom = self._odom
-            if odom is None or odom['stamp_s'] is None:
+            if odom is None or odom['stamp_s'] is None or odom['epoch'] != self._odom_epoch:
                 return None
             return (
                 odom['stamp_s'],
@@ -297,10 +324,73 @@ class Telemetry:
                 }
         return None
 
+    def mapping_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
+        """Match a registered scan to the LiDAR height datum, without changing raw odometry."""
+        pose = self.observation_pose(stamp_s, epoch)
+        if pose is None:
+            return None
+        with self._lock:
+            if epoch != self._odom_epoch or not self._vision_fresh_now(time.time()):
+                return None
+            samples = [v for v in self._vision_heights if v[:2] == (pose['frame'], epoch)]
+            for lower, upper in zip(samples, samples[1:]):
+                dt = upper[2] - lower[2]
+                if lower[2] <= stamp_s <= upper[2] and 0 < dt <= 0.12:
+                    z = lower[4] + (upper[4] - lower[4]) * (stamp_s - lower[2]) / dt
+                    return dict(pose, position=(*pose['position'][:2], z),
+                                velocity=(*pose['velocity'][:2], (upper[4] - lower[4]) / dt))
+        return None
+
+    def _window_vz(self, start, end):
+        """Mean raw PX4 vz over a fully covered LiDAR interval, under _lock.
+
+        Odometry history is cleared on frame/epoch changes. Clip the first and
+        last trapezoids to the sensor timestamps without extrapolating.
+        """
+        if not self._odom_history or self._odom_history[-1]['stamp_s'] < end:
+            return None
+        newer = None
+        integral = 0.
+        for row in reversed(self._odom_history):
+            t, v = row['stamp_s'], row['velocity'][2]
+            if newer is not None and t < end:
+                right, w = newer
+                dt = right - t
+                if not 0 < dt <= .12 or not (math.isfinite(v) and math.isfinite(w)):
+                    return None
+                lo, hi = max(t, start), min(right, end)
+                mean = v + (w - v) * ((lo - t) + (hi - t)) / (2 * dt)
+                integral += mean * (hi - lo)
+                if t <= start:
+                    return integral / (end - start)
+            newer = t, v
+        return None
+
+    def _matched_vz(self, recent, earlier):
+        """Use a common end time even when the newest LiDAR pose leads PX4."""
+        start, z0 = earlier
+        end, z1 = recent[-1]
+        if not self._odom_history:
+            return None
+        latest = self._odom_history[-1]['stamp_s']
+        if latest < end:
+            # Interpolate only inside the last complete scan interval. Do
+            # not extend a stale odometry stream or shorten below 200 ms.
+            prev, z_prev = recent[-2]
+            if not (prev <= latest and 0 < end - prev <= .12 and latest - start >= .20):
+                return None
+            z1 = z_prev + (z1 - z_prev) * ((latest - prev) / (end - prev))
+            end = latest
+        px4 = self._window_vz(start, end)
+        if px4 is None:
+            return None
+        return px4, (z1 - z0) / (end - start)
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             odom, odom_t = self._odom, self._odom_t
-            vision_yaw, vision_t = self._vision_yaw, self._vision_t
+            now = time.time()
+            vision_yaw, vision_fresh = self._vision_yaw, self._vision_fresh_now(now)
             mode, armed = self._mode, self._armed
             bat = dict(self._battery)
             rc_age = time.time() - self._rc_t if self._rc_t else None
@@ -310,15 +400,15 @@ class Telemetry:
             if self._odom_history is not None:
                 observations = dict(
                     odom_stamp_s=odom['stamp_s'] if odom else None,
-                    odom_epoch=odom['epoch'] if odom else None,
+                    odom_epoch=self._odom_epoch if odom else None,
                     odom_frame=odom['frame'] if odom else None,
                 )
             height = None
             if odom is not None and odom['stamp_s'] and self._vision_heights:
-                frame, epoch, stamp, received, z = self._vision_heights[-1]
+                frame, epoch, stamp, _, z = self._vision_heights[-1]
                 if (
                     (frame, epoch) == (odom['frame'], odom['epoch'])
-                    and 0.0 <= time.time() - received < self._stale_s
+                    and vision_fresh
                     and abs(stamp - odom['stamp_s']) <= 0.25
                 ):
                     recent = [(ts, v) for _, _, ts, _, v in self._vision_heights if stamp - ts <= 0.6]
@@ -326,8 +416,12 @@ class Telemetry:
                     ground = median(values) if len(values) >= 4 and max(values) - min(values) <= 0.035 else None
                     earlier = next(((ts, v) for ts, v in recent if 0.2 <= stamp - ts <= 0.4), None)
                     vz = (z - earlier[1]) / (stamp - earlier[0]) if earlier is not None else None
-                    height = dict(z=z, stamp_s=stamp, frame=frame, epoch=epoch, stable_z=ground, vz_mps=vz)
-        now = time.time()
+                    height = dict(z=z, stamp_s=stamp, frame=frame, epoch=epoch, stable_z=ground, vz_mps=vz,
+                                  position=self._vision_position)
+                    if earlier is not None:
+                        pair = self._matched_vz(recent, earlier)
+                        height['window_vz_mps'] = pair[0] if pair is not None else None
+                        height['window_vision_vz_mps'] = pair[1] if pair is not None else None
         age = now - odom_t if odom_t else float('inf')
         odom_fresh = odom is not None and age < self._stale_s
         if odom is None:
@@ -337,7 +431,6 @@ class Telemetry:
         # Heading for body<->world rotation: the vision yaw while it is fresh (it is the yaw of the frame
         # the positions are in); the EKF yaw otherwise. The two can differ by 180 deg when the EKF sides
         # with the magnetometer against FAST-LIO (seen at arming on the Owl).
-        vision_fresh = vision_yaw is not None and 0.0 <= now - vision_t < self._stale_s
         heading = vision_yaw if vision_fresh else yaw
         ext_fresh = landed is not None and now - landed_t < self._ext_stale_s
         grounded = (landed == topics.LANDED_ON_GROUND) if ext_fresh else None

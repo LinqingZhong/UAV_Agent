@@ -74,6 +74,18 @@ def demo_inventory():
     ]
 
 
+def gimbal_warning(state):
+    gimbal = state.get('gimbal') or {}
+    fault = gimbal.get('fault')
+    if not fault or state.get('camera_source') != 'gimbal':
+        return ''
+    measured = gimbal.get('measured_pitch')
+    if fault == 'feedback_stale' or type(measured) not in (int, float):
+        return '云台反馈失效'
+    issue = '越界' if fault == 'pitch_out_of_range' else '未到位'
+    return f'云台{issue} {math.degrees(measured):.1f}°'
+
+
 class Device:
     def __init__(self, spec, color):
         self.spec = spec
@@ -176,6 +188,7 @@ class Device:
                 'heading': state.get('heading', state.get('yaw')),
                 'mode': state.get('mode'),
                 'armed': state.get('armed') is True,
+                'rc_ok': state.get('rc_ok') is True,
                 'airborne': state.get('airborne') is True,
                 'landed_state': state.get('landed_state'),
                 'backend': state.get('backend'),
@@ -190,6 +203,7 @@ class Device:
                     else None
                 ),
                 'battery': state.get('battery_fraction'),
+                'gimbal_warning': gimbal_warning(state),
                 'localised': state.get('localisation_ok') is True,
                 'min_takeoff_battery': self.link.min_takeoff_battery,
                 'job': ({k: self.job.get(k) for k in ('op', 'status', 'error')} if self.job else None),

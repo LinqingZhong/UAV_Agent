@@ -53,6 +53,25 @@ class Base(unittest.TestCase):
 
 
 class TelemetryTest(Base):
+    def test_vision_position_is_independent_of_px4_and_requires_fresh_matching_epoch(self):
+        def vision(x, y, z):
+            self.robot.tele._cb_vision(SimpleNamespace(
+                header=SimpleNamespace(frame_id='world', stamp=self.robot.tele._ros.Time.now()),
+                pose=SimpleNamespace(position=SimpleNamespace(x=x, y=y, z=z),
+                                     orientation=SimpleNamespace(x=0., y=0., z=0., w=1.))))
+        self.spy.odom(1., 2., 3.)
+        vision(1.2, 2.3, 3.4)
+        s = self.robot.tele.snapshot()
+        self.assertEqual(s['position'], [1., 2., 3.])
+        self.assertEqual(s['vision_height']['position'], (1.2, 2.3, 3.4))
+        self.robot.tele._odom_epoch += 1
+        self.robot.tele._odom['epoch'] += 1
+        self.assertIsNone(self.robot.tele.snapshot()['vision_height'])
+        vision(1.4, 2.5, 3.6)
+        self.assertEqual(self.robot.tele.snapshot()['vision_height']['position'], (1.4, 2.5, 3.6))
+        with patch('robot_sdk.owl.telemetry.time.time', return_value=time.time()+10):
+            self.assertIsNone(self.robot.tele.snapshot()['vision_height'])
+
     def test_default_ros_node_name_is_per_process(self):
         # a fixed name would let a second OwlRobot process shut this one's node down (ROS master rule)
         import os
@@ -508,6 +527,21 @@ class SimHttpTest(unittest.TestCase):
         self.assertIn('/teleop', html)
         self.assertIn('land_smooth', html)
 
+    def test_gimbal_fault_blocks_agent_images_but_keeps_operator_preview(self):
+        agent = self.client()
+        agent.agent_run = 'camera-test'
+        fault = dict(fault='pitch_out_of_range', measured_pitch=math.radians(126.5), feedback_fresh=True)
+        with patch.object(self.robot.ctrl, 'gimbal_status', return_value=fault):
+            jpeg, meta = self.client().camera_jpeg()
+            self.assertTrue(jpeg)
+            self.assertEqual(meta['gimbal'], fault)
+            with self.assertRaisesRegex(client_mod.RobotClientError, '126.5°'):
+                agent.camera_jpeg()
+            fault.update(fault='feedback_stale', measured_pitch=None, feedback_fresh=False)
+            with self.assertRaisesRegex(client_mod.RobotClientError, '云台反馈失效'):
+                agent.camera_jpeg()
+        self.assertTrue(agent.camera_jpeg()[0])
+
     def test_health_state_camera_takeoff(self):
         c = self.client()
         h = c.health()
@@ -576,7 +610,10 @@ class SimHttpTest(unittest.TestCase):
         self.assertGreater(z1, 1.3)
         self.assertLessEqual(z1, 3.0 + 1e-6)
         yaw0 = c.state()['yaw']
-        for _ in range(4):
+        # The HTTP client and teleop stream have independent tick phases. Keep the
+        # input active until the measured turn, with a bounded failure deadline.
+        deadline = time.monotonic() + 1.5
+        while c.state()['yaw'] - yaw0 > -0.25 and time.monotonic() < deadline:
             c.teleop(['e'])
             time.sleep(0.1)
         c.teleop([])
@@ -653,9 +690,154 @@ class ServiceUnitTest(Base):
         land.assert_called_once()
 
 
+class PhysicalVelocityTest(unittest.TestCase):
+    def state(self, z=.75, vz=0, bias=-.17):
+        return dict(position=(0, 0, z - .10), velocity=(0, 0, vz + bias),
+                    armed=True, mode='OFFBOARD', odom_fresh=True, localisation_ok=True,
+                    vision_height=dict(frame='world', epoch=1, z=z, vz_mps=vz, stable_z=0.0))
+
+    def control(self):
+        control = native.NativeControl(SimpleNamespace(), flight_height_reference='vision')
+        control._vision_ground = ('world', 1, 0.0)
+        control._ground_z = 0.0
+        return control
+
+    def test_velocity_bias_cannot_saturate_the_physical_height_loop(self):
+        # ULog556: position offset -0.10 m, EKF velocity offset -0.17 m/s,
+        # MPC_Z_P=1. The velocity loop follows a biased estimate, not dz/dt.
+        peaks = []
+        for adapted in (False, True):
+            control = self.control()
+            z, vz, peak, now = .75, 0., .75, 0.
+            with patch.object(native.time, 'monotonic', side_effect=lambda: now):
+                for _ in range(600):
+                    state = self.state(z, vz)
+                    # Include a planner handover with a small upward reference/feed-forward.
+                    ref, ff = (.81, .07) if 2 <= now < 3 else (.75, 0.)
+                    command = control._physical_altitude_command(
+                        ref, state['vision_height'], .05,
+                        controller_z=state['position'][2] if adapted else None,
+                    )
+                    correction = control._height_velocity_correction(state) if adapted else 0.
+                    desired = command - state['position'][2] + ff + correction + .17
+                    vz += (desired - vz) * .05 / .25
+                    z += vz * .05
+                    peak = max(peak, z)
+                    now += .05
+            peaks.append(peak)
+            if adapted:
+                self.assertLess(abs(z - .75), .01)
+                self.assertLess(abs(control._z_trim), native.PHYSICAL_ALT_TRIM_M)
+            else:
+                self.assertGreater(z - .75, .08)
+        self.assertGreater(peaks[0], .90)
+        self.assertLess(peaks[1], .90)
+
+    def test_height_datum_change_does_not_consume_control_trim(self):
+        control = self.control()
+        now, z, vz = 0., .75, 0.
+        with patch.object(native.time, 'monotonic', side_effect=lambda: now):
+            for _ in range(600):
+                state = self.state(z, vz)
+                # Global record mode can legitimately see a datum difference > 0.18 m.
+                offset = -.10 if now < 10 else .33
+                state['position'] = (0, 0, z + offset)
+                command = control._physical_altitude_command(.75, state['vision_height'], .05,
+                                                            controller_z=state['position'][2])
+                correction = control._height_velocity_correction(state)
+                desired = command - state['position'][2] + correction + .17
+                vz += (desired - vz) * .05 / .25
+                z += vz * .05
+                now += .05
+                self.assertLess(abs(z - .75), .10)
+        self.assertLess(abs(z - .75), .005)
+        self.assertLess(abs(control._z_trim), .01)
+
+    def test_correction_is_bounded_slew_limited_and_cleared_on_invalid_state(self):
+        control = self.control()
+        now = 0.
+        with patch.object(native.time, 'monotonic', side_effect=lambda: now):
+            for bias in (-2., 2.):
+                previous = control._height_velocity_bias
+                for _ in range(240):
+                    now += .05
+                    value = control._height_velocity_correction(self.state(bias=bias))
+                    self.assertLessEqual(abs(value), .25)
+                    self.assertLessEqual(abs(value - previous), .012501)
+                    previous = value
+                self.assertAlmostEqual(value, math.copysign(.25, bias), delta=.0003)
+            for change in ({'armed': False}, {'mode': 'AUTO.LAND'}, {'odom_fresh': False},
+                           {'vision_height': None}, {'localisation_ok': False}):
+                state = self.state()
+                state.update(change)
+                control._height_velocity_bias = .2
+                self.assertEqual(control._height_velocity_correction(state), 0.)
+            state = self.state()
+            state['vision_height']['epoch'] = 2
+            self.assertEqual(control._height_velocity_correction(state), 0.)
+            self.assertEqual(control._height_velocity_correction(self.state(), position_control=False), 0.)
+            control.flight_height_reference = 'odometry'
+            self.assertEqual(control._height_velocity_correction(self.state()), 0.)
+
+    def test_real_vertical_motion_is_not_treated_as_a_changing_velocity_bias(self):
+        # Flight 04: ~3 cm oscillation at 0.6-0.7 Hz. The LiDAR velocity is a
+        # trailing finite difference, so it lags the same physical motion in
+        # the instantaneous EKF velocity. Only the steady -0.17 m/s bias should
+        # reach the feed-forward; the old slew limiter passed this oscillation.
+        control = self.control()
+        now, corrections = 0., []
+        omega = 2 * math.pi * .65
+        def height(t):
+            return .75 + .03 * math.sin(omega * t)
+        with patch.object(native.time, 'monotonic', side_effect=lambda: now):
+            for _ in range(800):
+                state = self.state(height(now), .03 * omega * math.cos(omega * now))
+                state['vision_height']['z'] = height(now - .1)
+                state['vision_height']['vz_mps'] = (height(now - .1) - height(now - .5)) / .4
+                correction = control._height_velocity_correction(state)
+                if now > 20:
+                    corrections.append(correction)
+                now += .05
+        self.assertAlmostEqual(sum(corrections) / len(corrections), -.17, delta=.01)
+        self.assertLess(math.sqrt(sum((v + .17)**2 for v in corrections) / len(corrections)), .018)
+
+    def test_height_hold_settles_with_delayed_vision_and_motor_response(self):
+        # A bounded sensitivity model, not a real-aircraft acceptance test.
+        # Logged PX4 gains: position P=1, velocity P=5/I=2/D=0. Include the
+        # 10 Hz observations and trailing derivative absent from the ideal
+        # plant tests above; the old adapter sustains an oscillation here.
+        for vision_delay, motor_tau in ((.05, .05), (.15, .15)):
+            with self.subTest(vision_delay=vision_delay, motor_tau=motor_tau):
+                control = self.control()
+                z, vz, acc, integral, now = .75, 0., 0., 0., 0.
+                history, dt = [], .005
+                with patch.object(native.time, 'monotonic', side_effect=lambda: now):
+                    for i in range(6000):
+                        now = i * dt
+                        history.append(z)
+                        if i % 20 == 0:
+                            measured = history[max(0, i-round(vision_delay/dt))]
+                            earlier = history[max(0, i-round((vision_delay+.4)/dt))]
+                            state = self.state(z, vz)
+                            state['vision_height'].update(z=measured, vz_mps=(measured-earlier)/.4)
+                        if i % 10 == 0:
+                            command = control._physical_altitude_command(
+                                .75, state['vision_height'], .05, controller_z=state['position'][2])
+                            correction = control._height_velocity_correction(state)
+                        error = command-(z-.1)+correction-(vz-.17)
+                        integral = max(-1., min(1., integral+2.*error*dt))
+                        acc += (5.*error+integral-acc)*dt/motor_tau
+                        vz += acc*dt
+                        z += vz*dt
+                settled = history[-2000:]
+                self.assertLess(max(history), .9)
+                self.assertLess(max(settled)-min(settled), .02)
+                self.assertAlmostEqual(sum(settled)/len(settled), .75, delta=.01)
+
+
 class TakeoffStabilityTest(unittest.TestCase):
     def replay(self, motion, *, timeout_s=16, frozen_odometry=False, vision=False, target=0.9,
-               control_options=None):
+               control_options=None, vision_bias=0.0, controller_velocity_bias=None):
         clock = SimpleNamespace(now=0.0, armed_at=None, mode='POSCTL')
         self.takeoff_commands = []
 
@@ -668,8 +850,10 @@ class TakeoffStabilityTest(unittest.TestCase):
             armed = clock.armed_at is not None
             altitude, vertical_speed = motion(clock.now - clock.armed_at) if armed else (0.0, 0.0)
             state = {
-                'position': (0.0, 0.0, altitude if not vision else max(0.09, altitude - 0.07)),
-                'velocity': (0.0, 0.0, vertical_speed),
+                'position': (0.0, 0.0, altitude if not vision else max(0.09, altitude - 0.07 + vision_bias)),
+                'velocity': (0.0, 0.0, vertical_speed + (
+                    controller_velocity_bias(clock.now - clock.armed_at)
+                    if armed and controller_velocity_bias else 0.0)),
                 'mode': clock.mode,
                 'armed': armed,
                 't': 1.0 if frozen_odometry else clock.now,
@@ -701,6 +885,7 @@ class TakeoffStabilityTest(unittest.TestCase):
             patch.object(control, '_guard'),
             patch.object(control, '_warm', return_value=True),
             patch.object(control, '_foreign_stream_during', return_value=0),
+            patch.object(control, '_scan_conflicts'),
             patch.object(control, '_set_mode', side_effect=set_mode),
             patch.object(control, '_arm', side_effect=arm),
         ):
@@ -746,6 +931,55 @@ class TakeoffStabilityTest(unittest.TestCase):
         with self.assertRaisesRegex(SafetyError, r'altitude overshoot: .*0\.75 m target.*AUTO\.LAND engaged'):
             self.replay(lambda t: (min(0.92, 0.4 * t), 0.4), vision=True, target=0.75)
         self.assertEqual(self.clock.mode, 'AUTO.LAND')
+
+    def test_persistent_vertical_velocity_disagreement_aborts_before_height_overshoot(self):
+        with self.assertRaisesRegex(SafetyError, 'vertical velocity disagreement persists.*AUTO.LAND engaged'):
+            self.replay(lambda t: (min(.75, .3*t), .3 if t < 2.5 else 0.),
+                        vision=True, target=.75, controller_velocity_bias=lambda t: -.45)
+        self.assertEqual(self.clock.mode, 'AUTO.LAND')
+        self.assertLess(self.clock.now - self.clock.armed_at, 1.5)
+
+    def test_transient_velocity_disagreement_does_not_abort_normal_takeoff(self):
+        result = self.replay(lambda t: (min(.75, .3*t), .3 if t < 2.5 else 0.),
+                             vision=True, target=.75,
+                             controller_velocity_bias=lambda t: -.45 if .8 < t < 1.1 else 0.)
+        self.assertEqual(result['height_m'], .75)
+
+    def test_separate_velocity_disagreement_spikes_do_not_accumulate(self):
+        result = self.replay(lambda t: (min(.75, .3*t), .3 if t < 2.5 else 0.),
+                             vision=True, target=.75,
+                             controller_velocity_bias=lambda t: -.45 if .8 < t < 1.1 or 1.4 < t < 1.7 else 0.)
+        self.assertEqual(result['height_m'], .75)
+
+    def test_vision_takeoff_closes_the_loop_with_a_positive_controller_bias(self):
+        plant = SimpleNamespace(t=0.0, height=0.0, vz=0.0)
+
+        def motion(t):
+            if t > plant.t:
+                controller_z = max(0.09, plant.height - 0.07 + 0.09)
+                plant.vz = max(-0.3, min(0.3, 2 * (self.control._hold['z'] - controller_z)))
+                plant.height = max(0.0, plant.height + plant.vz * (t - plant.t))
+                plant.t = t
+            return plant.height, plant.vz
+
+        result = self.replay(motion, vision=True, vision_bias=0.09, target=0.75, timeout_s=30)
+        self.assertLessEqual(abs(result['height_m'] - 0.75), native.TAKEOFF_SETTLE_M)
+        self.assertAlmostEqual(self.control._flight_height_offset, 0.09)
+        commands = [command for _, command, _ in self.takeoff_commands]
+        self.assertGreater(max(commands), 0.73)
+        self.assertLessEqual(max(commands), 0.68 + native.PHYSICAL_ALT_TRIM_M)
+
+    def test_no_progress_error_includes_the_height_reference_and_last_command(self):
+        with self.assertRaisesRegex(ControlError, 'command_z_m=.*progress_height_m=.*progress_age_s='):
+            self.replay(lambda t: (min(0.67, 0.3 * t), 0.0), vision=True, vision_bias=0.09, target=0.75)
+
+    def test_vision_climb_does_not_add_positive_correction_while_rising(self):
+        self.replay(lambda t: (min(0.75, 0.3 * t), 0.3 if t < 2.5 else 0.0),
+                    vision=True, vision_bias=0.09, target=0.75)
+        rising = [z - (controller - (.3 * (t - self.clock.armed_at) - .07))
+                  for t, z, controller in self.takeoff_commands if 0 <= t - self.clock.armed_at < 2.5]
+        self.assertTrue(rising)
+        self.assertLessEqual(max(rising), 0.68 + 1e-6)
 
     def test_reduced_takeoff_speed_and_lead_bound_the_reference(self):
         result = self.replay(lambda t: (min(0.9, 0.12 * t), 0.12 if t < 7.5 else 0.0),
@@ -1111,8 +1345,38 @@ class NativeBackendTest(unittest.TestCase):
         modes = [c[1].get('custom_mode') for c in self.spy.service_calls if c[0] == '/mavros/set_mode']
         self.assertEqual(modes[-1], 'POSCTL')  # put back where it was
 
+    def test_late_vendor_publisher_blocks_takeoff_even_if_initially_silent(self):
+        ctrl = self.robot.ctrl
+        topic = topics.t('setpoint_raw')
+        with (patch.object(ctrl, '_warm', return_value=True),
+              patch.object(ctrl, '_foreign_stream_during', return_value=0),
+              patch('rosgraph.Master') as master, patch.object(ctrl, '_set_mode') as mode,
+              patch.object(ctrl, '_arm') as arm):
+            graph = master.return_value.getSystemState
+            graph.return_value = ([(topic, ['/mavros_controller'])], [(topic, ['/mavros'])], [])
+            with self.assertRaisesRegex(SafetyError, '/mavros_controller'):
+                self.robot.takeoff(1., timeout_s=5)
+            mode.assert_not_called()
+            arm.assert_not_called()
+            graph.return_value = ([(topic, ['/robot_sdk'])], [(topic, ['/mavros_controller'])], [])
+            ctrl._check_takeoff_publishers()
+            self.assertFalse(ctrl._conflicts)
+            graph.side_effect = OSError('no ROS master')
+            with self.assertRaisesRegex(SafetyError, 'cannot verify'):
+                ctrl._check_takeoff_publishers()
+
+    def test_foreign_stream_starting_in_offboard_prevents_arming(self):
+        ctrl = self.robot.ctrl
+        with (patch.object(ctrl, '_warm', return_value=True),
+              patch.object(ctrl, '_foreign_stream_during', side_effect=[0, 29]),
+              patch.object(ctrl, '_set_mode') as mode, patch.object(ctrl, '_arm') as arm):
+            with self.assertRaisesRegex(SafetyError, 'after OFFBOARD'):
+                self.robot.takeoff(1., timeout_s=5)
+            mode.assert_any_call('OFFBOARD')
+            arm.assert_not_called()
+
     def test_conflicting_setpoint_publisher_refuses_takeoff(self):
-        """A registered-but-silent vendor node is fine; a real foreign stream is not (measured before OFFBOARD)."""
+        """Detect an active foreign stream before OFFBOARD independently of the ROS graph."""
         self.robot.ctrl._conflicts = {'/mavros_controller'}
         self.spy.extra_stream = True  # fake: someone else publishes 30 Hz on the topic
         with self.assertRaises(SafetyError) as cm:

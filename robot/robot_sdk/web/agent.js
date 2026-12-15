@@ -23,6 +23,11 @@ const eventNames = {
   frontier_exploration_finished: '连续探索结束',
   frontier_waypoints_blocked: '前沿航点筛选详情',
   observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
+  initial_search_scan_started: '开始原地环视', initial_search_scan_view: '环视方向检测',
+  initial_search_scan_completed: '完成360°环视', initial_scan_observation_unresolved: '环视目标待确认',
+  visual_detector_selected: '识别流程', open_detection_result: '检测器结果',
+  approach_target_locked: '锁定抵近目标', approach_path_recheck: '复核目标抵近路径',
+  approach_target_reacquire: '原地重新确认目标', approach_target_unavailable: '目标抵近暂不可完成',
   mission_blocked: '任务受阻', assignment_superseded: '撤销任务分配',
   mission_finished: '任务收尾', cleanup_failed: '收尾状态未确认',
   web_preflight_cancelled: '预检已中止', web_operator_requested: '人工控制请求',
@@ -68,13 +73,21 @@ function notify(message = '', id = 'notice') {
 }
 
 function deviceSummary(device) {
+  if (!state.connected) return '控制台连接中断，设备状态未知';
   if (!device || !device.online) return '设备离线';
   const battery = Number.isFinite(device.battery) ? Math.round(device.battery * 100) + '%' : '未知';
   const location = device.localised ? '定位可用' : '定位未就绪';
   const planner = device.planner_ready ? 'EGO 就绪' : 'EGO 未就绪';
   const flight = device.airborne ? '空中' : device.landed_state === 1
     ? (device.armed ? '地面已解锁' : '地面锁桨') : '落地状态未知';
-  return [battery, location, planner, flight].join(' · ');
+  const fields = [battery, location, planner, flight];
+  if (device.gimbal_warning) fields.unshift(device.gimbal_warning);
+  if (device.provider === 'owl') {
+    // RCIn freshness is independent of the browser heartbeat and doesn't prove takeover.
+    fields.push(device.rc_ok === true ? '收到遥控输入'
+      : device.rc_ok === false ? '近 1 秒未收到遥控输入' : '遥控输入未知');
+  }
+  return fields.join(' · ');
 }
 
 function renderSessions() {
@@ -125,6 +138,7 @@ function renderOperator() {
   selector.disabled = state.commandPending || !state.activeRuns.length;
   state.active = state.activeRuns.find(run => run.id === selector.value) || null;
   const active = state.active;
+  $('manual-controls').dataset.busy = String(Boolean(active));
   const status = active
     ? active.device + ' · ' + (phases[active.status] || active.status)
       + (active.error ? ' · ' + active.error : '')
@@ -433,7 +447,8 @@ async function operator(action) {
   state.commandPending = true;
   renderOperator();
   try {
-    state.active = await api('/api/agent/runs/' + state.active.id + '/' + action, {});
+    const active = state.active;
+    state.active = { ...active, ...await api('/api/agent/runs/' + active.id + '/' + action, {}) };
     state.activeRuns = state.activeRuns.map(run => run.id === state.active.id ? state.active : run);
     notify();
   } catch (error) {
@@ -447,6 +462,15 @@ async function operator(action) {
 $('operator-run').addEventListener('change', renderOperator);
 $('stop-run').addEventListener('click', () => operator('stop'));
 $('land-run').addEventListener('click', () => operator('land'));
+
+async function presence() {
+  if (state.connected) {
+    await Promise.allSettled(state.activeRuns.map(run =>
+      api('/api/agent/runs/' + run.id + '/presence', {})));
+  }
+  setTimeout(presence, 500);
+}
+presence();
 
 async function poll() {
   await refresh();

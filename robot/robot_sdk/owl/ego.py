@@ -20,11 +20,15 @@ from .native import TAKEOFF_OVERSHOOT_M, NativeControl
 
 LOGGER = logging.getLogger('rosout.robot_sdk.ego')
 ZERO = (0.0, 0.0, 0.0)
-ARRIVAL_M = 0.03
+ARRIVAL_M = 0.06
+# Relaxing the endpoint tolerance must not skip short plans or accept ongoing drift.
+MIN_PLAN_DISPLACEMENT_M = 0.03
+ARRIVAL_SPREAD_M = 0.03
 ARRIVAL_WINDOW_S = 0.5
 TRANSIT_HANDOVER_M = 0.45
 HANDOVER_LIMITS = (0.08, 0.2, 1.0)  # m, m/s, m/s² at the handover time
 TERMINAL_Z_TRIM_M = 0.18
+SURVEY_HEIGHT_TRACKING_MARGIN_M = 0.05
 LOOKAHEAD_S = 1.5
 SWEEP_SAMPLE_S = 0.10
 OBSTACLE_HISTORY_S = 1.0
@@ -80,7 +84,7 @@ class TrajectoryBounds:
             )
         )
 
-    def contains_polynomial(self, trajectory):
+    def contains_polynomial(self, trajectory, *, height_margin=0.0):
         # Transform the polynomial into task axes and check each segment's exact extrema.
         positions = trajectory.derivatives[0].copy()
         positions[..., -1] -= self.origin[:, None]
@@ -88,6 +92,8 @@ class TrajectoryBounds:
         for axis, pieces in enumerate(local):
             if axis < 2 and self.height_only:
                 continue
+            lower = self.lower[axis] + (height_margin if axis == 2 else 0.0)
+            upper = self.upper[axis] - (height_margin if axis == 2 else 0.0)
             for coefficients, duration in zip(pieces, np.diff(trajectory.ends, prepend=0)):
                 times = [0.0, duration]
                 roots = np.roots(np.polyder(coefficients))
@@ -95,7 +101,7 @@ class TrajectoryBounds:
                     root.real for root in roots if abs(root.imag) < 1e-8 and 0 < root.real < duration
                 )
                 values = np.polyval(coefficients, times)
-                if not np.all((values >= self.lower[axis] - 1e-8) & (values <= self.upper[axis] + 1e-8)):
+                if not np.all((values >= lower - 1e-8) & (values <= upper + 1e-8)):
                     return False
         return True
 
@@ -194,6 +200,9 @@ class Goal:
     failure_reason: str | None = None
     rejection: str | None = None
     poses: deque = field(default_factory=deque)
+    height_difference: dict | None = None
+    height_log_at: float = -math.inf
+    terminal_hold: dict | None = None
 
     def status(self):
         return dict(
@@ -211,6 +220,7 @@ class Goal:
             turn_only=self.turn_only,
             arrival_mode=self.arrival_mode,
             previous_goal_id=self.previous_goal_id,
+            height_difference=self.height_difference,
         )
 
 
@@ -221,6 +231,9 @@ class EgoControl(NativeControl):
         super().__init__(telemetry, **native)
         self._lock = threading.RLock()
         ego = ego or {}
+        self._global_height_difference_action = ego.get('global_height_difference_action', 'abort')
+        if self._global_height_difference_action not in ('abort', 'record'):
+            raise ValueError('global_height_difference_action must be abort or record')
         self._topic_names = dict(
             goal='/planning/goal',
             command='/planning/cmd',
@@ -240,7 +253,7 @@ class EgoControl(NativeControl):
         self._transit_arrival_window = float(ego.get('transit_arrival_window_s', 0.20))
         if not (ARRIVAL_M <= self._transit_arrival_m <= 0.20
                 and 0.10 <= self._transit_arrival_window <= ARRIVAL_WINDOW_S):
-            raise ValueError('EGO transit arrival requires 0.03–0.20 m and 0.10–0.50 s')
+            raise ValueError('EGO transit arrival requires 0.06–0.20 m and 0.10–0.50 s')
         if any(
             not math.isfinite(v) or v <= 0
             for v in (
@@ -474,7 +487,13 @@ class EgoControl(NativeControl):
             return 'in-place turn requires fresh world-aligned LiDAR'
         if math.dist(position[:2], snapshot['position'][:2]) > TURN_DRIFT_LIMIT_M:
             return 'in-place turn exceeded the horizontal drift limit'
-        return self._sweep_issue(np.asarray((snapshot['position'], position)), snapshot, stamp, turn=True)
+        measured = snapshot['position']
+        reference = self.height_reference_status(snapshot)
+        if reference is not None:
+            if not reference['ready']:
+                return 'in-place turn requires the current FAST-LIO height reference'
+            measured = (*measured[:2], snapshot['vision_height']['z'])
+        return self._sweep_issue(np.asarray((measured, position)), snapshot, stamp, turn=True)
 
     def planner_status(self):
         s = self.tele.snapshot()
@@ -520,14 +539,19 @@ class EgoControl(NativeControl):
             ):
                 return
             if request.trajectory_bounds is not None:
+                envelope = request.trajectory_bounds
+                # A curve grazing the hard altitude limit leaves no room for physical
+                # tracking error. Reject it before execution, without clipping its XYZ
+                # geometry/derivatives or changing the measured-position safety band.
+                margin = SURVEY_HEIGHT_TRACKING_MARGIN_M if envelope.height_only else 0.0
                 try:
-                    inside = request.trajectory_bounds.contains_polynomial(candidate)
+                    inside = envelope.contains_polynomial(candidate, height_margin=margin)
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                     inside = False
                 if not inside:
                     request.rejection = (
-                        'EGO trajectory leaves the global survey height band'
-                        if request.trajectory_bounds.height_only else 'EGO trajectory leaves the mission bounds'
+                        f'EGO trajectory leaves the global survey height band tracking reserve ({margin:.2f} m)'
+                        if envelope.height_only else 'EGO trajectory leaves the mission bounds'
                     )
                     return
             self._pending = candidate
@@ -625,6 +649,17 @@ class EgoControl(NativeControl):
                         'in-place turns require a settled aircraft without an active translation'
                     )
                 xyz = tuple(s['position'])
+                previous_turn = self._request or self._last_request
+                if (
+                    previous_turn is not None
+                    and previous_turn.turn_only
+                    and previous_turn.state in ('executing', 'arrived')
+                    and previous_turn.epoch == s['odom_epoch']
+                    and self._hold is not None
+                    and math.dist(tuple(self._hold[key] for key in ('x', 'y', 'z')), previous_turn.xyz) < 1e-6
+                ):
+                    # Consecutive yaw segments must not ratchet their anchor along with drift.
+                    xyz = (*previous_turn.xyz[:2], xyz[2])
                 reference = self.height_reference_status(s)
                 if reference is not None:
                     if not reference['ready']:
@@ -658,31 +693,41 @@ class EgoControl(NativeControl):
                 if self._active is not None and not bounds.contains_polynomial(self._active):
                     raise SafetyError('active EGO trajectory leaves the requested mission bounds')
             plan_required = not turn_only and (
-                math.hypot(*delta) > ARRIVAL_M or math.hypot(*s['velocity'][:2]) > 0.1
+                math.hypot(*delta) > MIN_PLAN_DISPLACEMENT_M or math.hypot(*s['velocity'][:2]) > 0.1
             )
             if self._active is not None and ros_now < self._active.end:
                 plan_required = True
-            if queue_successor and (
-                expected_goal_id is None
-                or expected_localization is None
-                or observation is not None
-                or not plan_required
-                or turn_only
-                or self._request.arrival_mode != 'transit'
-                or self._request.state != 'executing'
-                or self._active is None
-                or ros_now >= self._active.end
-                or self._successor is not None
-                or self._ignore_replans
-                or math.dist(s['position'], self._request.xyz) > TRANSIT_HANDOVER_M
-                or math.hypot(*s['velocity'][:2]) < 0.10
-                or (
-                    self._request.trajectory_bounds is not None
-                    if bounds is None
-                    else not bounds.matches(self._request.trajectory_bounds)
-                )
-            ):
-                raise ControlError('successor requires the active moving transit goal, current map context and matching bounds')
+            if queue_successor:
+                current = self._request
+                handover_distance = math.dist(measured, current.xyz) if current is not None else math.inf
+                horizontal_speed = math.hypot(*s['velocity'][:2])
+                # Keep each acceptance condition unchanged, but name every failed
+                # condition so a delayed request is distinguishable from bad bounds.
+                rejected = [name for name, failed in (
+                    ('missing_expected_goal', expected_goal_id is None),
+                    ('missing_map_context', expected_localization is None),
+                    ('observation_relative_goal', observation is not None),
+                    ('translation_not_required', not plan_required),
+                    ('turn_only', turn_only),
+                    ('not_transit', current is None or current.arrival_mode != 'transit'),
+                    ('not_executing', current is None or current.state != 'executing'),
+                    ('no_active_trajectory', self._active is None),
+                    ('trajectory_ended', self._active is not None and ros_now >= self._active.end),
+                    ('successor_already_queued', self._successor is not None),
+                    ('replans_disabled', self._ignore_replans),
+                    ('outside_handover_area', handover_distance > TRANSIT_HANDOVER_M),
+                    ('insufficient_speed', horizontal_speed < 0.10),
+                    ('bounds_mismatch', current is not None and (
+                        current.trajectory_bounds is not None
+                        if bounds is None else not bounds.matches(current.trajectory_bounds)
+                    )),
+                ) if failed]
+                if rejected:
+                    raise ControlError(
+                        'successor requires the active moving transit goal, current map context and matching bounds '
+                        f'[{",".join(rejected)}]: handover_distance_m={handover_distance:.3f}/'
+                        f'{TRANSIT_HANDOVER_M:.3f}, horizontal_speed_mps={horizontal_speed:.3f}/0.100'
+                    )
             if plan_required and (
                 xyz[2] < max(0.50, self.ground_z + self.min_height_m)
                 or not self._planner_ready(s, ros_now, now)
@@ -694,7 +739,7 @@ class EgoControl(NativeControl):
             turn_guard = not plan_required and (
                 turn_only or abs(math.remainder(yaw - s['heading'], 2 * math.pi)) > self.YAW_TOL
             )
-            if turn_guard and (issue := self._turn_issue(s['position'], s, ros_now)):
+            if turn_guard and (issue := self._turn_issue(xyz if turn_only else measured, s, ros_now)):
                 raise SafetyError(issue)
             request = Goal(
                 uuid.uuid4().hex,
@@ -740,12 +785,18 @@ class EgoControl(NativeControl):
             if (
                 self.flight_height_reference != 'vision'
                 or self._z_lock is None
-                or abs(xyz[2] - self._z_lock) > ARRIVAL_M
+                or abs(xyz[2] - self._z_lock) > MIN_PLAN_DISPLACEMENT_M
             ):
                 self._z_lock = None
             if self._hold is None or not plan_required:
                 anchor = xyz if turn_only else measured
+                previous_hold = self._hold
                 self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*anchor, s['heading'])))
+                if not plan_required and arrival_mode == 'precise' and reference is not None:
+                    request.terminal_hold = self._hold
+                    self._horizontal_compensation.terminal(
+                        s, previous_hold, self._hold, xyz[:2], translated=False,
+                    )
             if observation is not None:
                 self._observation_watermark = odom_epoch, observation
             return request
@@ -831,6 +882,25 @@ class EgoControl(NativeControl):
             self._finish('cancelled', 'hover requested')
             return super().hover()
 
+    def prepare_operator_landing(self):
+        with self._lock:
+            # A planner cancellation must still stop active or queued motion.
+            idle = all(x is None for x in (self._request, self._active, self._pending, self._successor))
+            if idle and self._landing and self._settled_hold is not None and self._settled_hold[0] is self._hold:
+                # A timed-out mode request may be retried while still in OFFBOARD.
+                # The stream already handles lost references without a fresh hover.
+                return
+            if idle and not self._landing and self._settled_hold_valid(self.tele.snapshot()):
+                self._landing_hold = 'active'
+                return
+            self.hover()
+
+    def failsafe_land(self):
+        s = self.tele.snapshot()
+        if s.get('armed') and s.get('mode') == 'OFFBOARD':
+            self.prepare_operator_landing()
+        return super().failsafe_land()
+
     def stop_goal(self):
         self.hover()
 
@@ -853,6 +923,11 @@ class EgoControl(NativeControl):
 
     def land(self, timeout_s=60.0):
         with self._lock:
+            # A normal Agent land goes straight here, bypassing operator preparation.
+            # Retain the encoded height and both trims until PX4 acknowledges LAND.
+            if (not self._landing and self._landing_hold is None and self._request is None
+                    and self._settled_hold_valid(self.tele.snapshot())):
+                self._landing_hold = 'active'
             self._finish('cancelled', 'landing requested')
             self._landing = True
             self._vel = None
@@ -863,7 +938,7 @@ class EgoControl(NativeControl):
         position, velocity, acceleration = trajectory.sample(stamp)
         return (position, ZERO, ZERO) if stamp >= trajectory.end else (position, velocity, acceleration)
 
-    def _try_successor(self, current, s, now, stamp):
+    def _try_successor(self, current, s, now, stamp, measured):
         successor = self._successor
         if now >= successor.plan_by or stamp >= self._active.end:
             current.rejection = successor.rejection or 'successor was not ready before the current trajectory ended'
@@ -884,12 +959,12 @@ class EgoControl(NativeControl):
         if any(math.dist(a, b) > limit for a, b, limit in zip(sample, previous, HANDOVER_LIMITS)):
             successor.rejection = 'successor trajectory was not continuous'
             return current
-        if math.dist(s['position'], current.xyz) > TRANSIT_HANDOVER_M or math.hypot(*s['velocity'][:2]) < 0.10:
+        if math.dist(measured, current.xyz) > TRANSIT_HANDOVER_M or math.hypot(*s['velocity'][:2]) < 0.10:
             successor.rejection = 'aircraft left the moving successor handover area'
             return current
         position, velocity, acceleration = sample
         if (
-            math.dist(position, s['position']) > 0.5
+            math.dist(position, measured) > 0.5
             or math.hypot(*velocity) > self.max_vel
             or math.hypot(*acceleration) > self._max_acceleration
             or math.hypot(*position) > self.tele.max_position_m
@@ -899,7 +974,7 @@ class EgoControl(NativeControl):
             successor.rejection = 'successor trajectory exceeded tracking or motion bounds'
             return current
         future = candidate.positions(stamp, stamp + LOOKAHEAD_S)
-        if issue := self._sweep_issue(np.vstack((s['position'], sample[0], future)), s, stamp):
+        if issue := self._sweep_issue(np.vstack((measured, sample[0], future)), s, stamp):
             successor.rejection = issue
             return current
         current.state = 'passed'
@@ -931,14 +1006,43 @@ class EgoControl(NativeControl):
                 self._hold = None
                 return True
             reference = self.height_reference_status(s)
+            height_offset = self._flight_height_offset or 0.0
+            height_action = (
+                self._global_height_difference_action
+                if request.trajectory_bounds is not None and request.trajectory_bounds.height_only
+                else 'abort'
+            )
+            height_exceeded = False
+            if reference is not None and reference['ready']:
+                difference = s['position'][2] - s['vision_height']['z']
+                deviation = difference - height_offset
+                height_exceeded = abs(deviation) > TAKEOFF_OVERSHOOT_M
+                previous = request.height_difference
+                request.height_difference = dict(
+                    difference_m=difference, takeoff_offset_m=height_offset, deviation_m=deviation,
+                    limit_m=TAKEOFF_OVERSHOOT_M, exceeded=height_exceeded, action=height_action,
+                    max_abs_deviation_m=max(abs(deviation), (previous or {}).get('max_abs_deviation_m', 0)),
+                )
+                if (now >= request.height_log_at or previous is None
+                        or previous['exceeded'] != height_exceeded):
+                    log = LOGGER.warning if height_exceeded else LOGGER.info
+                    log(
+                        'navigation_height goal=%s action=%s difference_m=%.3f takeoff_offset_m=%.3f '
+                        'deviation_m=%.3f limit_m=%.3f exceeded=%s controller_z_m=%.3f vision_z_m=%.3f',
+                        request.id, height_action, difference, height_offset, deviation,
+                        TAKEOFF_OVERSHOOT_M, height_exceeded, s['position'][2], s['vision_height']['z'],
+                    )
+                    request.height_log_at = now + 0.5
             if reference is not None and (
-                not reference['ready'] or abs(s['position'][2] - s['vision_height']['z']) > TAKEOFF_OVERSHOOT_M
+                not reference['ready']
+                or (height_exceeded and height_action == 'abort')
             ):
                 vision_z = (s.get('vision_height') or {}).get('z')
                 self._finish(
                     'failed',
                     'FAST-LIO flight height is unavailable or disagrees with odometry '
-                    f'(ready={reference["ready"]}, odometry_z={s["position"][2]:.3f}, vision_z={vision_z})',
+                    f'(ready={reference["ready"]}, odometry_z={s["position"][2]:.3f}, '
+                    f'vision_z={vision_z}, takeoff_offset_z={height_offset:.3f})',
                     reason='localization_unavailable',
                 )
                 super().hover()
@@ -957,7 +1061,7 @@ class EgoControl(NativeControl):
                 return True
 
             if self._successor is not None:
-                request = self._try_successor(request, s, now, stamp)
+                request = self._try_successor(request, s, now, stamp, measured)
             candidate = self._pending if self._successor is None else None
             if candidate is not None and stamp >= candidate.start:
                 self._pending = None
@@ -996,7 +1100,15 @@ class EgoControl(NativeControl):
                     request.state, request.rejection = 'executing', None
                 else:
                     request.rejection = 'EGO trajectory missed the continuous handover window'
-                    if request.state == 'executing':
+                    LOGGER.warning(
+                        'handover_rejected goal=%s active=%s candidate=%s candidate_age_s=%.3f',
+                        request.id, self._active.id if self._active is not None else None,
+                        candidate.id, stamp - candidate.start,
+                    )
+                    # A rejected replan must not discard the last accepted trajectory.
+                    # Its remaining samples still pass the live sweep/bounds checks below;
+                    # if it ends short of this goal, the existing terminal timeout applies.
+                    if request.state == 'executing' and self._active is None:
                         self._finish('failed', request.rejection)
                         super().hover()
                         return True
@@ -1020,7 +1132,19 @@ class EgoControl(NativeControl):
             command_position = position
             if vision is not None:
                 px, py, pz = position
-                command_position = px, py, self._physical_altitude_command(pz, vision, dt)
+                command_z_limits = None
+                envelope = request.trajectory_bounds
+                if envelope is not None and envelope.contains((measured, position)):
+                    # Limit the controller correction in its own datum before validating the
+                    # emitted setpoint. Measured/trajectory excursions still fail below.
+                    offset = s['position'][2] - vision['z']
+                    command_z_limits = (
+                        envelope.origin[2] + envelope.lower[2] + offset,
+                        envelope.origin[2] + envelope.upper[2] + offset,
+                    )
+                command_position = px, py, self._physical_altitude_command(
+                    pz, vision, dt, command_z_limits=command_z_limits, controller_z=s['position'][2],
+                )
             elif active is None or stamp >= active.end:
                 px, py, pz = position
                 terminal_hold = (
@@ -1066,7 +1190,7 @@ class EgoControl(NativeControl):
                 ('trajectory_speed', speed > self.max_vel),
                 ('trajectory_acceleration', acceleration_norm > self._max_acceleration),
                 ('position_radius', position_radius > self.tele.max_position_m),
-                ('minimum_height', active is not None and (ground_z is None or command_position[2] < min_z)),
+                ('minimum_height', active is not None and (ground_z is None or map_command[2] < min_z)),
                 (
                     'non_finite_sample',
                     not all(math.isfinite(n) for n in (*command_position, *velocity, *acceleration)),
@@ -1108,20 +1232,59 @@ class EgoControl(NativeControl):
             yaw = self._hold['yaw']
             turn = math.remainder(request.yaw - yaw, 2 * math.pi)
             yaw = math.remainder(yaw + max(-self.yaw_rate * dt, min(self.yaw_rate * dt, turn)), 2 * math.pi)
-            self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*position, yaw)))
+            stopped = active is None or stamp >= active.end
+            terminal = (
+                vision is not None and request.arrival_mode == 'precise'
+                and request.state == 'executing' and stopped
+                and math.dist(position, request.xyz) <= ARRIVAL_M
+            )
+            translated = request.plan_required and math.hypot(*request.delta[:2]) > MIN_PLAN_DISPLACEMENT_M
+            # A polynomial can end before the aircraft finishes braking. Do not
+            # bind a new trim outside its capture region and immediately lose it.
+            if terminal and request.terminal_hold is None and translated:
+                terminal = self._horizontal_compensation.can_bind_terminal(s, request.xyz[:2])
+            # Waiting for the first polynomial is still a fixed hold. Retain
+            # its identity only until the first actual trajectory sample.
+            waiting = (
+                request.state == 'planning' and active is None
+                and self._settled_hold_valid(s)
+            )
+            if not terminal:
+                request.terminal_hold = None
+            if terminal and request.terminal_hold is None:
+                request.terminal_hold = dict(zip(('x', 'y', 'z', 'yaw'), (*position, yaw)))
+                self._horizontal_compensation.terminal(
+                    s, self._hold, request.terminal_hold, request.xyz[:2],
+                    translated=translated,
+                )
+            if terminal:
+                self._hold = request.terminal_hold
+            if terminal or waiting:
+                self._hold['yaw'] = yaw
+            else:
+                self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*position, yaw)))
             reference = dict(zip(('x', 'y', 'z', 'yaw'), (*command_position, yaw)))
-            self._publish(reference, velocity=velocity, acceleration=acceleration, s=s)
+            if terminal or waiting:
+                # At a fixed endpoint both derivatives are zero. Use the same
+                # position-control publisher as hover, never a moving polynomial.
+                self._publish(reference, s=s)
+            else:
+                self._publish(reference, velocity=velocity, acceleration=acceleration, s=s)
             self._last_out = now
-            if active is None or stamp >= active.end:
+            if stopped:
                 self._check_arrival(request, s, vision)
+                if vision is not None and request.state == 'arrived':
+                    frame = (s['odom_epoch'], s['odom_frame'])
+                    self._settled_hold = (self._hold, *frame)
+                    self._last_controller_hold = (self._hold, frame, reference)
             return True
 
     def _check_arrival(self, request, s, vision=None):
         transit = request.arrival_mode == 'transit'
-        arrival_m = self._transit_arrival_m if transit else (0.06 if request.turn_only else ARRIVAL_M)
+        arrival_m = self._transit_arrival_m if transit else ARRIVAL_M
         window = self._transit_arrival_window if transit else ARRIVAL_WINDOW_S
         min_samples = 3 if transit else 5
-        spread_m = 0.06 if transit else ARRIVAL_M
+        spread_m = 0.06 if transit else ARRIVAL_SPREAD_M
         measured = (*s['position'][:2], vision['z']) if vision is not None else s['position']
         vz = vision['vz_mps'] if vision is not None else s['velocity'][2]
         if (
@@ -1144,7 +1307,12 @@ class EgoControl(NativeControl):
             and math.hypot(*(max(axis) - min(axis) for axis in zip(*(p for _, p in request.poses))))
             <= spread_m
         ):
-            self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*request.xyz, request.yaw)))
+            arrived = dict(zip(('x', 'y', 'z', 'yaw'), (*request.xyz, request.yaw)))
+            if request.terminal_hold is not None:
+                request.terminal_hold.update(arrived)
+                self._hold = request.terminal_hold
+            else:
+                self._hold = arrived
             if self.flight_height_reference == 'vision':
                 self._z_lock = request.xyz[2]
             self._finish('arrived')

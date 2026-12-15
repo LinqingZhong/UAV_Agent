@@ -361,7 +361,7 @@ function showCamera(card, device) {
   const placeholder = $(".camera-placeholder", card);
   placeholder.hidden = Boolean(ready);
   placeholder.textContent = !device.capabilities.includes("camera") ? "无相机" : device.sdk ? "等待相机" : "SDK 未运行";
-  $(".view-status", card).textContent = ready ? "实时" : "";
+  $(".view-status", card).textContent = device.gimbal_warning || (ready ? "实时" : "");
 }
 
 function makeIndividual(device) {

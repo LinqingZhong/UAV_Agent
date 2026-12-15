@@ -116,22 +116,32 @@ class ExplorationMap:
         waypoint_id: str,
         height_m: float,
         max_distance_m: float = 0.65,
+        diagnostics: dict | None = None,
     ) -> CandidateView | None:
         """Find a short approach to a visible subject at its reference observation height."""
+        checks = []
+        if diagnostics is not None:
+            diagnostics.update(clearance_m=self.mission.clearance_m, candidates=checks)
         if local_map.get('status') != 'ready' or (
             state.get('odom_frame') and local_map.get('frame_id') != state['odom_frame']
         ):
+            if diagnostics is not None:
+                diagnostics['reason'] = 'map_unavailable_or_frame_mismatch'
             return None
         start = point3(state['position'], 'position')
         local = frame.to_local(start)
         occupied = [point3(value, 'occupied voxel') for value in local_map.get('occupied', [])]
         try:
             free_space = FreeSpace(local_map) if self.mission.require_observed_free else None
-        except ValueError:
+        except ValueError as exc:
+            if diagnostics is not None:
+                diagnostics['reason'] = str(exc)
             return None
         direction = bearing_deg + (180 if retreat else 0)
         horizontal = math.sqrt(max(0.0, self.mission.max_leg_m**2 - (height_m - local[2]) ** 2))
         if horizontal < 0.25:
+            if diagnostics is not None:
+                diagnostics['reason'] = 'height_change_exceeds_leg_budget'
             return None
         reach = min(max_distance_m, horizontal)
         shorter = min(0.38, reach)
@@ -141,19 +151,27 @@ class ExplorationMap:
         for distance, angle in candidates:
             yaw = math.radians(angle)
             offset = local[0] + distance * math.cos(yaw), local[1] + distance * math.sin(yaw), height_m
+            check = dict(offset_m=offset, distance_m=distance, angle_deg=angle)
+            checks.append(check)
             if not self.contains_view(offset):
+                check['reason'] = 'outside_view_bounds'
                 continue
             end = frame.to_world(offset)
-            if free_space and not free_space.supports_leg(start, end, clearance_m=self.mission.clearance_m):
+            issue = free_space.corridor_issue(start, end, clearance_m=self.mission.clearance_m) if free_space else None
+            if issue:
+                check['reason'] = issue
                 continue
             clearance = min((segment_distance(voxel, start, end) for voxel in occupied), default=None)
+            check['nearest_occupied_m'] = clearance
             if clearance is None or clearance >= self.mission.clearance_m:
+                check['reason'] = 'accepted'
                 return CandidateView(
                     Waypoint(waypoint_id, offset, bearing_deg),
                     math.dist(local, offset),
                     clearance,
                     self.cell(offset),
                 )
+            check['reason'] = 'occupied_clearance'
         return None
 
     @staticmethod

@@ -1,4 +1,5 @@
 import asyncio
+import math
 import tempfile
 import unittest
 from dataclasses import replace
@@ -67,8 +68,10 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.memory = MissionMemory(Path(temporary.name))
         self.addCleanup(self.memory.close)
 
-    def agent(self, steps, spec=None, scene=ROOM):
+    def agent(self, steps, spec=None, scene=ROOM, *, initial_scan=False):
         spec = spec or mission(scene)
+        # Existing scenarios isolate exploration after orientation; scan tests opt in below.
+        spec = replace(spec, initial_search_scan=initial_scan)
         robot = RoomRobot(spec, step_s=0.001, scene=scene)
         profile = RobotProfile(
             'SIM', frozenset({'camera', 'waypoint', 'flight', 'map3d'}), frozenset({'room_sim'})
@@ -80,6 +83,107 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             self.memory,
         )
         return agent, robot
+
+    def test_initial_search_scan_defaults_on_and_requires_boolean_configuration(self):
+        self.assertTrue(InstructionMission.parse({'instruction': 'Find a tree'}).initial_search_scan)
+        with self.assertRaisesRegex(ValueError, 'initial_search_scan'):
+            InstructionMission.parse({'instruction': 'Find a tree',
+                                      'exploration': {'initial_search_scan': 'yes'}})
+
+    async def test_failed_camera_cannot_supply_an_observation_or_start_flight(self):
+        agent, robot = self.agent([{'skill': 'inspect'}])
+        state = await robot.state()
+        state.update(camera_source='gimbal', gimbal=dict(
+            fault='pitch_out_of_range', feedback_fresh=True, measured_pitch=math.radians(126.3)))
+        with patch.object(robot, 'state', AsyncMock(return_value=state)), \
+                patch.object(robot, 'command', AsyncMock()) as command:
+            with self.assertRaisesRegex(RobotUnavailable, '云台角度越界.*126.3'):
+                await agent.skills.initialize()
+            state['camera_source'] = 'stereo'
+            await agent.skills.initialize()
+            state['camera_source'] = 'gimbal'
+            state['gimbal']['fault'] = 'feedback_stale'
+            with self.assertRaisesRegex(RobotUnavailable, '反馈'):
+                await agent.skills.takeoff()
+            command.assert_not_called()
+
+    async def test_camera_fault_during_frame_fetch_invalidates_observation(self):
+        agent, robot = self.agent([{'skill': 'inspect'}])
+        state = await robot.state()
+        state.update(camera_source='gimbal', gimbal=dict(fault=None))
+        failed = dict(state, gimbal=dict(fault='target_not_reached', measured_pitch=1.25))
+        with patch.object(robot, 'state', AsyncMock(side_effect=[state, failed])):
+            with self.assertRaisesRegex(RobotUnavailable, '未到达指令角度'):
+                await agent.skills.observe()
+
+    async def test_initial_scan_covers_full_circle_with_detector_before_any_translation(self):
+        agent, robot = self.agent(
+            [{'skill': 'photograph_object', 'object': 'green tree'}, {'skill': 'land'}],
+            initial_scan=True,
+        )
+        headings = []
+
+        class Detector:
+            async def detect(self, target, observation):
+                headings.append(round(math.degrees(observation.heading)) % 360)
+                return (ObjectCandidate('tree', 0.8, (400, 200, 600, 800)),)
+
+        async def reject(*args, **kwargs):
+            return Detection(False, detail='not green')
+
+        agent.open_detector = Detector()
+        agent.model.frame_object = reject
+        with patch.object(ExplorationMap, 'candidates', return_value=[]) as candidates:
+            result = await asyncio.wait_for(agent.run(), 20)
+        self.assertEqual(set(headings), set(range(0, 360, 45)))
+        self.assertEqual(len(robot.routes), 8)
+        self.assertTrue(all(route['direct_m'] == 0 for route in robot.routes))
+        self.assertTrue(candidates.called)
+        events = self.memory.context('SIM', 1000)['recent']
+        names = [e['event'] for e in events]
+        self.assertIn('initial_search_scan_completed', names)
+        self.assertEqual(names.count('initial_search_scan_view'), 8)
+        self.assertIn('open_detection_result', names)
+        self.assertEqual(result['cleanup'], 'grounded')
+
+    async def test_initial_scan_does_not_stop_at_first_target_and_rechecks_after_circle(self):
+        agent, robot = self.agent(
+            [{'skill': 'photograph_object', 'object': 'green tree'}, {'skill': 'land'}],
+            initial_scan=True,
+        )
+
+        async def found(*args, **kwargs):
+            return Detection(True, (400, 200, 600, 800), 'green tree')
+
+        agent.model.frame_object = found
+        result = await asyncio.wait_for(agent.run(), 20)
+        events = self.memory.context('SIM', 1000)['recent']
+        names = [e['event'] for e in events]
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(names.count('initial_search_scan_view'), 8)
+        self.assertLess(names.index('initial_search_scan_completed'), names.index('photo_saved'))
+        self.assertTrue(all(route['direct_m'] == 0 for route in robot.routes))
+
+    async def test_initial_scan_turn_failure_aborts_without_translating(self):
+        agent, robot = self.agent(
+            [{'skill': 'photograph_object', 'object': 'green tree'}], initial_scan=True
+        )
+        goal = robot.goal
+        agent.model.frame_object = AsyncMock(return_value=Detection(False))
+
+        async def fail_turn(*args, **kwargs):
+            if len(robot.routes) >= 1:
+                raise SkillError('turn drift detected')
+            return await goal(*args, **kwargs)
+
+        robot.goal = fail_turn
+        with patch.object(ExplorationMap, 'candidates', return_value=[]) as candidates:
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('turn drift', result['error'])
+        self.assertFalse(candidates.called)
+        self.assertTrue(all(route['direct_m'] == 0 for route in robot.routes))
+        self.assertFalse(robot.armed)
 
     async def test_search_generates_views_avoids_obstacle_and_returns_home(self):
         agent, robot = self.agent(
@@ -126,6 +230,40 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][1]['seconds'], 3)
         self.assertFalse(robot.airborne)
 
+    def test_level_reverse_closes_only_a_nearby_matching_pair(self):
+        agent, _ = self.agent([], replace(mission(), max_leg_m=1.5))
+        agent.skills.flight_owned = True
+        agent.skills.height_reference = {'source': 'vision'}
+        agent.last_state = {'backend': 'ego_planner'}
+        back = Step('move', offset=(-1., 0., 0.))
+        agent.steps = (Step('move', offset=(1., 0., 0.)), back)
+        agent._step_origins[0] = (0., 0.)
+        agent._step_waypoints[0] = Waypoint('move_1', (1., 0., .9))
+        current, relative = (1.011, -.011, .902), (.011, -.018, .9)
+        self.assertEqual(agent._reverse_destination(1, back, current, relative), (0., 0., .9))
+        for other in (replace(back, transit=True), replace(back, yaw_deg=30.),
+                      replace(back, offset=(-.95, 0., 0.))):
+            self.assertEqual(agent._reverse_destination(1, other, current, relative), relative)
+        self.assertEqual(agent._reverse_destination(1, back, (1.05, 0., .9), (.05, 0., .9)), (0., 0., .9))
+        self.assertEqual(agent._reverse_destination(1, back, (1.07, 0., .9), relative), relative)
+        self.assertEqual(agent._reverse_destination(1, back, current, (.07, 0., .9)), (.07, 0., .9))
+
+    def test_level_return_preserves_commanded_vision_height(self):
+        agent, _ = self.agent([], replace(mission(), takeoff_height=.90))
+        agent.skills.flight_owned = True
+        agent.skills.height_reference = {'source': 'vision'}
+        agent.steps = [Step('takeoff'), Step('wait'), Step('move', offset=(1., 0., 0.)),
+                       Step('move', offset=(-1., 0., 0.))]
+        self.assertEqual(agent._level_height(2, .90034), .90)
+        agent._step_waypoints[2] = Waypoint('move_3', (1., 0., .90))
+        self.assertEqual(agent._level_height(3, .9241), .90)
+        self.assertEqual(agent._level_height(3, .95), .90)
+        self.assertEqual(agent._level_height(3, .97), .97)
+        agent._step_waypoints[2] = Waypoint('move_3', (1., 0., 1.05))
+        self.assertEqual(agent._level_height(3, 1.07), 1.05)
+        agent.skills.height_reference = None
+        self.assertEqual(agent._level_height(3, 1.07), 1.07)
+
     async def test_relative_moves_do_not_accumulate_a_changing_px4_height_bias(self):
         agent, robot = self.agent(
             [
@@ -169,6 +307,42 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         for route, height in zip(robot.routes, (0.90, 0.75, 0.75, 0.75)):
             self.assertAlmostEqual(route['target'][2], height)
         self.assertFalse(robot.armed)
+
+    async def test_search_candidates_use_the_same_height_datum_as_corridor_validation(self):
+        agent, robot = self.agent(
+            [{'skill': 'find', 'object': 'water bottle'}, {'skill': 'return_home'}, {'skill': 'land'}]
+        )
+        read_state, command = robot.state, robot.command
+
+        def reference():
+            return dict(source='vision', ready=True, frame='world', epoch=1,
+                        ground_z_m=robot.home[2], height_m=robot.position[2] - robot.home[2])
+
+        async def biased_state():
+            state = await read_state()
+            return {**state, 'position': [*state['position'][:2], state['position'][2] + 0.20],
+                    'height_reference': reference()}
+
+        async def run_command(op, **params):
+            job = await command(op, **params)
+            if op == 'takeoff':
+                job['result']['height_reference'] = reference()
+            return job
+
+        robot.state, robot.command = biased_state, run_command
+        original = ExplorationMap.candidates
+        checked = []
+
+        def candidates(explorer, frame, state, local_map, *args, **kwargs):
+            checked.append(state['position'][2])
+            self.assertAlmostEqual(state['position'][2], robot.position[2])
+            return original(explorer, frame, state, local_map, *args, **kwargs)
+
+        with patch.object(ExplorationMap, 'candidates', candidates):
+            result = await asyncio.wait_for(agent.run(), 25)
+        self.assertTrue(checked, result)
+        self.assertEqual(result['cleanup'], 'grounded')
+        self.assertEqual(robot.metrics()['clearance_violations'], 0)
 
     async def test_relative_motion_rejects_missing_or_changed_height_reference(self):
         agent, _ = self.agent([])
@@ -592,6 +766,41 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await agent.skills.land()
 
+    async def test_transit_return_and_verified_corridor_keep_the_physical_height_datum(self):
+        spec = InstructionMission.parse({'instruction': 'Move forward and return'})
+        scene = RoomScene((-0.6, -1, 0), (1.5, 1, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent([], spec=spec, scene=scene)
+        await agent.skills.initialize()
+        await agent.skills.takeoff()
+        measured_state, submit = robot.state, robot.goal
+        reference = dict(source='vision', ready=True, frame='world', epoch=agent.skills.frame.epoch,
+                         ground_z_m=0.0)
+        agent.skills.height_reference = reference
+
+        async def biased_state():
+            state = await measured_state()
+            state['height_reference'] = dict(reference, height_m=state['position'][2])
+            state['position'] = [*state['position'][:2], state['position'][2] + 0.1]
+            return state
+
+        async def transit_goal(position, yaw, *, arrival_mode=None):
+            return await submit(position, yaw)
+
+        robot.state, robot.goal = biased_state, transit_goal
+        try:
+            agent.deadline = asyncio.get_running_loop().time() + 8
+            plan = agent.inbox.current
+            await agent._navigate_waypoint(plan, Waypoint('outbound', (0.65, 0, 0.95)), transit=True)
+            self.assertAlmostEqual(agent.last_state['position'][2], 1.05)
+            self.assertEqual(agent._return_route[-1], (0.65, 0.0, 0.95))
+            self.assertAlmostEqual(agent.skills._flown_corridors[-1][1][2], 0.95)
+            agent._record_frontier_passage(Waypoint('passed', (0.65, 0, 0.95)), agent.last_state)
+            self.assertAlmostEqual(agent._return_route[-1][2], 0.95)
+            result = await agent._return_home(plan)
+            self.assertEqual(result['status'], 'completed')
+        finally:
+            await agent.skills.land()
+
     async def test_continuous_transit_candidates_leave_tracking_margin_at_the_task_boundary(self):
         scene = RoomScene((-0.6, -1, 0), (3.4, 1, 1.4), (), None, map_radius_m=2.5)
         spec = InstructionMission.parse({
@@ -666,6 +875,91 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(poses[1][0], 0.4)
         events = self.memory.context('SIM', 100)['recent']
         self.assertNotIn('rear_view_requested', [event['event'] for event in events])
+
+    async def test_confirmed_target_with_no_approach_never_resumes_general_exploration(self):
+        agent, robot = self.agent([
+            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+            {'skill': 'return_home'}, {'skill': 'land'},
+        ])
+        agent.model.frame_object = AsyncMock(return_value=Detection(True, (420, 200, 580, 700)))
+        with patch.object(ExplorationMap, 'subject_view', return_value=None) as approach, \
+                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('lost target lock')) as views:
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(approach.call_count, 3)
+        views.assert_not_called()
+        self.assertEqual(result['results'][0]['reason'], 'confirmed_target_approach_unavailable')
+        self.assertTrue(result['results'][0]['target_confirmed'])
+        self.assertEqual(robot.position, robot.home)
+        self.assertFalse(robot.armed)
+
+    async def test_confirmed_target_retries_temporary_path_rejection_before_photograph(self):
+        scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent([
+            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+            {'skill': 'return_home'},
+        ], scene=scene)
+        async def detect(_target, observation, **kwargs):
+            box = (410, 225, 590, 635) if observation.pose[0] >= .55 else (460, 330, 540, 610)
+            return Detection(True, box)
+        agent.model.frame_object = detect
+        original = ExplorationMap.subject_view
+        attempts = 0
+        def temporary_rejection(exploration, *args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return None if attempts <= 2 else original(exploration, *args, **kwargs)
+        with patch.object(ExplorationMap, 'subject_view', temporary_rejection), \
+                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(len(result['captures']), 1)
+        self.assertEqual(robot.position, robot.home)
+
+    async def test_confirmed_target_navigation_rejections_do_not_fall_back_to_frontiers(self):
+        scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent([
+            {'skill': 'find', 'object': 'green tree', 'approach': True},
+            {'skill': 'return_home'}, {'skill': 'land'},
+        ], scene=scene)
+        agent.model.detect = AsyncMock(return_value=Detection(True, (420, 200, 580, 700)))
+        with patch.object(agent, '_navigate_view', AsyncMock(side_effect=UnconfirmedCorridor('fresh scan gap'))) as nav, \
+                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(nav.await_count, 3)
+        self.assertEqual(result['results'][0]['reason'], 'confirmed_target_approach_unavailable')
+        self.assertFalse(robot.armed)
+
+    async def test_confirmed_target_lost_after_motion_only_rechecks_in_place_then_returns(self):
+        scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
+        agent, robot = self.agent([
+            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+            {'skill': 'return_home'}, {'skill': 'land'},
+        ], scene=scene)
+        async def detect(_target, observation, **kwargs):
+            return Detection(observation.pose[0] < .2, (460, 330, 540, 610) if observation.pose[0] < .2 else None)
+        agent.model.frame_object = detect
+        with patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['results'][0]['reason'], 'confirmed_target_not_reacquired')
+        events = self.memory.context('SIM', 1000)['recent']
+        self.assertEqual(sum(e['event'] == 'approach_target_reacquire' for e in events), 2)
+        submitted = [e['data']['waypoint'] for e in events if e['event'] == 'waypoint_submitted']
+        self.assertTrue(all(p.startswith(('photo_approach_', 'target_recheck_', 'home_')) for p in submitted), submitted)
+        self.assertEqual(robot.position, robot.home)
+        self.assertFalse(robot.armed)
+
+    def test_subject_approach_reports_clearance_rejection_without_reducing_margin(self):
+        spec = replace(mission(), clearance_m=.70, require_observed_free=False)
+        frame = MissionFrame((0, 0, 0), 0, 0)
+        state = {'position': [0, 0, .95], 'odom_frame': 'world'}
+        local = {'status': 'ready', 'frame_id': 'world', 'occupied': [[.65, 0, .95]]}
+        checks = {}
+        view = ExplorationMap(spec).subject_view(frame, state, local, 0, retreat=False,
+                                                 waypoint_id='approach', height_m=.95, diagnostics=checks)
+        self.assertIsNone(view)
+        self.assertEqual(checks['clearance_m'], .70)
+        self.assertTrue(checks['candidates'])
+        self.assertTrue(all(c['reason'] == 'occupied_clearance' for c in checks['candidates']))
 
     async def test_yaw_only_turn_uses_current_pose_with_sdk_velocity_status(self):
         agent, robot = self.agent([{'skill': 'move', 'yaw_deg': 35}])
@@ -1520,6 +1814,7 @@ class ExplorationMemoryTests(unittest.TestCase):
         self.assertEqual(motion_arguments(phrases[0])['offset_m'], [0.25, 0.0, 0.0])
         self.assertEqual(motion_arguments('向右转30度')['yaw_deg'], -30)
         self.assertEqual(motion_arguments('向左移动20厘米')['offset_m'], [0.0, 0.2, 0.0])
+        self.assertEqual(motion_arguments('前进 0.5 米')['offset_m'], [0.5, 0.0, 0.0])
 
     def test_compact_takeoff_and_hold_preserve_both_actions(self):
         model = InternVL('unused')
@@ -1540,3 +1835,12 @@ class ExplorationMemoryTests(unittest.TestCase):
                 )
         self.assertEqual(instruction_clauses('不要起飞悬停3秒'), ['不要起飞悬停3秒'])
         self.assertEqual(action_choices('不要起飞悬停3秒'), '0')
+
+    def test_hold_before_forward_and_reverse(self):
+        model = InternVL('unused')
+        for text in ('起飞到0.9米的高度，悬停3秒，前进1米。后退1米，然后降落。',
+                     '起飞到0.9米，原地悬停3秒，前进1米，后退1米，然后降落。'):
+            steps = model._compile_instruction(text)['steps']
+            self.assertEqual([s['skill'] for s in steps], ['takeoff', 'wait', 'move', 'move', 'land'])
+            self.assertEqual(steps[1]['seconds'], 3)
+            self.assertEqual([s['offset_m'][0] for s in steps[2:4]], [1, -1])

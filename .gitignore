@@ -38,3 +38,6 @@ hf_cache/
 
 # ---- 本机凭据 ----
 .env
+
+# Local session records and flight diagnostics
+/docs/codex_sessions/

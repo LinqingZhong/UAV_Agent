@@ -38,7 +38,9 @@ OwlRobot ──► NativeControl ──► /mavros/set_mode(OFFBOARD) ──► 
 | `/mavros/setpoint_raw/local` | `mavros_msgs/PositionTarget` | 20 Hz。位置模式：`type_mask=IGNORE_YAW_RATE`；速度模式：忽略 P + 加速度，带 `velocity` |
 | `/mavros/set_mode` | `mavros_msgs/SetMode` | 起飞 `OFFBOARD`、降落 `AUTO.LAND`、拒绝后回 `POSCTL` |
 | `/mavros/cmd/arming` | `mavros_msgs/CommandBool` | 起飞解锁 |
-| `/captain/delta_pitch` | `std_msgs/Float32` | 云台 pitch **弧度增量**，开环（初始 20°，范围 [-20°, 90°]） |
+| `/gimbal_controller/control` | `gimbal_controller/angle` | Native / EGO 在支持绝对控制的机型上发送目标俯仰角（度） |
+| `/gimbal_controller/imu` | `sensor_msgs/Imu` | OWL 只发布绕 Y 轴的旋转。使用完整转角，能区分 68° 与 112° |
+| `/captain/delta_pitch` | `std_msgs/Float32` | Captain 或仅支持增量的旧机型使用开环弧度增量（初始 20°，范围 [-20°, 90°]） |
 
 坐标系：odom 在厂商 **world** 系，PX4 要 mavros **map** 系 = world 绕 z 转 +90°（`(x,y,z)→(-y,x,z)`，yaw `+3π/2`），与 mavros_controller 的 `world2Map` 一致。
 
@@ -228,7 +230,9 @@ owl.velocity(0.8, 0, 0, timeout_s=2); owl.velocity_status(); owl.stop_goal()   #
 - goal 坐标超过世界范围直接拒绝，不发。
 - `goto` 超时自动 STOP_TASK 悬停再报错；`land` 超时仍解锁 → 报错而不是静默。
 - goal 不带 yaw 时保持当前朝向（厂商任务会飞 goal 的朝向，单位四元数会把机头转到 0°）。
-- 云台是开环增量，没有回读；超范围直接拒绝。
+- 云台目标范围为 −20° 到 90°。Native / EGO 使用绝对控制时，`set_gimbal` 传入弧度，2 秒内最多发送 3 次，要求命令后的新鲜反馈与目标相差不超过 2°。SDK 尚未发过绝对指令时 `commanded_pitch` 为空。
+- 用 `/state` 中的 `gimbal.measured_pitch`（弧度）查看最后实测角，并同时检查 `feedback_fresh` 和 `fault`。反馈失效、超过指令范围及到位容差、指令超时未到位时，`gimbal_pitch` 为空。故障时带 `X-Agent-Run` 的云台取图会报错，普通预览保留原图。相机元数据中的云台状态在读取画面时采样。
+- 地面锁桨时若云台上电即垂下，先保存本次启动日志和原图。回零无响应时停止重复动作，记录厂商日志首个俯仰角、机身姿态及串口收发计数。参见 [OWL-01 云台排查记录](../../../docs/OWL01_GIMBAL_20261215.md)。
 
 ## 8. 明天真机联调清单（今天只做了本机测试）
 

@@ -65,14 +65,7 @@
       <div class="section-title"><h2 id="devices-heading">关联设备</h2></div>
       <div id="devices"></div>
       <p id="devices-empty" class="muted">打开会话后查看设备。</p>
-      <figure id="camera-panel" class="panel camera agent-camera" hidden>
-        <figcaption><span id="camera-label"></span><span class="muted">实时相机</span></figcaption>
-        <div class="camera-frame">
-          <img id="camera" alt="无人机实时相机" hidden>
-          <span id="camera-placeholder" class="camera-placeholder">等待相机画面</span>
-        </div>
-      </figure>
-      <section class="panel agent-operator" aria-labelledby="operator-heading">
+      <section class="panel agent-operator" id="manual-controls" aria-labelledby="operator-heading">
         <h3 id="operator-heading">人工控制</h3>
         <label for="operator-run">任务设备</label>
         <select id="operator-run" aria-label="人工控制的任务设备"></select>
@@ -81,7 +74,15 @@
           <button class="button stop" type="button" id="stop-run" disabled>中止任务</button>
           <button class="button" type="button" id="land-run" disabled>平稳降落</button>
         </div>
+        <p class="muted">任务期间请保持本页连接，机载心跳超时会请求自动降落。</p>
       </section>
+      <figure id="camera-panel" class="panel camera agent-camera" hidden>
+        <figcaption><span id="camera-label"></span><span class="muted">实时相机</span></figcaption>
+        <div class="camera-frame">
+          <img id="camera" alt="无人机实时相机" hidden>
+          <span id="camera-placeholder" class="camera-placeholder">等待相机画面</span>
+        </div>
+      </figure>
     </aside>
   </main>
 

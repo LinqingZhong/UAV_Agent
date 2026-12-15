@@ -123,8 +123,11 @@ class RobotClient:
         return np.ascontiguousarray(bgr[:, :, ::-1]), depth, meta
 
     # ------------------------------------------------------------------ commands
-    def operator(self, action: str) -> Dict[str, Any]:
-        return self._json('POST', '/operator', {'action': action})
+    def operator(self, action: str, *, sequence=None) -> Dict[str, Any]:
+        body = {'action': action}
+        if sequence is not None:
+            body['sequence'] = sequence
+        return self._json('POST', '/operator', body)
 
     def command(
         self, op: str, *, wait: float = 0.0, timeout_s: Optional[float] = None, **params

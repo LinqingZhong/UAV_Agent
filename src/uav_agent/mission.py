@@ -113,6 +113,7 @@ class InstructionMission:
     exploration_strategy: str = 'heuristic'
     takeoff_clearance_m: float | None = None
     continuous_transit: bool | None = None
+    initial_search_scan: bool = True
 
     @classmethod
     def parse(cls, raw: dict) -> InstructionMission:
@@ -126,6 +127,9 @@ class InstructionMission:
         continuous_transit = exploration.get('continuous_transit')
         if continuous_transit is not None and type(continuous_transit) is not bool:
             raise ValueError('exploration.continuous_transit must be a boolean')
+        initial_search_scan = exploration.get('initial_search_scan', True)
+        if type(initial_search_scan) is not bool:
+            raise ValueError('exploration.initial_search_scan must be a boolean')
         reserve_time = number(raw.get('return_time_reserve_s', 0), 'return_time_reserve_s')
         takeoff_clearance = raw.get('takeoff_clearance_m')
         if takeoff_clearance is not None:
@@ -175,6 +179,7 @@ class InstructionMission:
             strategy,
             takeoff_clearance,
             continuous_transit,
+            initial_search_scan,
         )
 
     @property
