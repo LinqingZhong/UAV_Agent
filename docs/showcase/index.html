@@ -105,7 +105,7 @@
 <div class="wrap" id="overview">
   <div class="kpis">
     <div class="kpi"><b>10/10</b><span>real agent 工具箱搜索（不限时）</span></div>
-    <div class="kpi"><b>7/7</b><span>real agent 两机围捕小车（120 s）</span></div>
+    <div class="kpi"><b>10/10 · 7/7</b><span>real agent 两机围捕：不限时 / 120 s</span></div>
     <div class="kpi"><b>10/10</b><span>突发障碍避障（无人机 + 地面模式），无碰撞</span></div>
     <div class="kpi"><b class="blue">4/10</b><span>real agent 工具箱搜索（180 s 限时）</span></div>
     <div class="kpi"><b class="orange">5/5</b><span>自研 agent 两机围捕（120 s）</span></div>
@@ -133,7 +133,7 @@
       <ul>
         <li>按它的机载 SDK 接口实现 AirSim 版 System 0，agent 侧代码与真机共用。</li>
         <li>云端视觉接入它的开放词表检测接口；新增 <code>map_area</code> 建图前置技能、家具巡视、近距复核。</li>
-        <li>新增两机围捕 team 技能（它的指令模式只支持单机）→ <b>7/7</b>。</li>
+        <li>新增两机围捕 team 技能（它的指令模式只支持单机）→ 120 s <b>7/7</b>，不限时 <b>10/10</b>（中位 62 s）。</li>
       </ul>
     </div>
     <div class="tl">
@@ -245,6 +245,7 @@
         <tr><th>任务 / 测试</th><th>结果</th><th>备注</th></tr>
         <tr><td>real agent · 工具箱搜索（不限时）</td><td class="num">10/10</td><td>97–584 s，中位 286 s</td></tr>
         <tr><td>real agent · 工具箱搜索（180 s）</td><td class="num">4/10</td><td>124–156 s</td></tr>
+        <tr><td>real agent · 两机围捕（不限时）</td><td class="num">10/10</td><td>57–98 s，中位 62 s</td></tr>
         <tr><td>real agent · 两机围捕（120 s）</td><td class="num">7/7</td><td>41–77 s</td></tr>
         <tr><td>突发障碍 · 搜索场景无人机</td><td class="num">5/5</td><td>航线前方突然放 0.6×0.6×2.2 m 方块</td></tr>
         <tr><td>突发障碍 · 围捕场景无人机</td><td class="num">3/3</td><td>0.4 m 机型</td></tr>

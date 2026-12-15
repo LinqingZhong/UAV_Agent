@@ -1,15 +1,16 @@
 # WRP 室内 agent → real_uav_agent 适配说明
 
-本分支：`wrp-indoor-adapt`（基于 LinqingZhong/UAV_Agent，仅本地与服务器 `/shared2/wrp_uav/real_uav_agent`，未推送）。
+本分支：`wrp-indoor-adapt`（基于 LinqingZhong/UAV_Agent，已推送；服务器副本 `/shared2/wrp_uav/real_uav_agent`）。
 结果目录：`/shared2/wrp_uav/results/real_agent/`。
 
 ## 1. 结论
 
 | 任务（AirSim，室内基准，real agent 跑） | 结果 |
 |---|---|
+| 小车围捕（2 机，不限时，上限 900 s） | **10/10**，用时 57–98 s，中位数 62 s |
 | 小车围捕（2 机，120 s） | **7/7**，用时 41–77 s |
-| 工具箱搜索（1 机，不限时，上限 900 s） | **4/10**，成功用时 203 / 234 / 303 / 410 s |
-| 工具箱搜索（1 机，180 s） | **3/36**（最近 10 批）；我们原版 agent 在同一任务是 10/15。原因见 §5 |
+| 工具箱搜索（1 机，不限时，上限 900 s） | **10/10**，用时 97–584 s，中位数 286 s（版本演进见 §7） |
+| 工具箱搜索（1 机，180 s） | **4/10**，用时 124–156 s；我们原版 agent 在同一任务是 10/15。原因见 §5 |
 
 | 你提的三点 | 状态 |
 |---|---|
@@ -74,20 +75,20 @@ real_uav_agent 的结构：System 0（机上 SDK，HTTP 接口）→ System 1（
 
 ## 5. 室内任务实测（real agent）
 
-**围捕 7/7**：云端从任务原文读出半径、夹角、高度、保持时间；两机起飞后原地转找 ArUco 标记，用同帧深度定位小车，
-共享一条轴分两侧占位，规划器绕障；编队到位后停取图像、按预测轨迹保持，避免拖慢仿真采样。
+**围捕 120 s 7/7，不限时 10/10**：云端从任务原文读出半径、夹角、高度、保持时间；两机起飞后原地转找 ArUco 标记，
+用同帧深度定位小车，共享一条轴分两侧占位，规划器绕障；编队到位后停取图像、按预测轨迹保持，避免拖慢仿真采样。
+不限时的 10 轮都在 98 s 内完成，其中 2 轮第一次保持没被评测认可，调整后重试成功。
 
-**搜索偏低**。最后一版已经能在远处识别并排除干扰物（5 轮都排除了桌下的 黄壳蓝柄），但在时限内找到真目标的次数很少。主要原因：
-1. 时间：它的 harness 每一步都要"到点、停稳、观察、判断"，加上云端每次 4–8 s，一个观察循环 10–15 s；180 s 里建图占 40–60 s，剩余只够 6–8 个循环。
-2. 云端在远处会把桌下 黄壳蓝柄 干扰物的提手看成黑色，agent 会先去追它；近距复核能挡住拍错，但时间已经花掉。
-3. 桌下的物体从 1.3 m 高度靠近时会被桌面挡住；我们原版 agent 有"低视角"检查，它的 harness 没有。
+**180 s 搜索 4/10**（不限时 10/10）。限时失败的几轮里，建图 + 家具巡视在 6 轮中有 4 轮占了 80–120 s，剩下的时间不够接近拍照。
+它的 harness 每一步都要"到点、停稳、观察、判断"，加上云端每次 4–5 s，一个观察循环约 10 s。
+可改进：限时任务按截止时间分配巡视预算、先看最近的家具；普查用精简输出；目标框够大时合并检测与复核。
 
 ## 6. 运行
 
 ```bash
 cd /shared2/wrp_uav/bench_1204
 export PYTHONPATH=$PWD:/shared2/wrp_uav/real_uav_agent/src:/shared2/wrp_uav/real_uav_agent/robot
-python -m uav_agent.airsim_run encircle --case indoor_encirclement --port 59241 --gpu 1 --rounds 3 --output OUT
+python -m uav_agent.airsim_run encircle --case indoor_encirclement[_unlimited] --port 59241 --gpu 1 --rounds 3 --output OUT
 python -m uav_agent.airsim_run mission  --case indoor_toolbox_search --port 59231 --gpu 0 \
        --cloud-vision-url http://127.0.0.1:18000/v1 --rounds 3 --output OUT
 python -m uav_agent.airsim_run nav-test --port 59231 --gpu 0 --obstacle [--ground 0.35] --output OUT
@@ -97,11 +98,17 @@ python -m uav_agent simulate --scene toolbox-a --map-limited --exploration-strat
 ```
 它原有的 148 个单元测试在改动后仍全部通过。
 
-## 7. 不限时搜索（case `indoor_toolbox_search_unlimited`，只把 deadline 改为 900 s）
+## 7. 不限时用例与搜索版本演进
 
-4/10 成功（203–410 s）。6 次失败：
-- 5 次到 800 s 左右仍未找到：建图后再也没有确认到真目标（它在东北角桌上，前沿探索从较远处看过去，目标太小，云端认不出）；
-  其中 1 次在 0.7 m 处近距复核把真目标误判成黑壳并拉黑（已修：目标几乎占满画面时不再拉黑）。
-- 1 次前沿探索判定"可达视点已用尽"（342 s）就结束了，同样没见到真目标。
-- 排查中修掉一处对齐问题：它的拍照步骤默认允许目标被画面边缘截断，基准要求目标完整入画；现在对拍照步骤要求完整轮廓（`--partial-outline` 可关）。
+不限时用例只在基准快照 `bench_1204` 里新增，主仓库未改：
+`indoor_toolbox_search_unlimited`、`indoor_encirclement_unlimited`（deadline 改为 900 s；围捕任务文本去掉"限时 120 秒"）。
 
+| 版本（每版 10 轮，不限时搜索） | 新增内容 | 成功 |
+|---|---|---|
+| 基础适配 | 云端检测 + 建图前置 + 近距复核 | 4/10 |
+| + 家具巡视 | 从 LiDAR 地图聚类出家具，逐个近看 | 7/10 |
+| + 拍照距离对齐、深度直飞 | 按相机深度 ≤ 1.6 m 取图；深度定位后一段直飞到拍照位 | 8/10 |
+| 当前版 | + 干扰物按位置排除、目标方位保留 20 s | **10/10** |
+
+排查中修掉的对齐问题：拍照步骤要求目标完整入画（`--partial-outline` 可关）；评测按机体中心计距离，相机在机体前 0.5 m；
+评测器在相机转动后的第一帧检测可能过期，拍照后多保持 3 帧。
