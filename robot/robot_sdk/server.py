@@ -447,6 +447,7 @@ def main() -> None:
     host = srv_cfg.get('host', '0.0.0.0')
     if cfg.get('kind') == 'unitree':
         from .unitree.gateway import run
+
         return run(cfg, host, port, token)
 
     robot = OwlRobot(

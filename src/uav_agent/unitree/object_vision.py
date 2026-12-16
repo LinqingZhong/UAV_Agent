@@ -2,7 +2,7 @@
 import math
 import re
 
-from ..models import InternVL, Detection
+from ..models import Detection, InternVL
 
 # Translate only complete noun phrases. An unknown modifier may distinguish two targets.
 NOUNS = {
@@ -81,7 +81,7 @@ def same_region(a, b):
     """Compare a fresh localization to the tracked region, independent of object size."""
     if not a or not b or len(a) != 4 or len(b) != 4:
         return False
-    w = max(0, min(a[2], b[2])-max(a[0], b[0]))
-    h = max(0, min(a[3], b[3])-max(a[1], b[1]))
-    union = sum((r-l)*(bottom-t) for l,t,r,bottom in (a,b))-w*h
-    return union > 0 and w*h/union >= .25
+    w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = sum((right - left) * (bottom - top) for left, top, right, bottom in (a, b)) - w * h
+    return union > 0 and w * h / union >= 0.25

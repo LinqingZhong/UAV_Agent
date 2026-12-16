@@ -29,7 +29,7 @@ class FleetError(RuntimeError):
 
 class SdkHttpError(FleetError):
     def __init__(self, status, message):
-        super().__init__(f"SDK {status} · {message}")
+        super().__init__(f'SDK {status} · {message}')
         self.status = status
 
 
@@ -94,9 +94,9 @@ def sdk_request(host, port, token, path, body=None, timeout=1.4):
             except (ValueError, AttributeError):
                 message = f'HTTP {response.status}'
             if isinstance(message, dict):
-                message = message.get("message", str(message))
+                message = message.get('message', str(message))
             raise SdkHttpError(response.status, message)
-        if mime in ("image/jpeg", "image/png"):
+        if mime in ('image/jpeg', 'image/png'):
             return payload
         if mime != 'application/json':
             raise FleetError('设备没有返回兼容的 SDK 数据')
@@ -1037,41 +1037,46 @@ class UnitreeLink(HttpLink):
     def __init__(self, spec):
         super().__init__(spec)
         self.host = LOOPBACK
-        self.capabilities = frozenset(("camera", "waypoint", "follow_waypoints", "map3d"))
-        self.axes = frozenset(("x", "y", "yaw"))
-        self.identity = spec["robot_id"]
+        self.capabilities = frozenset(('camera', 'waypoint', 'follow_waypoints', 'map3d'))
+        self.axes = frozenset(('x', 'y', 'yaw'))
+        self.identity = spec['robot_id']
 
     def open(self):
-        token_file = Path(__file__).resolve().parents[2] / self.spec["token_file"]
+        token_file = Path(__file__).resolve().parents[2] / self.spec['token_file']
         try:
-            self.token = token_file.read_text(encoding="utf-8").strip()
+            self.token = token_file.read_text(encoding='utf-8').strip()
         except OSError as exc:
-            raise FleetError("无法读取本机 Go2 SDK token 文件") from exc
+            raise FleetError('无法读取本机 Go2 SDK token 文件') from exc
         if not self.token:
-            raise FleetError("Go2 SDK token 为空")
-        self.request("/state")
+            raise FleetError('Go2 SDK token 为空')
+        self.request('/state')
 
     def request(self, path, body=None, *, timeout=1.4):
         data = super().request(path, body, timeout=timeout)
-        if path != "/state":
+        if path != '/state':
             return data
-        s = data["state"]
-        if s.get("kind") != "unitree" or s.get("robot_id") != self.identity:
-            raise FleetError("SSH 转发所连接的 Go2 身份与设备配置不符")
+        s = data['state']
+        if s.get('kind') != 'unitree' or s.get('robot_id') != self.identity:
+            raise FleetError('SSH 转发所连接的 Go2 身份与设备配置不符')
         if 'velocity' in s.get('capabilities', ()):
             self.capabilities |= {'velocity'}
         else:
             self.capabilities -= {'velocity'}
-        odom = s.get("odometry") or {}
-        localised = (odom.get("received_age_s", 99) < .5
-                     and finite_list(odom.get("position"), 3))
-        monitor = s.get("monitor") or {}
-        battery = monitor.get("battery") or {}
-        soc = battery.get("soc_pct") if battery.get("age_s", 99) < 2 else None
-        chassis = s.get("chassis") or {}
-        s.update(position=odom.get("position") if localised else None,
-                 localisation_ok=localised,
-                 battery_fraction=soc / 100 if soc is not None else None,
-                 motion_ready=bool(localised and s.get("action_available")
-                                   and chassis.get("ready") and chassis.get("lease_confirmed")))
+        odom = s.get('odometry') or {}
+        localised = odom.get('received_age_s', 99) < 0.5 and finite_list(odom.get('position'), 3)
+        monitor = s.get('monitor') or {}
+        battery = monitor.get('battery') or {}
+        soc = battery.get('soc_pct') if battery.get('age_s', 99) < 2 else None
+        chassis = s.get('chassis') or {}
+        s.update(
+            position=odom.get('position') if localised else None,
+            localisation_ok=localised,
+            battery_fraction=soc / 100 if soc is not None else None,
+            motion_ready=bool(
+                localised
+                and s.get('action_available')
+                and chassis.get('ready')
+                and chassis.get('lease_confirmed')
+            ),
+        )
         return data

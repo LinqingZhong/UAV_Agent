@@ -281,12 +281,18 @@ async def _run_mission(
         if raw.get('provider') == 'unitree':
             from .unitree.instruction_agent import Go2InstructionAgent
             from .unitree.robot import Go2Skills, UnitreeRobot
+
             skills_type, instruction_type = Go2Skills, Go2InstructionAgent
             if not instruction_mode and any(p.offset[2] or p.yaw_deg for p in device_mission.waypoints):
                 raise ValueError('Go2 named waypoints must use planar offsets and no requested yaw')
-            robot = UnitreeRobot(raw['host'], int(raw.get('port', 8810)), require_env(raw['token_env']),
-                                 robot_id=raw.get('robot_id', profile.id), execution=raw.get('execution', 'preview'),
-                                 min_battery=profile.min_battery)
+            robot = UnitreeRobot(
+                raw['host'],
+                int(raw.get('port', 8810)),
+                require_env(raw['token_env']),
+                robot_id=raw.get('robot_id', profile.id),
+                execution=raw.get('execution', 'preview'),
+                min_battery=profile.min_battery,
+            )
             skills = skills_type(robot, profile, device_mission)
         else:
             instruction_type = InstructionAgent
@@ -307,7 +313,11 @@ async def _run_mission(
                 if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 5 <= timeout <= 120:
                     raise ValueError('saved_maps.localization_timeout_s must be 5–120 seconds')
                 maps = MapSkills(
-                    robot, profile.id, directory, initial=settings.get('initial'), localization_timeout_s=timeout
+                    robot,
+                    profile.id,
+                    directory,
+                    initial=settings.get('initial'),
+                    localization_timeout_s=timeout,
                 )
                 if maps.initial is not None:
                     maps.validate_name(maps.initial, exists=True)
@@ -353,7 +363,8 @@ async def _run_mission(
         agent = next(iter(agents.values()))
         steps = await agent.compile()
         if agent.skills.profile.allowed_backends != {'unitree'} or any(
-                step.skill not in ('move', 'return_home', 'wait', 'status') for step in steps):
+            step.skill not in ('move', 'return_home', 'wait', 'status') for step in steps
+        ):
             await next(iter(models.values())).warm_up()
         visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
         if agent.open_detector and visual_targets:

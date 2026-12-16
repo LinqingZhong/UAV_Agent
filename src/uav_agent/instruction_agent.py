@@ -1289,9 +1289,7 @@ class InstructionAgent(EdgeAgent):
             trace=trace,
             subject_bearing_deg=bearing,
             retreat_from_subject=retreat,
-            map_guidance=self.skills.map_guidance(
-                self.last_state, self.exploration, self._search_height
-            ),
+            map_guidance=self.skills.map_guidance(self.last_state, self.exploration, self._search_height),
         )
 
     def _failed_search_action(self, plan, step):

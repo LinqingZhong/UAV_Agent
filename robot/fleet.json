@@ -3,17 +3,6 @@
   "agent_profiles": ["../examples/harness_owl01.json", "../examples/harness_search.json"],
   "devices": [
     {
-      "id": "go2_01",
-      "name": "Unitree Go2",
-      "kind": "dog",
-      "provider": "unitree",
-      "robot_id": "go2_01",
-      "map_pose": [0, 0, 0, 0],
-      "host": "127.0.0.1",
-      "sdk_port": 8810,
-      "token_file": ".venv/unitree.token"
-    },
-    {
       "id": "OWL-01",
       "name": "OWL mini3L",
       "kind": "drone",
@@ -32,6 +21,17 @@
       "ssh_host_key": "192.168.2.20",
       "ssid": "owl3_ap-2fb24e5695e37dc9",
       "auto_interface": true
+    },
+    {
+      "id": "go2_01",
+      "name": "Unitree Go2",
+      "kind": "dog",
+      "provider": "unitree",
+      "robot_id": "go2_01",
+      "map_pose": [0, 0, 0, 0],
+      "host": "127.0.0.1",
+      "sdk_port": 8810,
+      "token_file": ".venv/unitree.token"
     }
   ]
 }

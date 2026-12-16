@@ -158,7 +158,9 @@ async function heartbeat() {
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), 640);
   try {
-    await send("jog", active.ids, { axes: active.values, gesture: active.gesture, seq: sequence() }, { signal: timeout.signal });
+    const fields = { axes: active.values, seq: sequence() };
+    if (active.gesture !== undefined) fields.gesture = active.gesture;
+    await send("jog", active.ids, fields, { signal: timeout.signal });
   } catch (error) {
     if (movement === active) {
       clearInputs();
@@ -182,7 +184,8 @@ function move(scope, values) {
   if (movement) {
     movement.values = values;
   } else {
-    movement = { scope, values, ids, waiting: false, gesture: sequence() };
+    movement = { scope, values, ids, waiting: false };
+    if (targets.some(device => device.provider === "unitree")) movement.gesture = sequence();
     heartbeat();
   }
 }
@@ -250,9 +253,13 @@ function makeControls(scope) {
     const values = offset();
     if (!values.some(Boolean)) return;
     clearInputs();
-    perform("waypoint", members(scope).map(device => device.id), {
-      offset: values, go2_execution: execution.value, task_id: crypto.randomUUID()
-    });
+    const targets = members(scope);
+    const fields = { offset: values };
+    if (targets.some(device => device.provider === "unitree")) {
+      fields.go2_execution = execution.value;
+      fields.task_id = crypto.randomUUID();
+    }
+    perform("waypoint", targets.map(device => device.id), fields);
   });
   return { root, refresh, offset };
 }
@@ -868,8 +875,13 @@ async function pollMaps() {
   }
 }
 
+// Go2 has a route editor with its own preview and execution controls.
+function offsetPanelMembers() {
+  return members("group").filter(device => device.provider !== "unitree");
+}
+
 function render() {
-  $("#group-individual-waypoints").disabled = members("group").length < 2;
+  $("#group-individual-waypoints").disabled = offsetPanelMembers().length < 2;
   const linked = devices.filter(device => device.linked);
   const controlled = devices.filter(device => device.enabled && device.online && !device.agent_busy);
   const individuals = devices.filter(device => device.online && !device.agent_busy && (device.enabled || (device.provider === "unitree" && device.linked)));
@@ -1518,7 +1530,11 @@ async function poll() {
     if (result.agent?.simulation) {
       for (const d of devices) if (d.id === result.agent.device) d.simTask = result.agent;
     }
-    if (movement && movement.ids.some(id => !canMove(members(id), "velocity"))) clearInputs();
+    if (movement && movement.ids.some(id => {
+      const device = getDevice(id);
+      return device?.provider === "unitree" ? !canMove(members(id), "velocity")
+        : !device?.enabled || !device.motion_ready;
+    })) clearInputs();
     render();
     renderTask(result.agent);
   } catch (error) {
@@ -1657,7 +1673,7 @@ poll();
 
 // Send the independently configured panels in one validated batch.
 $("#group-individual-waypoints").addEventListener("click", async () => {
-  const commands = members("group").map(device => ({
+  const commands = offsetPanelMembers().map(device => ({
     action: "waypoint", ids: [device.id], offset: individualCards.get(device.id)?.controls.offset(),
   })).filter(command => command.offset?.some(Boolean));
   if (!commands.length || commands.some(command => pending.has(command.ids[0]))) return;

@@ -146,17 +146,21 @@ class Device:
             self.state = state
             self.backend_pending = False
             if self.provider == 'unitree' and state.get('active_job'):
-                self.job = self.state["active_job"]
-            elif self.job and self.job.get("status") == "running":
+                self.job = self.state['active_job']
+            elif self.job and self.job.get('status') == 'running':
                 try:
-                    self.job = self.link.request(f"/jobs/{self.job['id']}", timeout=0.65)
+                    self.job = self.link.request(f'/jobs/{self.job["id"]}', timeout=0.65)
                 except SdkHttpError as exc:
                     if self.provider != 'unitree' or exc.status != 404:
                         raise
-                    self.job = dict(self.job, status="error", phase="unknown",
-                                    error={"message": "机载 SDK 已无此任务记录，结果未知"})
-                if self.job.get("status") == "error":
-                    self.note = self.job.get("error", {}).get("message", "动作失败")
+                    self.job = dict(
+                        self.job,
+                        status='error',
+                        phase='unknown',
+                        error={'message': '机载 SDK 已无此任务记录，结果未知'},
+                    )
+                if self.job.get('status') == 'error':
+                    self.note = self.job.get('error', {}).get('message', '动作失败')
             self.poll_error = ''
         except (FleetError, KeyError, TypeError) as exc:
             self.state = None
@@ -236,7 +240,9 @@ class Device:
             return
         try:
             self.link.open()
-            self.sdk = self.provider in ("http", "unitree") or (self.provider == "owl" and self.link.is_running())
+            self.sdk = self.provider in ('http', 'unitree') or (
+                self.provider == 'owl' and self.link.is_running()
+            )
         except Exception:
             self.link.close()
             raise
@@ -356,14 +362,18 @@ class Device:
         norm = max(1.0, math.hypot(forward, left))
         self.jogging = True
         body = {
-            "vx": 0.30 * forward / norm, "vy": 0.30 * left / norm, "vz": 0.22 * up,
-            "yaw_rate": math.radians(30) * yaw, "frame": "body", "timeout_s": JOG_TIMEOUT,
+            'vx': 0.30 * forward / norm,
+            'vy': 0.30 * left / norm,
+            'vz': 0.22 * up,
+            'yaw_rate': math.radians(30) * yaw,
+            'frame': 'body',
+            'timeout_s': JOG_TIMEOUT,
         }
-        if self.provider == "unitree":
+        if self.provider == 'unitree':
             if type(gesture) is not int or not 0 <= gesture <= seq:
-                raise FleetError("请重新按键以开始 Go2 速度控制")
-            body["gesture"], body["seq"] = gesture, seq
-        self.link.request("/velocity", body, timeout=0.5)
+                raise FleetError('请重新按键以开始 Go2 速度控制')
+            body['gesture'], body['seq'] = gesture, seq
+        self.link.request('/velocity', body, timeout=0.5)
 
     def release(self, seq):
         if seq <= self.last_seq:
@@ -371,7 +381,9 @@ class Device:
         self.last_seq = seq
         if self.sdk and self.jogging:
             try:
-                self.link.request("/goal/stop", {"seq": seq} if self.provider == "unitree" else {}, timeout=0.6)
+                self.link.request(
+                    '/goal/stop', {'seq': seq} if self.provider == 'unitree' else {}, timeout=0.6
+                )
             finally:
                 self.jogging = False
 
@@ -455,8 +467,12 @@ class Go2Device(Device):
         with self.lock:
             result = super().view()
             state = self.state or {}
-            result.update(job=self.job, chassis=state.get("chassis"), monitor=state.get("monitor"),
-                          action_available=bool(state.get("action_available")))
+            result.update(
+                job=self.job,
+                chassis=state.get('chassis'),
+                monitor=state.get('monitor'),
+                action_available=bool(state.get('action_available')),
+            )
             return result
 
     def check_route(self, params):
@@ -464,30 +480,30 @@ class Go2Device(Device):
             raise FleetError('Agent 任务占用设备')
         self._poll(force=True)
         state = self.state or {}
-        if not self.enabled or not state.get("localisation_ok") or not state.get("action_available"):
-            raise FleetError("请确认 Go2 定位和航点执行器在线并解锁控制")
-        if params["execution"] == "live" and not self.link.can_move(state):
-            raise FleetError((state.get("chassis") or {}).get("reason") or "Go2 底盘或 Sport 租约未就绪")
-        active = state.get("active_job")
-        if active and active.get("params", {}).get("task_id") != params["task_id"]:
-            raise FleetError("Go2 已有活动航点任务")
+        if not self.enabled or not state.get('localisation_ok') or not state.get('action_available'):
+            raise FleetError('请确认 Go2 定位和航点执行器在线并解锁控制')
+        if params['execution'] == 'live' and not self.link.can_move(state):
+            raise FleetError((state.get('chassis') or {}).get('reason') or 'Go2 底盘或 Sport 租约未就绪')
+        active = state.get('active_job')
+        if active and active.get('params', {}).get('task_id') != params['task_id']:
+            raise FleetError('Go2 已有活动航点任务')
 
     def cancel_active(self):
         if not self.sdk:
-            raise FleetError("Go2 SDK 未连接")
-        state = self.link.request("/state")["state"]
-        if self.jogging or (state.get("chassis") or {}).get("manual_active"):
+            raise FleetError('Go2 SDK 未连接')
+        state = self.link.request('/state')['state']
+        if self.jogging or (state.get('chassis') or {}).get('manual_active'):
             self.last_seq = max(self.last_seq + 1, time.time_ns() // 1000)
-            self.link.request("/goal/stop", {"seq": self.last_seq})
+            self.link.request('/goal/stop', {'seq': self.last_seq})
             self.jogging = False
-        active = state.get("active_job")
+        active = state.get('active_job')
         if active:
-            self.job = self.link.request("/jobs/" + active["id"] + "/cancel", {})
+            self.job = self.link.request('/jobs/' + active['id'] + '/cancel', {})
 
     def control(self, on):
         if on:
             self._poll(force=True)
-            if self.linked and self.sdk and (self.state or {}).get("chassis", {}).get("manual_ready"):
+            if self.linked and self.sdk and (self.state or {}).get('chassis', {}).get('manual_ready'):
                 self.enabled = True
                 return
             return super().control(True)
@@ -495,36 +511,48 @@ class Go2Device(Device):
         self.enabled = False
 
     def check_motion(self, action):
-        if self.agent_run or action != "jog":
+        if self.agent_run or action != 'jog':
             return super().check_motion(action)
         self._poll()
-        if (not self.enabled or not self.linked or not self.sdk or "velocity" not in self.link.capabilities
-                or not ((self.state or {}).get("chassis") or {}).get("manual_ready")):
-            raise FleetError("Go2 手动速度控制未就绪")
-        if self.job and self.job.get("status") == "running":
-            raise FleetError("请先结束当前航点任务")
+        if (
+            not self.enabled
+            or not self.linked
+            or not self.sdk
+            or 'velocity' not in self.link.capabilities
+            or not ((self.state or {}).get('chassis') or {}).get('manual_ready')
+        ):
+            raise FleetError('Go2 手动速度控制未就绪')
+        if self.job and self.job.get('status') == 'running':
+            raise FleetError('请先结束当前航点任务')
 
     def act(self, action, params):
-        if action == "go2_route":
+        if action == 'go2_route':
             self.check_route(params)
-            self.job = self.link.request("/command", {"op": "follow_waypoints", "params": params})
-        elif action == "hover":
+            self.job = self.link.request('/command', {'op': 'follow_waypoints', 'params': params})
+        elif action == 'hover':
             self.cancel_active()
         else:
             super().act(action, params)
 
 
 def route_for_action(action, data, targets, params):
-    if action == "go2_route" and (len(targets) != 1 or not isinstance(targets[0], Go2Device)):
-        raise FleetError("路线需要指定一台 Go2")
-    route = data.get("route") if action == "go2_route" else {
-        "frame": "base_link", "points": [data["offset"]], "task_id": data.get("task_id"),
-        "execution": data.get("go2_execution", "preview")}
-    if not isinstance(route, dict) or not route.get("task_id"):
-        raise FleetError("Go2 航点需要任务标识")
+    if action == 'go2_route' and (len(targets) != 1 or not isinstance(targets[0], Go2Device)):
+        raise FleetError('路线需要指定一台 Go2')
+    route = (
+        data.get('route')
+        if action == 'go2_route'
+        else {
+            'frame': 'base_link',
+            'points': [data['offset']],
+            'task_id': data.get('task_id'),
+            'execution': data.get('go2_execution', 'preview'),
+        }
+    )
+    if not isinstance(route, dict) or not route.get('task_id'):
+        raise FleetError('Go2 航点需要任务标识')
     go2_params = route_params(route)
-    if action == "waypoint" and params["dz"]:
-        raise FleetError("Go2 群体航点仅支持平面位移")
+    if action == 'waypoint' and params['dz']:
+        raise FleetError('Go2 群体航点仅支持平面位移')
     return go2_params
 
 
@@ -607,7 +635,7 @@ class Fleet:
                 axes = data.get('axes')
                 if not finite_list(axes, 4) or not any(axes) or any(abs(v) > 1 for v in axes):
                     raise FleetError('移动轴需要四个 -1 到 1 的非零合成输入')
-                params = (seq, axes, data.get('gesture'))
+                params = (seq, axes)
         elif action == 'takeoff':
             params = {'height_m': number(data.get('height', 1.0), 0.5, 2.5, '起飞高度')}
         elif action == 'waypoint':
@@ -621,15 +649,25 @@ class Fleet:
         else:
             params = {}
 
+        return action, ids, params
+
+    def _device_commands(self, data):
+        action, ids, params = self._parse_action(data)
         targets = [self.devices[i] for i in ids]
         route = None
         if action == 'go2_route' or (action == 'waypoint' and any(isinstance(d, Go2Device) for d in targets)):
             route = route_for_action(action, data, targets, params)
-        return [
-            (device, 'go2_route', route) if route is not None and isinstance(device, Go2Device)
-            else (device, action, params)
-            for device in targets
-        ]
+        commands = []
+        for device in targets:
+            if isinstance(device, Go2Device):
+                if route is not None:
+                    commands.append((device, 'go2_route', route))
+                    continue
+                if action == 'jog':
+                    commands.append((device, action, (*params, data.get('gesture'))))
+                    continue
+            commands.append((device, action, params))
+        return commands
 
     def batch(self, data):
         # The legacy envelope broadcasts one command. The commands envelope allows
@@ -643,14 +681,14 @@ class Fleet:
             for command in data['commands']:
                 if not isinstance(command, dict):
                     raise FleetError('每个动作必须为 JSON 对象')
-                members = self._parse_action(command)
+                members = self._device_commands(command)
                 if len(members) != 1 or members[0][1] in LIFECYCLE or members[0][1] == 'set_backend':
                     raise FleetError('差异化批量动作只接受单台设备的运动指令')
                 parsed.extend(members)
             if len({device.id for device, _, _ in parsed}) != len(parsed):
                 raise FleetError('批量动作不能重复设备')
         else:
-            parsed = self._parse_action(data)
+            parsed = self._device_commands(data)
         if len(parsed) > 1:
             for device, action, params in parsed:
                 if action not in ('jog', 'waypoint', 'go2_route', 'takeoff'):
@@ -782,11 +820,11 @@ class Handler(BaseHTTPRequestHandler):
                 method, path, parse_qs(url.query), fleet.survey
             ):
                 return
-            if method == "GET" and path.startswith("/api/projection-preview/"):
-                device = fleet.devices.get(path.rsplit("/", 1)[-1])
+            if method == 'GET' and path.startswith('/api/projection-preview/'):
+                device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device and device.sdk and isinstance(device.link, UnitreeLink):
-                    return self.send(device.link.request("/projection-preview", timeout=2.5))
-                raise FleetError("需要在线的 Go2 网关")
+                    return self.send(device.link.request('/projection-preview', timeout=2.5))
+                raise FleetError('需要在线的 Go2 网关')
             if method == 'GET' and path.startswith('/api/camera/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:
