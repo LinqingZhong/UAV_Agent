@@ -1,10 +1,9 @@
-"""Go2 monitor. Only --live-input enables local preview and submission."""
+"""Go2 monitor with optional desktop or onboard task submission."""
 import argparse
 from functools import lru_cache
 import json
-from http.server import ThreadingHTTPServer
 from pathlib import Path
-from robot_sdk.fleet import Handler, LOOPBACK
+from robot_sdk.fleet import ConsoleServer
 from .watch_link import WatchFleet, WatchLink
 
 ROOT = Path('outputs/tree-check')
@@ -41,27 +40,49 @@ class Watch:
         return state
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8774)
     parser.add_argument('--far-ssh', help='Optional read-only FAR layers from user@host')
-    parser.add_argument('--live-input', action='store_true')
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--live-input', action='store_true', help='Laptop inference via the Go2 SSH tunnel')
+    mode.add_argument('--jetson', type=Path, metavar='JOINT_DIR', help='Go2 inference with TensorRT + llama.cpp')
+    mode.add_argument('--onboard-model', type=Path, help='Go2 inference with a Transformers checkpoint')
+    parser.add_argument('--token-file', type=Path, default=Path.home()/'uav_agent/unitree.token')
+    args = parser.parse_args(argv)
+    if (args.onboard_model or args.jetson) and args.far_ssh:
+        parser.error('onboard inference reads FAR locally and cannot use --far-ssh')
+    if args.live_input and not args.far_ssh:
+        parser.error('--live-input requires --far-ssh for the dedicated Agent channel')
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     agent = Watch()
-    if args.live_input:
-        if not args.far_ssh:
-            parser.error('--live-input requires --far-ssh for the dedicated Agent channel')
+    onboard = args.onboard_model or args.jetson
+    if onboard:
+        from .onboard import OnboardTasks
+        ROOT.mkdir(parents=True, exist_ok=True)
+        model = None
+        if args.jetson:
+            from .jetson import load_jetson
+            model = load_jetson(args.jetson, ROOT)
+        agent = OnboardTasks(agent, ROOT, onboard, args.token_file, model=model)
+    elif args.live_input:
         from .live_tasks import LiveModel, LiveTasks, MODEL_PATH
         agent = LiveTasks(agent, ROOT, args.far_ssh, LiveModel(MODEL_PATH))
     spec = next(s for s in json.loads(Path('robot/fleet.json').read_text(encoding='utf-8'))['devices']
                 if s['id'] == 'go2_01' and s['provider'] == 'unitree' and s['sdk_port'] == 8810)
+    if onboard:
+        spec['token_file'] = str(args.token_file.resolve())
     fleet = WatchFleet([spec])
     fleet.devices[spec["id"]].link = WatchLink(spec)
     try:
         fleet.devices[spec['id']].connect(True)
-        with ThreadingHTTPServer((LOOPBACK, args.port), Handler) as server:
-            server.fleet, server.agent, server.agent_only = fleet, agent, True
-            if args.far_ssh:
+        with ConsoleServer(args.port, fleet, None, {}, agent=agent) as server:
+            server.agent_only = True
+            if args.far_ssh or onboard:
                 from .far_monitor import FarMonitor
                 server.far = FarMonitor(args.far_ssh, fleet.devices[spec['id']].link, ROOT)
             server.serve_forever()

@@ -61,9 +61,12 @@ def consistent_answer(label, result):
 
 
 class Go2Vision(InternVL):
-    def _detect(self, target, observation, suggested_box=None):
+    # Go2 verifies crops and uses its own cross-frame and foliage checks.
+    _check_detection_color = False
+
+    def _detect(self, target, observation, suggested_box=None, *, on_direction=None):
         label = visual_description(target)
-        result = super()._detect(label, observation, suggested_box)
+        result = super()._detect(label, observation, suggested_box, on_direction=on_direction)
         return consistent_answer(label, result)
 
 

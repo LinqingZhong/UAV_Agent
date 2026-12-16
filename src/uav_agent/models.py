@@ -9,6 +9,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 
 from .robot import Observation
@@ -89,7 +90,8 @@ class InternVL:
     async def warm_up(self) -> None:
         await asyncio.to_thread(self._warm_up)
 
-    def _generate(self, text: str, tokens: int, image=None, choices: str = '') -> str:
+    def _generate(self, text: str, tokens: int, image=None, choices: str = '', *,
+                  image_options=None, prepare_inputs=None) -> str:
         if self.model is None:
             self._load()
         content = [{'type': 'text', 'text': text}]
@@ -99,6 +101,8 @@ class InternVL:
             [{'role': 'user', 'content': content}], tokenize=False, add_generation_prompt=True
         )
         args = {'images': [image]} if image is not None else {}
+        if image_options:
+            args.update(image_options)
         inputs = self.processor(text=[prompt], return_tensors='pt', **args).to(self.device, self.dtype)
         generation = {}
         if choices:
@@ -107,6 +111,8 @@ class InternVL:
                 raise RuntimeError('instruction selector requires single-token choice labels')
             generation['prefix_allowed_tokens_fn'] = lambda _batch, _input: [value[0] for value in ids]
         with self.torch.inference_mode():
+            if prepare_inputs is not None:
+                inputs = prepare_inputs(inputs)
             output = self.model.generate(
                 **inputs,
                 do_sample=False,
@@ -159,9 +165,31 @@ class InternVL:
             return 'required color unverified: ' + observed[:80]
         return None
 
-    def _detect(
-        self, target: str, observation: Observation, suggested_box: tuple[int, int, int, int] | None = None
-    ) -> Detection:
+    def _frame_questions(self, image):
+        return partial(self._generate, image=image)
+
+    _crop_image_options = None
+    _check_detection_color = True
+
+    def _screen_frame(self, ask, target, on_direction=None):
+        visible = ask(f'Is the object "{target}" clearly visible in this image? '
+                      'Answer Yes or No. If unsure answer No.', 8)
+        return bool(YES.match(visible)), visible
+
+    def _locate_for_detection(self, target, image, on_direction=None):
+        ask = self._frame_questions(image)
+        present, visible = self._screen_frame(ask, target, on_direction)
+        if not present:
+            return Detection(False, detail=visible[:120])
+        grounded = ask('Please provide the bounding box coordinate of the region '
+                       f'this sentence describes: <ref>{target}</ref>', 32)
+        match = BOX.search(grounded)
+        if not match:
+            return Detection(False, detail='no valid grounding box: ' + grounded[:80], uncertain=True)
+        return tuple(map(int, match.groups()))
+
+    def _detect(self, target: str, observation: Observation,
+                suggested_box: tuple[int, int, int, int] | None = None, *, on_direction=None) -> Detection:
         from PIL import Image
 
         with Image.open(io.BytesIO(observation.jpeg)) as source:
@@ -169,24 +197,10 @@ class InternVL:
         image.thumbnail((960, 720))
         with self._lock:
             if suggested_box is None:
-                visible = self._generate(
-                    f'Is the object "{target}" clearly visible in this image? '
-                    'Answer Yes or No. If unsure answer No.',
-                    8,
-                    image,
-                )
-                if not YES.match(visible):
-                    return Detection(False, detail=visible[:120])
-                grounded = self._generate(
-                    'Please provide the bounding box coordinate of the region '
-                    f'this sentence describes: <ref>{target}</ref>',
-                    32,
-                    image,
-                )
-                match = BOX.search(grounded)
-                if not match:
-                    return Detection(False, detail='no valid grounding box: ' + grounded[:80], uncertain=True)
-                suggested_box = tuple(map(int, match.groups()))
+                located = self._locate_for_detection(target, image, on_direction)
+                if isinstance(located, Detection):
+                    return located
+                suggested_box = located
             x1, y1, x2, y2 = suggested_box
             if not (0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000 and (x2 - x1) * (y2 - y1) <= 600_000):
                 return Detection(False, detail='grounding box outside accepted range', uncertain=True)
@@ -202,10 +216,11 @@ class InternVL:
             if min(crop.size) < 224:
                 crop.thumbnail((512, 512))
                 crop = crop.resize((max(224, crop.width), max(224, crop.height)))
+            options = {'image_options': self._crop_image_options} if self._crop_image_options else {}
             check = self._generate(
-                f'Does this crop actually show "{target}"? Answer Yes or No. If uncertain answer No.', 8, crop
+                f'Does this crop actually show "{target}"? Answer Yes or No. If uncertain answer No.', 8, crop, **options
             )
-            if YES.match(check) and (issue := self._color_issue(target, image, suggested_box)):
+            if self._check_detection_color and YES.match(check) and (issue := self._color_issue(target, image, suggested_box)):
                 return Detection(False, suggested_box, issue, uncertain=True)
         accepted = bool(YES.match(check))
         return Detection(accepted, (x1, y1, x2, y2), check[:120], uncertain=not accepted)
