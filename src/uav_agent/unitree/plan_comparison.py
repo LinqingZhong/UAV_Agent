@@ -1,4 +1,5 @@
 """Read-only whole-instruction comparison. Never dispatch these proposals."""
+
 import json
 import math
 import re
@@ -43,12 +44,12 @@ def propose(model, instruction):
             elif re.fullmatch(r'移动:[前后左右]:\d+(?:\.\d+)?', a):
                 _, direction, meters = a.split(':')
                 d = float(meters)
-                if not math.isfinite(d) or not .1 <= d <= 2:
+                if not math.isfinite(d) or not 0.1 <= d <= 2:
                     raise ValueError
-                delta.extend({'前':[d,0],'后':[-d,0],'左':[0,d],'右':[0,-d]}[direction])
+                delta.extend({'前': [d, 0], '后': [-d, 0], '左': [0, d], '右': [0, -d]}[direction])
                 codes.append('M')
             else:
-                codes.append({'靠近':'A','返回':'R','观察':'I','状态':'S'}[a])
-        return [''.join(codes) or 'X',target,*delta],raw
+                codes.append({'靠近': 'A', '返回': 'R', '观察': 'I', '状态': 'S'}[a])
+        return [''.join(codes) or 'X', target, *delta], raw
     except (ValueError, KeyError, TypeError):
-        return ['invalid',''],raw
+        return ['invalid', ''], raw

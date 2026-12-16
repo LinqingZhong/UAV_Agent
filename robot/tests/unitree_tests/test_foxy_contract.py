@@ -1,4 +1,5 @@
 """Run directly on Go2 with Foxy sourced. The fixture uses a separate loopback ROS domain."""
+
 import os
 import sys
 import threading
@@ -33,8 +34,18 @@ class WaypointContract(unittest.TestCase):
 
         def execute(handle):
             poses = handle.request.poses
-            received.append([(p.header.frame_id, p.pose.position.x, p.pose.position.y,
-                              p.pose.position.z, p.pose.orientation.w) for p in poses])
+            received.append(
+                [
+                    (
+                        p.header.frame_id,
+                        p.pose.position.x,
+                        p.pose.position.y,
+                        p.pose.position.z,
+                        p.pose.orientation.w,
+                    )
+                    for p in poses
+                ]
+            )
             result = FollowWaypoints.Result()
             for i in range(len(poses)):
                 feedback = FollowWaypoints.Feedback()
@@ -46,15 +57,20 @@ class WaypointContract(unittest.TestCase):
                     handle.canceled()
                     result.missed_waypoints = [0]
                     return result
-                time.sleep(.02)
+                time.sleep(0.02)
             handle.succeed()
             return result
 
         backend = WaypointAction(node, '/sdk_contract', '/sdk_contract/odom')
-        action = ActionServer(node, FollowWaypoints, backend.name, execute_callback=execute,
-                              callback_group=ReentrantCallbackGroup(),
-                              goal_callback=lambda _: GoalResponse.REJECT if reject.is_set() else GoalResponse.ACCEPT,
-                              cancel_callback=lambda _: CancelResponse.ACCEPT)
+        action = ActionServer(
+            node,
+            FollowWaypoints,
+            backend.name,
+            execute_callback=execute,
+            callback_group=ReentrantCallbackGroup(),
+            goal_callback=lambda _: GoalResponse.REJECT if reject.is_set() else GoalResponse.ACCEPT,
+            cancel_callback=lambda _: CancelResponse.ACCEPT,
+        )
         executor = MultiThreadedExecutor(num_threads=4)
         executor.add_node(node)
         spin = threading.Thread(target=executor.spin, daemon=True)
@@ -70,25 +86,31 @@ class WaypointContract(unittest.TestCase):
                 client.follow_waypoints([[1, 2]], frame='map')
             self.assertEqual(bad.exception.status, 400)
             job = client.follow_waypoints([[1, 2], [-3, 4]], frame='base_link', task_id='route-A', wait=5)
-            self.assertEqual((job['status'], job['phase'], job['result']['missed_waypoints']), ('done', 'succeeded', []))
+            self.assertEqual(
+                (job['status'], job['phase'], job['result']['missed_waypoints']), ('done', 'succeeded', [])
+            )
             self.assertEqual(len(job['goal_id']), 32)
             same = client.follow_waypoints([[1, 2], [-3, 4]], frame='base_link', task_id='route-A')
             self.assertEqual(same['id'], job['id'])
-            self.assertEqual(received, [[('base_link', 1., 2., 0., 1.), ('base_link', -3., 4., 0., 1.)]])
+            self.assertEqual(
+                received, [[('base_link', 1.0, 2.0, 0.0, 1.0), ('base_link', -3.0, 4.0, 0.0, 1.0)]]
+            )
             hold.set()
-            job = client.follow_waypoints([[.1, .2, .3]], frame='map')
+            job = client.follow_waypoints([[0.1, 0.2, 0.3]], frame='map')
             deadline = time.monotonic() + 3
             while client.wait_job(job['id'], 0)['current_waypoint'] != 0:
                 self.assertLess(time.monotonic(), deadline)
-                time.sleep(.05)
+                time.sleep(0.05)
             with self.assertRaises(RobotClientError) as busy:
                 client.follow_waypoints([[0, 0]], frame='base_link')
             self.assertEqual(busy.exception.status, 409)
             self.assertTrue(client.cancel_job(job['id'])['cancel_requested'])
             end = client.wait_job(job['id'], 5)
-            self.assertEqual((end['phase'], end['result']['ros_status'], end['result']['missed_waypoints']),
-                             ('canceled', 5, [0]))
-            self.assertEqual(received[-1], [('map', .1, .2, .3, 1.)])
+            self.assertEqual(
+                (end['phase'], end['result']['ros_status'], end['result']['missed_waypoints']),
+                ('canceled', 5, [0]),
+            )
+            self.assertEqual(received[-1], [('map', 0.1, 0.2, 0.3, 1.0)])
             hold.clear()
             reject.set()
             job = client.follow_waypoints([[0, 0]], frame='base_link')

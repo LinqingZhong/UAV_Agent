@@ -1,6 +1,7 @@
 """Bounded viewpoint changes for a stationary Go2 tree search."""
-from dataclasses import dataclass
+
 import math
+from dataclasses import dataclass
 
 from ..robot import SkillError
 from .open_search import DISPATCH_MARGIN_M, OCCUPIED_RADIUS_M
@@ -11,10 +12,10 @@ CENTER_RAD = math.radians(9)
 def camera_error(box):
     # Invert the horizontal radial model used by stationary_fix. Left is +yaw.
     left, _, right, _ = box
-    a = (965 - .96 * (left + right)) / 1100
+    a = (965 - 0.96 * (left + right)) / 1100
     slope = a
     for _ in range(4):
-        slope = a / (1 - .12 * slope**2 + .025 * slope**4)
+        slope = a / (1 - 0.12 * slope**2 + 0.025 * slope**4)
     return math.atan(slope)
 
 
@@ -31,16 +32,19 @@ class ViewChange:
 def observation_step(scan, change, max_leg):
     """Match the waypoint occupancy test. FAR and localPlanner choose the path."""
     pos = change.state['position']
-    if (scan.get('status') != 'ready' or scan.get('frame_id') != 'odom'
-            or scan.get('epoch') != change.epoch
-            or math.dist(scan['position'], pos) > .08
-            or not -.25 <= scan['stamp_s'] - change.stamp <= 6):
+    if (
+        scan.get('status') != 'ready'
+        or scan.get('frame_id') != 'odom'
+        or scan.get('epoch') != change.epoch
+        or math.dist(scan['position'], pos) > 0.08
+        or not -0.25 <= scan['stamp_s'] - change.stamp <= 6
+    ):
         raise SkillError('observation map is stale or inconsistent')
     c, s = math.cos(change.heading), math.sin(change.heading)
-    for length in (1.25, 1., .75, .50, .35, .25, .20):
-        if length > max_leg - DISPATCH_MARGIN_M or (change.remembered and length > .75):
+    for length in (1.25, 1.0, 0.75, 0.50, 0.35, 0.25, 0.20):
+        if length > max_leg - DISPATCH_MARGIN_M or (change.remembered and length > 0.75):
             continue
-        end = (pos[0]+length*c, pos[1]+length*s, pos[2])
+        end = (pos[0] + length * c, pos[1] + length * s, pos[2])
         if not any(math.dist(end, voxel) < OCCUPIED_RADIUS_M for voxel in scan['occupied']):
             return end
     raise SkillError('no unoccupied observation waypoint toward target')
@@ -48,6 +52,7 @@ def observation_step(scan, change, max_leg):
 
 class TreeAlignment:
     """One bearing per confirmed view. Never infer range from image size."""
+
     def __init__(self, allow_steps):
         self.allow_steps = allow_steps
         self.epoch = None
@@ -70,7 +75,9 @@ class TreeAlignment:
     def check_bearing(self, box, state):
         error = camera_error(box)
         heading = state['heading'] + error
-        if self.bearing is not None and abs(math.remainder(heading-self.bearing, math.tau)) > math.radians(25):
+        if self.bearing is not None and abs(math.remainder(heading - self.bearing, math.tau)) > math.radians(
+            25
+        ):
             raise SkillError('target bearing changed after observation step')
         return heading
 
@@ -89,4 +96,4 @@ def target_bearing(state, xy, fallback):
     if xy is None:
         return fallback
     x, y = state['position'][:2]
-    return math.atan2(xy[1]-y, xy[0]-x)
+    return math.atan2(xy[1] - y, xy[0] - x)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Translate manual body-frame Twist commands into Unitree Go2 Sport requests."""
+
 import json
 import math
 import signal
@@ -7,14 +8,12 @@ import time
 
 import rclpy
 from geometry_msgs.msg import PointStamped, Twist
+from native_avoidance import NativeAvoidance
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy
 from unitree_api.msg import Request
-
-from native_avoidance import NativeAvoidance
-
 
 MOVE = 1008
 STOP_MOVE = 1003
@@ -49,15 +48,18 @@ class ObstacleGuard:
             return  # Replays of a frozen scan must not refresh the watchdog.
         # The LiDAR clock can differ from the onboard clock. After a gap or
         # a clock reset, require two advancing scans before permitting motion.
-        continuous = (self.received_at is not None and now - self.received_at < RANGE_TIMEOUT_S
-                      and stamp > self.source_stamp)
+        continuous = (
+            self.received_at is not None
+            and now - self.received_at < RANGE_TIMEOUT_S
+            and stamp > self.source_stamp
+        )
         self.source_stamp, self.received_at = stamp, now
         self.ranges = (msg.point.x, msg.point.y, msg.point.z) if continuous else None
         if not continuous:
             self.last_finite = [None] * 3
             return
         for index, distance in enumerate(self.ranges):
-            if math.isfinite(distance) and distance > 0.:
+            if math.isfinite(distance) and distance > 0.0:
                 self.last_finite[index] = (distance, now)
             elif distance != math.inf:
                 self.last_finite[index] = None
@@ -65,14 +67,14 @@ class ObstacleGuard:
     def blockage(self, velocity, now):
         vx, vy, yaw = velocity
         if self.forward_only:
-            if vx <= 0.:
+            if vx <= 0.0:
                 return None
-            vy = yaw = 0.
-        if vx < 0.:
+            vy = yaw = 0.0
+        if vx < 0.0:
             return 'no rear range for reverse motion'
         if self.ranges is None or now - self.received_at >= RANGE_TIMEOUT_S:
             return 'waiting for fresh utlidar/range_info'
-        required = (vx > 0. or yaw != 0., vy > 0. or yaw != 0., vy < 0. or yaw != 0.)
+        required = (vx > 0.0 or yaw != 0.0, vy > 0.0 or yaw != 0.0, vy < 0.0 or yaw != 0.0)
         for index, name in enumerate(('front', 'left', 'right')):
             if not required[index]:
                 continue
@@ -83,7 +85,7 @@ class ObstacleGuard:
                     return f'{name} has no recent finite range'
                 # A missed return never increases the available clearance.
                 distance = last[0] - MAX_XY_MPS * (now - last[1])
-            if not math.isfinite(distance) or distance <= 0.:
+            if not math.isfinite(distance) or distance <= 0.0:
                 return f'{name} range invalid'
             if distance < self.stop_distance or (not self.forward_only and distance == self.stop_distance):
                 return f'{name} range {distance:.2f} m'
@@ -111,15 +113,18 @@ class VelocityBridge(Node):
         if native and guarded:
             raise ValueError('Select either use_native_avoidance or stop_on_obstacle')
         distance = startup_param('obstacle_stop_distance_m', 0.65)
-        if type(distance) not in (int, float) or not math.isfinite(distance) or distance <= 0.:
+        if type(distance) not in (int, float) or not math.isfinite(distance) or distance <= 0.0:
             raise ValueError('obstacle_stop_distance_m must be finite and positive')
         self.guard = None
         self.active_velocity = None
         if guarded:
             self.guard = ObstacleGuard(distance, self.get_namespace(), forward_only)
             ranges = self.create_subscription(
-                PointStamped, 'utlidar/range_info', self.on_range,
-                QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
+                PointStamped,
+                'utlidar/range_info',
+                self.on_range,
+                QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT),
+            )
             self.get_logger().info(f'Obstacle stop at {distance:.2f} m using {ranges.topic_name}')
         self.native = NativeAvoidance(self, live) if native else None
         if self.native is None:
@@ -132,6 +137,7 @@ class VelocityBridge(Node):
         self.lease = None
         if use_lease:
             from sport_lease import SportLease
+
             self.lease = SportLease(self, self.stop_if_active)
         self.commands = None
         self.expires_at = None
@@ -152,7 +158,7 @@ class VelocityBridge(Node):
             self.stop()
             # Foxy lacks wait_for_all_acked. Let the final stop leave the DDS
             # writer before destroying it, without processing more commands.
-            time.sleep(.10)
+            time.sleep(0.10)
 
     def stop_if_active(self):
         if self.active_velocity is not None:
@@ -172,7 +178,7 @@ class VelocityBridge(Node):
 
     def stop(self):
         if self.native:
-            self.native.move(0., 0., 0.)
+            self.native.move(0.0, 0.0, 0.0)
         else:
             self.send_request(STOP_MOVE, {})
         self.expires_at = None
@@ -200,11 +206,14 @@ class VelocityBridge(Node):
         if self.lease is not None and not self.lease.valid():
             return
         vx, vy, yaw = msg.linear.x, msg.linear.y, msg.angular.z
-        if (not all(math.isfinite(v) for v in (vx, vy, yaw))
-                or (msg.linear.z, msg.angular.x, msg.angular.y) != (0., 0., 0.)):
+        if not all(math.isfinite(v) for v in (vx, vy, yaw)) or (
+            msg.linear.z,
+            msg.angular.x,
+            msg.angular.y,
+        ) != (0.0, 0.0, 0.0):
             self.stop()
             return
-        if vx == vy == yaw == 0.:
+        if vx == vy == yaw == 0.0:
             self.stop()
             if self.guard is not None:
                 self.guard.latched = False
@@ -213,7 +222,7 @@ class VelocityBridge(Node):
             return
 
         # Preserve translation direction when either planar limit is exceeded.
-        scale = max(1., math.hypot(vx, vy) / MAX_XY_MPS, abs(vy) / self.max_lateral)
+        scale = max(1.0, math.hypot(vx, vy) / MAX_XY_MPS, abs(vy) / self.max_lateral)
         vx, vy = vx / scale, vy / scale
         yaw = max(-MAX_YAW_RAD_S, min(yaw, MAX_YAW_RAD_S))
         if self.native:

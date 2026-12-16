@@ -1,4 +1,5 @@
 """HTTP transport for the Unitree SDK, hosted alongside the ROS 2 waypoint executor."""
+
 import json
 import math
 import threading
@@ -11,6 +12,7 @@ from .waypoints import Routes, WaypointAction
 def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=None):
     routes.fusion = fusion
     routes.lidar = lidar
+
     class WaypointHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -40,8 +42,13 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
             try:
                 if method == 'GET' and path in ('/health', '/state'):
                     ready = routes.backend.ready()
-                    data = {'kind': 'unitree', 'robot_id': robot_id, 'action': routes.backend.name,
-                            'action_available': ready, 'capabilities': ['follow_waypoints', 'cancel_job']}
+                    data = {
+                        'kind': 'unitree',
+                        'robot_id': robot_id,
+                        'action': routes.backend.name,
+                        'action_available': ready,
+                        'capabilities': ['follow_waypoints', 'cancel_job'],
+                    }
                     if fusion is not None:
                         data['capabilities'].append('fusion_frame')
                     if monitor is not None:
@@ -57,10 +64,20 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         return self._json(dict(data, ok=ready))
                     with routes.changed:
                         active = routes.active.to_dict() if routes.active else None
-                    return self._json({'ok': True, 'state': dict(data, odometry=routes.backend.odometry(),
-                                                                  active_job=active, monitor=monitor.state() if monitor else None)})
+                    return self._json(
+                        {
+                            'ok': True,
+                            'state': dict(
+                                data,
+                                odometry=routes.backend.odometry(),
+                                active_job=active,
+                                monitor=monitor.state() if monitor else None,
+                            ),
+                        }
+                    )
                 if method == 'GET' and path == '/projection-preview' and monitor and lidar:
                     from .projection_preview import preview
+
                     return self._json(preview(monitor, lidar))
                 if method == 'GET' and path == '/fusion':
                     if fusion is None:
@@ -74,7 +91,9 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                     self.send_header('Content-Type', 'image/jpeg')
                     self.send_header('Cache-Control', 'no-store')
                     self.send_header('Content-Length', str(len(jpeg)))
-                    self.send_header('X-Image-Meta', json.dumps({'source':'go2_front', 'received_unix_s':stamp}))
+                    self.send_header(
+                        'X-Image-Meta', json.dumps({'source': 'go2_front', 'received_unix_s': stamp})
+                    )
                     self.end_headers()
                     self.wfile.write(jpeg)
                     return
@@ -115,12 +134,14 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                 self._fail(exc, 503)
             except RuntimeError as exc:
                 self._fail(exc, 409)
+
     return ThreadingHTTPServer((host, port), WaypointHandler)
 
 
 def run(cfg, host, port, token):
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
+
     if not token:
         raise ValueError('set a bearer token for the Unitree gateway')
     rclpy.init(args=[])
@@ -129,22 +150,27 @@ def run(cfg, host, port, token):
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     from .monitor import Monitor
+
     monitor = Monitor(node, cfg['monitor']) if cfg.get('monitor') else None
     routes = Routes(backend)
     if cfg.get('chassis'):
         from .chassis import WaypointDrive
+
         routes.drive = WaypointDrive(node, routes, cfg['namespace'], cfg['chassis'])
     lidar = None
     if cfg.get('mapping'):
         from .map_feed import LidarMap
+
         lidar = LidarMap(node, backend, cfg['mapping'])
         from .planner_map import PlannerMap
+
         PlannerMap(node, routes, cfg['namespace'])
     fusion = None
     if cfg.get('fusion', {}).get('enabled'):
         if lidar is None:
             raise ValueError('fusion requires registered odom cloud')
         from .fusion_feed import FusionFeed
+
         fusion = FusionFeed(node, backend, lidar, cfg['fusion'])
     server = serve(routes, cfg['robot_id'], host, port, token, monitor, lidar, fusion)
     thread = threading.Thread(target=executor.spin, daemon=True)

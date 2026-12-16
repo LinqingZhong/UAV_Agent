@@ -1,8 +1,9 @@
 """Go2 approach perception. Rectified camera, raw lidar, monotonic timestamps in one clock."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -24,9 +25,12 @@ class Calibration:
             raise ValueError('invalid rectified intrinsics')
         for transform in (self.optical_from_lidar, self.base_from_lidar):
             m = np.asarray(transform, dtype=float)
-            if (m.shape != (3, 4) or not np.isfinite(m).all()
-                    or not np.allclose(m[:, :3].T @ m[:, :3], np.eye(3), atol=1e-5)
-                    or not math.isclose(np.linalg.det(m[:, :3]), 1., abs_tol=1e-5)):
+            if (
+                m.shape != (3, 4)
+                or not np.isfinite(m).all()
+                or not np.allclose(m[:, :3].T @ m[:, :3], np.eye(3), atol=1e-5)
+                or not math.isclose(np.linalg.det(m[:, :3]), 1.0, abs_tol=1e-5)
+            ):
                 raise ValueError('expected a rigid 3x4 transform')
 
 
@@ -58,17 +62,22 @@ class TargetFusion:
 
     def measure(self, frame: Frame) -> Fix:
         c = self.cal
-        if (not frame.epoch or not np.isfinite([*frame.pose, frame.now, frame.camera_s, frame.lidar_s]).all()
-                or not 0 <= frame.now - min(frame.camera_s, frame.lidar_s) <= .15
-                or max(frame.camera_s, frame.lidar_s) > frame.now
-                or abs(frame.camera_s - frame.lidar_s) > .065):
-            return Fix(0., None, 0, 'unsynchronized')
+        if (
+            not frame.epoch
+            or not np.isfinite([*frame.pose, frame.now, frame.camera_s, frame.lidar_s]).all()
+            or not 0 <= frame.now - min(frame.camera_s, frame.lidar_s) <= 0.15
+            or max(frame.camera_s, frame.lidar_s) > frame.now
+            or abs(frame.camera_s - frame.lidar_s) > 0.065
+        ):
+            return Fix(0.0, None, 0, 'unsynchronized')
         if frame.box is None:
-            return Fix(0., None, 0, 'lost')
-        l, t, r, b = np.asarray(frame.box, dtype=float) / 1000
-        if not (0 <= l < r <= 1 and 0 <= t < b <= 1):
-            return Fix(0., None, 0, 'invalid box')
-        ray = np.array([((l+r)/2-c.cx)/c.fx, ((t+b)/2-c.cy)/c.fy, 1.])
+            return Fix(0.0, None, 0, 'lost')
+        box_left, box_top, box_right, box_bottom = np.asarray(frame.box, dtype=float) / 1000
+        if not (0 <= box_left < box_right <= 1 and 0 <= box_top < box_bottom <= 1):
+            return Fix(0.0, None, 0, 'invalid box')
+        ray = np.array(
+            [((box_left + box_right) / 2 - c.cx) / c.fx, ((box_top + box_bottom) / 2 - c.cy) / c.fy, 1.0]
+        )
         optical = np.asarray(c.optical_from_lidar)
         base = np.asarray(c.base_from_lidar)
         direction = base[:, :3] @ optical[:, :3].T @ ray
@@ -82,19 +91,40 @@ class TargetFusion:
         xyz = cloud @ base[:, :3].T + base[:, 3]
         cam = cloud @ optical[:, :3].T + optical[:, 3]
         depth = cam[:, 2]
-        u = c.fx * cam[:, 0] / np.maximum(depth, .01) + c.cx
-        v = c.fy * cam[:, 1] / np.maximum(depth, .01) + c.cy
+        u = c.fx * cam[:, 0] / np.maximum(depth, 0.01) + c.cx
+        v = c.fy * cam[:, 1] / np.maximum(depth, 0.01) + c.cy
         # Reject floor, box edges and the foot of the bounding box (common foreground occluders).
-        take = ((depth > .1) & (xyz[:, 2] > -.18) & (abs(u-(l+r)/2) <= .38*(r-l))
-                & (v > t+.06*(b-t)) & (v < b-.12*(b-t)))
-        valid = (depth > .1) & (xyz[:, 2] > -.18)
+        take = (
+            (depth > 0.1)
+            & (xyz[:, 2] > -0.18)
+            & (abs(u - (box_left + box_right) / 2) <= 0.38 * (box_right - box_left))
+            & (v > box_top + 0.06 * (box_bottom - box_top))
+            & (v < box_bottom - 0.12 * (box_bottom - box_top))
+        )
+        valid = (depth > 0.1) & (xyz[:, 2] > -0.18)
         try:
-            g = select_surface(depth, xyz[:, 2], u, v, (l,t,r,b), (c.fx,c.fy),
-                               valid, take, minimum=5)
+            g = select_surface(
+                depth,
+                xyz[:, 2],
+                u,
+                v,
+                (box_left, box_top, box_right, box_bottom),
+                (c.fx, c.fy),
+                valid,
+                take,
+                minimum=5,
+            )
         except LayerError as exc:
             reason = 'sparse' if str(exc) == 'sparse' else 'ambiguous'
             return Fix(angle, None, int(take.sum()), reason)
         x, y = np.median(xyz[g, :2], axis=0)
         a, h, yaw = frame.pose
-        return Fix(angle, (float(a+x*math.cos(yaw)-y*math.sin(yaw)),
-                           float(h+x*math.sin(yaw)+y*math.cos(yaw))), len(g), 'fused')
+        return Fix(
+            angle,
+            (
+                float(a + x * math.cos(yaw) - y * math.sin(yaw)),
+                float(h + x * math.sin(yaw) + y * math.cos(yaw)),
+            ),
+            len(g),
+            'fused',
+        )

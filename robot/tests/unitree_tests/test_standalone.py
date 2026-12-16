@@ -1,10 +1,11 @@
 """Exercise the device payload without adding the workstation SDK to sys.path."""
-from pathlib import Path
+
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 
 class StandaloneGo2Test(unittest.TestCase):

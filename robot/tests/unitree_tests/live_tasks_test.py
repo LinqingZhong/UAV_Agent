@@ -1,12 +1,12 @@
 """No physical robot, SSH or GPU is used in these tests."""
+
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from uav_agent.unitree.live_tasks import GREEN_TREE, LiveTasks
-from uav_agent.unitree import live_worker
 
 
 class LivePreviewTest(unittest.TestCase):
@@ -16,9 +16,9 @@ class LivePreviewTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.model = Mock()
         self.model.select_action = AsyncMock(return_value='find')
-        self.model.compile_instruction = AsyncMock(return_value={'steps': [{'skill':'status'}]})
+        self.model.compile_instruction = AsyncMock(return_value={'steps': [{'skill': 'status'}]})
         watch = Mock()
-        watch.snapshot.return_value = {'id':'previous', 'running':False}
+        watch.snapshot.return_value = {'id': 'previous', 'running': False}
         self.tasks = LiveTasks(watch, self.root, 'u@host', self.model)
         start = patch('uav_agent.unitree.live_tasks.subprocess.Popen')
         self.spawn = start.start()
@@ -40,7 +40,7 @@ class LivePreviewTest(unittest.TestCase):
         result = self.tasks.submit(request)
         self.assertTrue(result['running'])
         uid = result['id']
-        spec = json.loads((self.root/uid/'instruction.json').read_bytes())
+        spec = json.loads((self.root / uid / 'instruction.json').read_bytes())
         self.assertEqual(spec['steps'][0]['text'], GREEN_TREE)
         self.assertEqual(spec['steps'][1]['skill'], 'approach_target')
         self.assertEqual(self.model.select_action.await_count, 3)
@@ -51,7 +51,7 @@ class LivePreviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tasks.submit(dict(action='cancel', id='previous'))
         self.tasks.submit(dict(action='cancel', id=uid))
-        self.assertTrue((self.root/(uid+'.stop')).exists())
+        self.assertTrue((self.root / (uid + '.stop')).exists())
         self.spawn.return_value.poll.return_value = 1
         self.assertEqual(self.tasks.snapshot()['status'], 'cancelled')
         with self.assertRaises(ValueError):
@@ -59,12 +59,16 @@ class LivePreviewTest(unittest.TestCase):
         self.spawn.assert_called_once()
 
     def test_reject_without_start(self):
-        for raw in [dict(skill='takeoff'),dict(skill='move',offset_m=[3,0,0]),
-                    dict(skill='move',offset_m=[0,0,1]),dict(skill='land')]:
+        for raw in [
+            dict(skill='takeoff'),
+            dict(skill='move', offset_m=[3, 0, 0]),
+            dict(skill='move', offset_m=[0, 0, 1]),
+            dict(skill='land'),
+        ]:
             self.model.compile_instruction.return_value = dict(steps=[raw])
             with self.assertRaises(ValueError):
                 self.preview('向前移动3米')
-        for text in ['不要移动','到达它','取消任务','']:
+        for text in ['不要移动', '到达它', '取消任务', '']:
             with self.assertRaises(ValueError):
                 self.preview(text)
         self.spawn.assert_not_called()
@@ -73,12 +77,11 @@ class LivePreviewTest(unittest.TestCase):
         result = self.preview('查看电量')
         with patch('uav_agent.unitree.live_tasks.time.monotonic', return_value=1e20):
             with self.assertRaises(ValueError):
-                self.tasks.submit(dict(action='run',instruction='查看电量',ticket=result['ticket']))
+                self.tasks.submit(dict(action='run', instruction='查看电量', ticket=result['ticket']))
         self.spawn.assert_not_called()
 
     def test_generic_target_and_explicit_move(self):
-        self.model.compile_instruction.side_effect = [
-            {'steps':[dict(skill='move',offset_m=[1,0,0])]}]
+        self.model.compile_instruction.side_effect = [{'steps': [dict(skill='move', offset_m=[1, 0, 0])]}]
         self.assertIn('蓝色水瓶', self.preview('找到蓝色水瓶')['labels'][0])
         self.assertTrue(self.preview('前进1米')['moving'])
         self.spawn.assert_not_called()

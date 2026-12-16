@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Run ordered pass-through waypoints above the FAR and local planners."""
+
 import math
 import time
 
@@ -14,13 +15,12 @@ from rclpy.task import Future
 from std_msgs.msg import Float32
 from visualization_msgs.msg import Marker
 
-
-FINAL_RADIUS_M = .15
-FINAL_PATH_TOLERANCE_M = .12  # FAR reprojection limit, independent of stopping distance.
+FINAL_RADIUS_M = 0.15
+FINAL_PATH_TOLERANCE_M = 0.12  # FAR reprojection limit, independent of stopping distance.
 
 
 def yaw(q):
-    return math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
 def stamp_ns(header):
@@ -33,8 +33,9 @@ class WaypointSequence(Node):
         self.pass_radius = self.declare_parameter('pass_radius_m', 0.30).value
         self.final_radius = self.declare_parameter('final_radius_m', FINAL_RADIUS_M).value
         self.leg_timeout = self.declare_parameter('leg_timeout_s', 120.0).value
-        if not all(math.isfinite(v) and v > 0 for v in
-                   (self.pass_radius, self.final_radius, self.leg_timeout)):
+        if not all(
+            math.isfinite(v) and v > 0 for v in (self.pass_radius, self.final_radius, self.leg_timeout)
+        ):
             raise ValueError('Waypoint radii and leg timeout must be positive and finite')
 
         self.planner_goal = self.create_publisher(PointStamped, 'planner_goal', 1)
@@ -51,9 +52,14 @@ class WaypointSequence(Node):
         self.reserved = self.enabled = False
         self.shift_since = None
         self.waiting_stamp = self.settle_anchor = self.active_goal = None
-        self.server = ActionServer(self, FollowWaypoints, 'follow_waypoints', self.execute,
-                                   goal_callback=self.accept,
-                                   cancel_callback=lambda handle: CancelResponse.ACCEPT)
+        self.server = ActionServer(
+            self,
+            FollowWaypoints,
+            'follow_waypoints',
+            self.execute,
+            goal_callback=self.accept,
+            cancel_callback=lambda handle: CancelResponse.ACCEPT,
+        )
         self.create_timer(0.05, self.tick)
 
     def runtime(self, _):
@@ -62,17 +68,30 @@ class WaypointSequence(Node):
     def odometry(self, msg):
         stamp = stamp_ns(msg.header)
         p = msg.pose.pose
-        if (msg.header.frame_id not in ('odom', 'map') or
-                not all(math.isfinite(v) for v in (p.position.x, p.position.y, p.position.z,
-                        p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w))):
+        if msg.header.frame_id not in ('odom', 'map') or not all(
+            math.isfinite(v)
+            for v in (
+                p.position.x,
+                p.position.y,
+                p.position.z,
+                p.orientation.x,
+                p.orientation.y,
+                p.orientation.z,
+                p.orientation.w,
+            )
+        ):
             self.pose = None
             return
         if stamp != self.odom_stamp:
             self.pose, self.odom_at, self.odom_stamp = p, time.monotonic(), stamp
 
     def ready(self, now):
-        return (self.pose is not None and now - self.odom_at < 0.5 and
-                now - self.runtime_at < 2.0 and self.planner_goal.get_subscription_count() > 0)
+        return (
+            self.pose is not None
+            and now - self.odom_at < 0.5
+            and now - self.runtime_at < 2.0
+            and self.planner_goal.get_subscription_count() > 0
+        )
 
     def single_goal(self, msg):
         if self.reserved:
@@ -88,16 +107,26 @@ class WaypointSequence(Node):
     def global_path(self, msg):
         # Only the end of a fresh FAR global path is a destination. The local
         # path and the intermediate way_point are allowed to deviate for detours.
-        if (not self.active_goal or not self.targets or self.settle_anchor is not None
-                or msg.ns != 'global_path' or msg.type != Marker.LINE_STRIP or msg.action != Marker.ADD
-                or msg.header.frame_id.lstrip('/') not in ('map', 'odom') or len(msg.points) < 2
-                or stamp_ns(msg.header) < self.leg_stamp):
+        if (
+            not self.active_goal
+            or not self.targets
+            or self.settle_anchor is not None
+            or msg.ns != 'global_path'
+            or msg.type != Marker.LINE_STRIP
+            or msg.action != Marker.ADD
+            or msg.header.frame_id.lstrip('/') not in ('map', 'odom')
+            or len(msg.points) < 2
+            or stamp_ns(msg.header) < self.leg_stamp
+        ):
             return
         goal = self.targets[self.index].point
         end = msg.points[-1]
-        gap = math.hypot(end.x-goal.x, end.y-goal.y)
-        radius = (min(self.final_radius, FINAL_PATH_TOLERANCE_M)
-                  if self.index == len(self.targets)-1 else self.pass_radius)
+        gap = math.hypot(end.x - goal.x, end.y - goal.y)
+        radius = (
+            min(self.final_radius, FINAL_PATH_TOLERANCE_M)
+            if self.index == len(self.targets) - 1
+            else self.pass_radius
+        )
         if not math.isfinite(gap):
             self.finish('abort')
             return
@@ -143,8 +172,9 @@ class WaypointSequence(Node):
             return GoalResponse.REJECT
         for waypoint in request.poses:
             p = waypoint.pose.position
-            if (waypoint.header.frame_id not in ('map', 'base_link') or
-                    not all(math.isfinite(v) for v in (p.x, p.y, p.z))):
+            if waypoint.header.frame_id not in ('map', 'base_link') or not all(
+                math.isfinite(v) for v in (p.x, p.y, p.z)
+            ):
                 return GoalResponse.REJECT
         self.reserved = True
         return GoalResponse.ACCEPT
@@ -170,7 +200,7 @@ class WaypointSequence(Node):
             target.header.frame_id = 'map'
             x, y, z = p.x, p.y, p.z
             if waypoint.header.frame_id == 'base_link':
-                x, y = origin.x + c*x - s*y, origin.y + s*x + c*y
+                x, y = origin.x + c * x - s * y, origin.y + s * x + c * y
                 z += origin.z
             target.point.x, target.point.y, target.point.z = x, y, z
             self.targets.append(target)
@@ -238,10 +268,10 @@ class WaypointSequence(Node):
         heading = yaw(self.pose.orientation)
         if self.progress is not None:
             x, y, angle, since = self.progress
-            turn = math.atan2(math.sin(heading-angle), math.cos(heading-angle))
-            if math.hypot(p.x-x, p.y-y) > .03 or abs(turn) > math.radians(5):
+            turn = math.atan2(math.sin(heading - angle), math.cos(heading - angle))
+            if math.hypot(p.x - x, p.y - y) > 0.03 or abs(turn) > math.radians(5):
                 self.progress = None
-            elif now-since >= 6. and self.settle_anchor is None and distance > self.final_radius:
+            elif now - since >= 6.0 and self.settle_anchor is None and distance > self.final_radius:
                 self.get_logger().warning(f'No waypoint motion for 6 s, remaining {distance:.3f} m')
                 self.finish('abort')
                 return
@@ -251,28 +281,32 @@ class WaypointSequence(Node):
         # normal entry radius if the planner stops short of the inner aim.
         entry = self.final_radius
         if self.retry_until is not None and now < self.retry_until:
-            entry -= min(.015, .1 * entry)
+            entry -= min(0.015, 0.1 * entry)
         if not last and distance <= self.pass_radius:
             self.index += 1
             self.start_leg()
-        elif last and distance <= (self.final_radius + .01 if self.settle_anchor is not None else entry):
+        elif last and distance <= (self.final_radius + 0.01 if self.settle_anchor is not None else entry):
             # Enter at 15 cm by default, keep holding through boundary noise up to 16 cm.
             # The original displacement, heading and odometry dwell checks still apply.
             if self.settle_anchor is None:
                 self.hold()
             else:
                 x, y, angle, since = self.settle_anchor
-                turn = math.atan2(math.sin(heading-angle), math.cos(heading-angle))
-                if math.hypot(p.x-x, p.y-y) <= .02 and abs(turn) <= math.radians(2):
+                turn = math.atan2(math.sin(heading - angle), math.cos(heading - angle))
+                if math.hypot(p.x - x, p.y - y) <= 0.02 and abs(turn) <= math.radians(2):
                     if self.odom_at - since >= 1.0:
                         self.finish('succeed')
                     return
             self.settle_anchor = (p.x, p.y, heading, self.odom_at)
         elif self.settle_anchor is not None:
             self.reacquire(target, now, distance)
-        elif (last and self.retry_until is None and self.waiting_stamp is None
-              and self.final_radius < distance <= self.final_radius + .05
-              and now - self.progress[3] >= 2.):
+        elif (
+            last
+            and self.retry_until is None
+            and self.waiting_stamp is None
+            and self.final_radius < distance <= self.final_radius + 0.05
+            and now - self.progress[3] >= 2.0
+        ):
             # One fresh FAR request for a stationary near miss. Never pulse
             # the drive or count an out-of-radius stop as success.
             self.reacquire(target, now, distance)

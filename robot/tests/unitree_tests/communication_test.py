@@ -1,13 +1,14 @@
 import asyncio
 import json
-from pathlib import Path
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from robot_sdk.fleet_transport import UnitreeLink
 from robot_sdk.client import UnitreeClient
+from robot_sdk.fleet_transport import UnitreeLink
+
 from uav_agent.unitree.communication import PendingReads, TimedClient, agent_channel
 from uav_agent.unitree.watch_link import WatchLink
 
@@ -15,9 +16,11 @@ from uav_agent.unitree.watch_link import WatchLink
 class Communication(unittest.IsolatedAsyncioTestCase):
     async def test_pending_only(self):
         reads, gate = PendingReads(), threading.Event()
+
         def get():
             gate.wait(1)
             return object()
+
         a, b, c = [asyncio.create_task(reads.read(k, get)) for k in (1, 1, 2)]
         await asyncio.sleep(0)
         gate.set()
@@ -39,7 +42,7 @@ class Communication(unittest.IsolatedAsyncioTestCase):
 
     def test_media_only(self):
         link = WatchLink(dict(robot_id='test'))
-        with patch.object(UnitreeLink, 'request', return_value={'epoch':'abc'}) as fetch:
+        with patch.object(UnitreeLink, 'request', return_value={'epoch': 'abc'}) as fetch:
             for _ in range(2):
                 link.request('/state')
                 link.request('/projection-preview')
@@ -53,7 +56,7 @@ class Communication(unittest.IsolatedAsyncioTestCase):
 
     def test_metrics(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'requests.jsonl'
+            path = Path(folder) / 'requests.jsonl'
             client = TimedClient('localhost', metrics=path)
             with patch.object(UnitreeClient, '_request', side_effect=[(b'abc', {}), TimeoutError()]):
                 client._request('GET', '/jobs/private?wait=3')

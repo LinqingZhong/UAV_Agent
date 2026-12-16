@@ -1,4 +1,5 @@
 """Single-flight instruction runner for the fleet dashboard."""
+
 import asyncio
 import threading
 import uuid
@@ -23,8 +24,13 @@ class FleetTasks:
 
     def snapshot(self):
         with self.lock:
-            return {**self.current, 'events': list(self.current['events']), 'history': list(self.history),
-                    'device': self.profile.id, 'model': Path(self.model.path).name}
+            return {
+                **self.current,
+                'events': list(self.current['events']),
+                'history': list(self.history),
+                'device': self.profile.id,
+                'model': Path(self.model.path).name,
+            }
 
     def submit(self, data):
         with self.lock:
@@ -41,8 +47,13 @@ class FleetTasks:
                     raise ValueError('请输入 1 至 400 字的任务')
                 robot, mission = self.prepare(text.strip())
                 self.cancel_event.clear()
-                self.current = dict(id=uuid.uuid4().hex[:12], instruction=text.strip(), events=[],
-                                    status='planning', running=True)
+                self.current = dict(
+                    id=uuid.uuid4().hex[:12],
+                    instruction=text.strip(),
+                    events=[],
+                    status='planning',
+                    running=True,
+                )
                 threading.Thread(target=self._worker, args=(robot, mission), daemon=True).start()
             else:
                 raise ValueError('未知任务操作')
@@ -56,8 +67,10 @@ class FleetTasks:
             final = dict(status='failed', error=str(exc)[:300])
         with self.lock:
             self.current.update(**final, running=False)
-            self.history = [dict(id=self.current['id'], instruction=mission.instruction, **final),
-                            *self.history[:19]]
+            self.history = [
+                dict(id=self.current['id'], instruction=mission.instruction, **final),
+                *self.history[:19],
+            ]
 
     async def _run(self, robot, mission):
         inbox = PlanInbox(Assignment(1, 'execute'))
@@ -69,7 +82,7 @@ class FleetTasks:
             while True:
                 if self.cancel_event.is_set():
                     inbox.publish(Assignment(2, 'cancel'))
-                await asyncio.wait([task], timeout=.12)
+                await asyncio.wait([task], timeout=0.12)
                 events = memory.context(agent.device, 100)['recent']
                 with self.lock:
                     self.current['events'] = events

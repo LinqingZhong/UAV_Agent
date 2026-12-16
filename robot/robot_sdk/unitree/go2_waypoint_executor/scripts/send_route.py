@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Submit planar offsets in the frame of the robot at mission start."""
+
 import argparse
 import math
 import signal
@@ -51,7 +52,7 @@ def main():
             goal.poses.append(pose)
 
         def feedback(msg):
-            print(f'Tracking waypoint {msg.feedback.current_waypoint+1}/{len(args.points)}', flush=True)
+            print(f'Tracking waypoint {msg.feedback.current_waypoint + 1}/{len(args.points)}', flush=True)
 
         accepted = client.send_goal_async(goal, feedback_callback=feedback)
         rclpy.spin_until_future_complete(node, accepted)
@@ -64,12 +65,17 @@ def main():
             if interrupted and not cancel_sent:
                 handle.cancel_goal_async()
                 cancel_sent = True
-            rclpy.spin_once(node, timeout_sec=.1)
+            rclpy.spin_once(node, timeout_sec=0.1)
         response = result.result()
         if response.status == GoalStatus.STATUS_SUCCEEDED:
             print('Final waypoint reached and settled')
             return 0
-        print('Route ended with status', response.status, 'missed indices', list(response.result.missed_waypoints))
+        print(
+            'Route ended with status',
+            response.status,
+            'missed indices',
+            list(response.result.missed_waypoints),
+        )
         return 130 if interrupted else 1
     finally:
         client.destroy()

@@ -1,4 +1,5 @@
 """Go2-only instruction execution and visual search."""
+
 from __future__ import annotations
 
 import math
@@ -8,13 +9,13 @@ from ..edge import InconclusiveObservation
 from ..instruction_agent import InstructionAgent
 from ..instructions import Step
 from ..mission import Waypoint
+from ..models import InternVL
 from ..robot import SkillError
 from .box_registration import register_box
-from ..models import InternVL
 from .exploration import Go2ExplorationMap
-from .robot import Go2Skills
 from .open_search import DISPATCH_MARGIN_M, return_segments
 from .return_route import shortcut_index
+from .robot import Go2Skills
 from .turn_scan import TurnScan, separation
 
 
@@ -31,36 +32,44 @@ class Go2InstructionAgent(InstructionAgent):
         self._alternate_hint = None
 
     async def _follow_return_route(self, plan, stop_index=0):
-        if (self.skills.robot.execution != 'live' or 'map3d' not in self.skills.profile.capabilities
-                or self.skills.requires_free_space):
+        if (
+            self.skills.robot.execution != 'live'
+            or 'map3d' not in self.skills.profile.capabilities
+            or self.skills.requires_free_space
+        ):
             return await super()._follow_return_route(plan, stop_index)
         # Navigation also updates _return_route. Do not let it change this traversal.
         route = tuple(self._return_route)
         frame = self.skills.frame
         limit = self.mission.max_leg_m
-        index = len(route)-2
+        index = len(route) - 2
         epoch = None
         while index >= stop_index:
             start = frame.to_local(self.last_state['position'])
-            if math.dist(start[:2], route[stop_index][:2]) < .10:
+            if math.dist(start[:2], route[stop_index][:2]) < 0.10:
                 break
             if index > stop_index and any(
-                    math.dist(start[:2], p[:2]) <= limit-DISPATCH_MARGIN_M
-                    for p in route[stop_index:index]):
+                math.dist(start[:2], p[:2]) <= limit - DISPATCH_MARGIN_M for p in route[stop_index:index]
+            ):
                 scan = await self._current(self.skills.read_map(), plan)
                 if epoch and scan.get('epoch') != epoch:
                     raise SkillError('map changed during Go2 return')
                 epoch = scan.get('epoch')
                 selected = shortcut_index(route, stop_index, index, frame, self.last_state, scan, limit)
                 if selected is not None:
-                    self.record('return_shortcut', plan.revision, skipped=index-selected,
-                                destination=route[selected], distance_m=math.dist(start[:2], route[selected][:2]))
+                    self.record(
+                        'return_shortcut',
+                        plan.revision,
+                        skipped=index - selected,
+                        destination=route[selected],
+                        distance_m=math.dist(start[:2], route[selected][:2]),
+                    )
                     index = selected
             end = route[index]
-            if math.dist(start[:2], end[:2]) >= .10:
-                for part, offset in enumerate(return_segments(start, end, limit-DISPATCH_MARGIN_M)):
+            if math.dist(start[:2], end[:2]) >= 0.10:
+                for part, offset in enumerate(return_segments(start, end, limit - DISPATCH_MARGIN_M)):
                     self.active = f'home_leg_{index}_{part}'
-                    await self._navigate_waypoint(plan, Waypoint(self.active, offset, 0.))
+                    await self._navigate_waypoint(plan, Waypoint(self.active, offset, 0.0))
             index -= 1
 
     def _failed_search_action(self, plan, step):
@@ -70,8 +79,14 @@ class Go2InstructionAgent(InstructionAgent):
         # Each failed navigation or observation was charged at entry.
         self.actions -= 1
         self._search_failures = getattr(self, '_search_failures', 0) + 1
-        self.record('search_action_failed', plan.revision, waypoint=self.active,
-                    failures=self._search_failures, actions=self.actions, retry_limit=5)
+        self.record(
+            'search_action_failed',
+            plan.revision,
+            waypoint=self.active,
+            failures=self._search_failures,
+            actions=self.actions,
+            retry_limit=5,
+        )
         return self._search_failures >= 5
 
     async def compile(self) -> tuple[Step, ...]:
@@ -106,8 +121,13 @@ class Go2InstructionAgent(InstructionAgent):
                     hint = register_box(prior, observation, old_box)
                     if hint is not None and hint != old_box:
                         vote = await self.model.detect(target, observation, suggested_box=hint)
-                        self.record('box_registered', plan.revision, original=old_box,
-                                    candidate=hint, confirmed=vote.confirmed)
+                        self.record(
+                            'box_registered',
+                            plan.revision,
+                            original=old_box,
+                            candidate=hint,
+                            confirmed=vote.confirmed,
+                        )
                         if vote.confirmed:
                             return vote
                 result = await full_frame(target, observation)
@@ -120,9 +140,16 @@ class Go2InstructionAgent(InstructionAgent):
                 self._alternate_hint = evidence
 
         try:
-            matched = await self._inspect(plan, view_id, step.text, detector=detector, prechecked=prechecked,
-                                          confirm_frames=2, max_frames=self.confirmation_attempts,
-                                          on_sample=remember)
+            matched = await self._inspect(
+                plan,
+                view_id,
+                step.text,
+                detector=detector,
+                prechecked=prechecked,
+                confirm_frames=2,
+                max_frames=self.confirmation_attempts,
+                on_sample=remember,
+            )
         except InconclusiveObservation:
             if self._alternate_hint is None:
                 raise
@@ -141,19 +168,30 @@ class Go2InstructionAgent(InstructionAgent):
         search = self.exploration
         if hint:
             self._view_failures += 1
-            if (search.shifts < 2 and hint['odom_epoch'] == frame.epoch
-                    and 0 <= time.time()-hint['observed_at_s'] < 8
-                    and math.dist(hint['observer_pose_m'], self.last_state['position']) < .15):
-                angle = math.remainder(self._observed_bearing(hint)-math.degrees(frame.heading), 360)
+            if (
+                search.shifts < 2
+                and hint['odom_epoch'] == frame.epoch
+                and 0 <= time.time() - hint['observed_at_s'] < 8
+                and math.dist(hint['observer_pose_m'], self.last_state['position']) < 0.15
+            ):
+                angle = math.remainder(self._observed_bearing(hint) - math.degrees(frame.heading), 360)
                 search.alternate_bearing_deg = angle
                 search.shifts += 1
-                self.record('alternate_view_requested', plan.revision, image=hint['image'],
-                            bearing_deg=round(angle, 1), attempt=search.shifts)
+                self.record(
+                    'alternate_view_requested',
+                    plan.revision,
+                    image=hint['image'],
+                    bearing_deg=round(angle, 1),
+                    attempt=search.shifts,
+                )
         try:
             views = super()._candidate_views(plan, frame, local_map, trace, bearing, retreat)
             if search.alternate_bearing_deg is not None:
-                self.record('alternate_view_options', plan.revision,
-                            options=[v.context() for v in views if v.waypoint.id.startswith('side_')])
+                self.record(
+                    'alternate_view_options',
+                    plan.revision,
+                    options=[v.context() for v in views if v.waypoint.id.startswith('side_')],
+                )
             return views
         finally:
             search.alternate_bearing_deg = None
@@ -178,7 +216,7 @@ class Go2InstructionAgent(InstructionAgent):
         # must get stationary verification even when it lands in a known sector.
         frame = self.skills.frame
         cell = self.exploration.cell(frame.to_local(state['position']))
-        direction = round(math.degrees(state['heading']-frame.heading)/90) % 4
+        direction = round(math.degrees(state['heading'] - frame.heading) / 90) % 4
         self.exploration.looked.discard((cell, direction))
 
     async def _move_to_view(self, plan, view, step, subject_approach):
@@ -189,10 +227,18 @@ class Go2InstructionAgent(InstructionAgent):
         if first:
             obs, result, _ = first
             self._note_search_frame(obs)
-            self.record('arrival_observation', plan.revision, waypoint=waypoint.id,
-                        heading_rad=obs.heading, image=self.memory.store_image(obs),
-                        confirmed=result.confirmed, uncertain=result.uncertain,
-                        box_1000=result.box, target=step.text, detail=result.detail[:120])
+            self.record(
+                'arrival_observation',
+                plan.revision,
+                waypoint=waypoint.id,
+                heading_rad=obs.heading,
+                image=self.memory.store_image(obs),
+                confirmed=result.confirmed,
+                uncertain=result.uncertain,
+                box_1000=result.box,
+                target=step.text,
+                detail=result.detail[:120],
+            )
             if result.confirmed:
                 self._recheck_heading(self.last_state)
                 return first  # _inspect still requires a second distinct image.
@@ -203,10 +249,13 @@ class Go2InstructionAgent(InstructionAgent):
         frame = self.skills.frame
         anchor = tuple(self.last_state['position'])
         epoch = self.last_state.get('odom_epoch')
-        arc = math.remainder(desired-start, math.tau)
+        arc = math.remainder(desired - start, math.tau)
         mid = start + math.copysign(math.radians(75), arc)
-        first = Waypoint(turn.id+'_scan', frame.to_local(anchor),
-                         math.degrees(math.remainder(mid-frame.heading, math.tau)))
+        first = Waypoint(
+            turn.id + '_scan',
+            frame.to_local(anchor),
+            math.degrees(math.remainder(mid - frame.heading, math.tau)),
+        )
         hint = await self._scan_turn(plan, first, step, detector, start, mid)
         state = self.last_state
         if separation(mid, state['heading']) > math.radians(8):
@@ -215,9 +264,14 @@ class Go2InstructionAgent(InstructionAgent):
             raise SkillError('odometry changed during observation turn')
         drift = math.dist(anchor, state['position'])
         remaining = separation(desired, state['heading'])
-        self.record('turn_checkpoint', plan.revision, waypoint=turn.id,
-                    drift_m=round(drift, 4), remaining_deg=round(math.degrees(remaining), 1))
-        if drift > .12:
+        self.record(
+            'turn_checkpoint',
+            plan.revision,
+            waypoint=turn.id,
+            drift_m=round(drift, 4),
+            remaining_deg=round(math.degrees(remaining), 1),
+        )
+        if drift > 0.12:
             raise SkillError('observation turn position drift')
         if hint is not None:
             return mid, hint, None
@@ -226,7 +280,7 @@ class Go2InstructionAgent(InstructionAgent):
             return mid, None, photo
         # Reserve 2 cm for settling. Use the real camera heading for coverage.
         swept = separation(start, state['heading'])
-        if drift * (1 + remaining / swept) >= .10:
+        if drift * (1 + remaining / swept) >= 0.10:
             if remaining > math.radians(55):
                 raise SkillError('insufficient drift margin for remaining turn')
             self.record('turn_shortened', plan.revision, waypoint=turn.id, drift_m=drift)
@@ -247,15 +301,19 @@ class Go2InstructionAgent(InstructionAgent):
             return
         self.last_state = await self._current(self.skills.get_state(), plan)
         start = self.last_state['heading']
-        error = math.remainder(desired-start, math.tau)
+        error = math.remainder(desired - start, math.tau)
         if not self.last_state.get('observation_turn'):
             return
         if view.orientation is None and abs(error) <= math.radians(8):
             # Require the normal stationary inspection even for a revisited sector.
             if search:
                 self._recheck_heading(self.last_state)
-            self.record('observation_aligned', plan.revision, waypoint=waypoint.id,
-                        error_deg=round(math.degrees(error), 1))
+            self.record(
+                'observation_aligned',
+                plan.revision,
+                waypoint=waypoint.id,
+                error_deg=round(math.degrees(error), 1),
+            )
             return
         turn = waypoint
         if view.orientation is None:
@@ -264,15 +322,21 @@ class Go2InstructionAgent(InstructionAgent):
                 if first:
                     return first
             local = frame.to_local(tuple(self.last_state['position']))
-            self.record('observation_turn', plan.revision, waypoint=waypoint.id,
-                        correction_deg=round(math.degrees(error), 1))
-            turn = Waypoint(waypoint.id+'_yaw', local, waypoint.yaw_deg)
+            self.record(
+                'observation_turn',
+                plan.revision,
+                waypoint=waypoint.id,
+                correction_deg=round(math.degrees(error), 1),
+            )
+            turn = Waypoint(waypoint.id + '_yaw', local, waypoint.yaw_deg)
         wide = search and abs(error) > math.radians(90)
         robot = getattr(self.skills, 'robot', None)
         if wide and robot is not None:
             robot.turn_anchor = tuple(self.last_state['position'])
         try:
-            return await self._finish_observation(plan, turn, waypoint, step, detector, start, desired, search, wide)
+            return await self._finish_observation(
+                plan, turn, waypoint, step, detector, start, desired, search, wide
+            )
         finally:
             if wide and robot is not None:
                 robot.turn_anchor = None
@@ -294,13 +358,17 @@ class Go2InstructionAgent(InstructionAgent):
             # One bounded revisit, never chain turns or approach from a moving frame.
             if separation(hint, self.last_state['heading']) > math.radians(8):
                 local = frame.to_local(tuple(self.last_state['position']))
-                bearing = math.degrees(math.remainder(hint-frame.heading, math.tau))
-                revisit = Waypoint(waypoint.id+'_verify', local, bearing)
+                bearing = math.degrees(math.remainder(hint - frame.heading, math.tau))
+                revisit = Waypoint(waypoint.id + '_verify', local, bearing)
                 self.record('turn_recheck', plan.revision, waypoint=waypoint.id, yaw_deg=bearing)
                 await self._navigate_waypoint(plan, revisit, turn_only=True)
                 desired = hint
                 if separation(desired, self.last_state['heading']) > math.radians(8):
                     raise SkillError('recheck heading not reached')
             self._recheck_heading(self.last_state)
-        self.record('observation_aligned', plan.revision, waypoint=waypoint.id,
-                    error_deg=round(math.degrees(math.remainder(desired-self.last_state['heading'], math.tau)), 1))
+        self.record(
+            'observation_aligned',
+            plan.revision,
+            waypoint=waypoint.id,
+            error_deg=round(math.degrees(math.remainder(desired - self.last_state['heading'], math.tau)), 1),
+        )

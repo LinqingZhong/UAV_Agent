@@ -1,9 +1,11 @@
 """Go2 camera timeout recovery without a connection to a robot."""
+
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from robot_sdk.client import RobotClientError
+
 from uav_agent.robot import RobotUnavailable, SkillError
 from uav_agent.unitree.robot import UnitreeRobot
 
@@ -12,9 +14,13 @@ class CameraRetryTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.robot = UnitreeRobot('localhost', 1, '', robot_id='test', execution='live')
         self.robot.client = Mock()
-        self.robot._snapshot = AsyncMock(return_value=dict(
-            action_available=True, chassis=dict(ready=True, lease_confirmed=True),
-            monitor=dict(battery=dict(soc_pct=50, age_s=.1))))
+        self.robot._snapshot = AsyncMock(
+            return_value=dict(
+                action_available=True,
+                chassis=dict(ready=True, lease_confirmed=True),
+                monitor=dict(battery=dict(soc_pct=50, age_s=0.1)),
+            )
+        )
         self.robot._camera_event = Mock()
         self.timeout = RobotClientError('front camera timed out', 503)
 

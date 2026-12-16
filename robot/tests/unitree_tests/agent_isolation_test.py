@@ -1,4 +1,5 @@
 """Check the aircraft and Go2 registration boundaries without connecting to any device."""
+
 import subprocess
 import sys
 import unittest
@@ -22,14 +23,17 @@ else:
 class AgentIsolationTests(unittest.TestCase):
     def setUp(self):
         self.room = GroundRoom().room
-        self.flight = RobotProfile('owl', frozenset({'waypoint', 'camera', 'map3d', 'flight'}),
-                                   frozenset({'ego_planner'}))
+        self.flight = RobotProfile(
+            'owl', frozenset({'waypoint', 'camera', 'map3d', 'flight'}), frozenset({'ego_planner'})
+        )
         self.ground = RobotProfile('go2', frozenset({'waypoint', 'camera', 'map3d'}), frozenset({'unitree'}))
         self.adapter = UnitreeRobot('127.0.0.1', 1, 'unused', robot_id='go2')
 
     def test_default_imports_do_not_load_go2_strategy(self):
-        code = ('import sys, uav_agent.cli, uav_agent.fleet_tasks, uav_agent.simulation_viewer; '
-                'assert not any(k.startswith("uav_agent.unitree") for k in sys.modules)')
+        code = (
+            'import sys, uav_agent.cli, uav_agent.fleet_tasks, uav_agent.simulation_viewer; '
+            'assert not any(k.startswith("uav_agent.unitree") for k in sys.modules)'
+        )
         subprocess.run([sys.executable, '-B', '-c', code], check=True)
 
     def test_provider_requires_explicit_registration(self):
@@ -42,24 +46,31 @@ class AgentIsolationTests(unittest.TestCase):
             _profile(dict(raw, provider='unitree', capabilities=['waypoint', 'camera', 'flight']))
 
     def test_reject_aircraft_and_mixed_profiles(self):
-        for robot, profile in ((self.room, self.ground), (self.adapter, self.flight),
-                               (self.adapter, RobotProfile('mixed', self.flight.capabilities, frozenset({'unitree'})))):
+        for robot, profile in (
+            (self.room, self.ground),
+            (self.adapter, self.flight),
+            (self.adapter, RobotProfile('mixed', self.flight.capabilities, frozenset({'unitree'}))),
+        ):
             with self.assertRaises(ValueError):
                 Go2Skills(robot, profile, self.room.mission)
         with self.assertRaises(TypeError):
             Go2InstructionAgent(RobotSkills(self.room, self.flight, self.room.mission), None, None, None)
         with self.assertRaises(ValueError):
             Go2ExplorationMap(self.room.mission).candidates(
-                MissionFrame((0, 0, 0), 0, 0), {'position': [0, 0, 0], 'heading': 0, 'backend': 'ego_planner'},
-                {'status': 'ready', 'occupied': []})
+                MissionFrame((0, 0, 0), 0, 0),
+                {'position': [0, 0, 0], 'heading': 0, 'backend': 'ego_planner'},
+                {'status': 'ready', 'occupied': []},
+            )
 
     def test_fleet_factories_do_not_share_strategy(self):
         self.assertIs(FleetTasks.instruction_type, InstructionAgent)
         self.assertIs(FleetTasks.skills_type, RobotSkills)
         self.assertIs(SimTasks.instruction_type, Go2InstructionAgent)
         self.assertIs(SimTasks.skills_type, Go2Skills)
-        for cls, robot, profile, expected in ((SimTasks, self.adapter, self.ground, Go2ExplorationMap),
-                                              (FleetTasks, self.room, self.flight, ExplorationMap)):
+        for cls, robot, profile, expected in (
+            (SimTasks, self.adapter, self.ground, Go2ExplorationMap),
+            (FleetTasks, self.room, self.flight, ExplorationMap),
+        ):
             skills = cls.skills_type(robot, profile, self.room.mission)
             agent = cls.instruction_type(skills, None, PlanInbox(Assignment(1, 'execute')), None)
             self.assertIs(type(agent.exploration), expected)

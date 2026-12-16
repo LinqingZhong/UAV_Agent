@@ -1,4 +1,5 @@
 """Go2 turn frames are bearing hints only. Confirm on fresh stationary images."""
+
 import asyncio
 import math
 
@@ -6,7 +7,7 @@ from ..robot import RobotUnavailable, SkillError
 
 
 def separation(left, right):
-    return abs(math.remainder(left-right, math.tau))
+    return abs(math.remainder(left - right, math.tau))
 
 
 class TurnScan:
@@ -14,7 +15,7 @@ class TurnScan:
         self.agent, self.plan, self.view_id = agent, plan, view_id
         self.target, self.detector = target, detector
         self.last, self.end = start, end
-        self.interval = min(math.radians(25), max(math.radians(10), separation(start, end)/3))
+        self.interval = min(math.radians(25), max(math.radians(10), separation(start, end) / 3))
         self.pending = []
         self.lock = asyncio.Lock()
         self.best = None
@@ -23,8 +24,11 @@ class TurnScan:
     async def progress(self, goal, state):
         # Called only by wait_waypoint on an executing, owned goal. Never replace it.
         angle = state['heading']
-        if (len(self.pending) >= 7 or separation(angle, self.last) < self.interval
-                or separation(angle, self.end) < math.radians(7)):
+        if (
+            len(self.pending) >= 7
+            or separation(angle, self.last) < self.interval
+            or separation(angle, self.end) < math.radians(7)
+        ):
             return
         try:
             # Go2 RGB has no exposure-synchronized pose. observe() checks odometry
@@ -48,10 +52,18 @@ class TurnScan:
             note = getattr(self.agent, '_note_search_frame', None)
             if note:
                 note(obs)
-            self.agent.record('turn_observation', self.plan.revision, waypoint=self.view_id,
-                              heading_rad=obs.heading, image=image, box_1000=result.box,
-                              confirmed=result.confirmed, uncertain=result.uncertain,
-                              detail=result.detail[:120], target=self.target)
+            self.agent.record(
+                'turn_observation',
+                self.plan.revision,
+                waypoint=self.view_id,
+                heading_rad=obs.heading,
+                image=image,
+                box_1000=result.box,
+                confirmed=result.confirmed,
+                uncertain=result.uncertain,
+                detail=result.detail[:120],
+                target=self.target,
+            )
             if result.confirmed or (result.box and (result.uncertain or result.reframe)):
                 rank = (int(result.confirmed), -separation(obs.heading, self.end))
                 if self.best is None or rank > self.best[0]:

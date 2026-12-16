@@ -1,4 +1,5 @@
 """Sport lease acquisition and renewal for a direct ROS 2 velocity bridge."""
+
 import json
 import math
 import os
@@ -21,8 +22,8 @@ class SportLease:
         self.status = node.create_publisher(String, 'sport_lease_status', 1)
         self.name = f'{socket.gethostname()}/sport/{os.getpid()}'
         self.lease_id = 0
-        self.term = 0.
-        self.expires = self.next_call = self.next_status = 0.
+        self.term = 0.0
+        self.expires = self.next_call = self.next_status = 0.0
         self.pending = None
         self.confirmed = False
         self.epoch = ''
@@ -35,10 +36,18 @@ class SportLease:
     def publish(self):
         now = time.monotonic()
         msg = String()
-        msg.data = json.dumps(dict(held=self.valid(), epoch=self.epoch, reason=self.reason,
-                                   renewals=self.renewals, stamp=now, expires=self.expires))
+        msg.data = json.dumps(
+            dict(
+                held=self.valid(),
+                epoch=self.epoch,
+                reason=self.reason,
+                renewals=self.renewals,
+                stamp=now,
+                expires=self.expires,
+            )
+        )
         self.status.publish(msg)
-        self.next_status = now + .1
+        self.next_status = now + 0.1
 
     def invalidate(self, reason):
         # Attempt a final stop only while the last confirmed term still covers it.
@@ -46,9 +55,9 @@ class SportLease:
         self.lease_id = 0
         self.confirmed = False
         self.epoch = ''
-        self.expires = 0.
+        self.expires = 0.0
         self.pending = None
-        self.next_call = time.monotonic() + .5
+        self.next_call = time.monotonic() + 0.5
         self.reason = reason
         self.publish()
 
@@ -71,7 +80,11 @@ class SportLease:
             try:
                 grant = json.loads(msg.data)
                 lease_id, micros = grant['id'], grant['term']
-                if type(lease_id) != int or (lease_id == 0 or not -(2**63) <= lease_id < 2**63) or type(micros) not in (int,float):
+                if (
+                    type(lease_id) is not int
+                    or (lease_id == 0 or not -(2**63) <= lease_id < 2**63)
+                    or type(micros) not in (int, float)
+                ):
                     raise ValueError
                 self.term = micros / 1e6
                 if not math.isfinite(self.term) or self.term <= 0 or sent + self.term <= now:
@@ -88,7 +101,7 @@ class SportLease:
             self.renewals += 1
             self.confirmed = True
             self.reason = ''
-            self.next_call = sent + .3 * self.term
+            self.next_call = sent + 0.3 * self.term
         self.expires = sent + self.term
         self.publish()
 
@@ -104,8 +117,8 @@ class SportLease:
             req.header.identity.id = time.monotonic_ns()
             req.header.identity.api_id = op
             req.header.lease.id = self.lease_id
-            req.parameter = json.dumps({'name':self.name} if op == self.APPLY else {})
-            limit = min(now + .5 * self.term, self.expires) if self.lease_id else now + 1.
+            req.parameter = json.dumps({'name': self.name} if op == self.APPLY else {})
+            limit = min(now + 0.5 * self.term, self.expires) if self.lease_id else now + 1.0
             self.pending = (req.header.identity.id, op, now, limit)
             self.request.publish(req)
         if now >= self.next_status:

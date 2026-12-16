@@ -1,13 +1,14 @@
 """Passive Go2 waypoint trace. All ROS endpoints below are subscriptions."""
+
 import argparse
 import json
 import math
 import os
-from pathlib import Path
 import re
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import rclpy
 from action_msgs.msg import GoalStatusArray
@@ -32,28 +33,28 @@ class Recorder(Node):
         self.feedback_indices = {}
         self.start_ns = 0
         action = namespace + '/follow_waypoints/_action/'
-        self.create_subscription(GoalStatusArray, action + 'status', self.status,
-                                 qos_profile_action_status_default)
-        self.create_subscription(FollowWaypoints.Impl.FeedbackMessage, action + 'feedback',
-                                 self.feedback, 10)
+        self.create_subscription(
+            GoalStatusArray, action + 'status', self.status, qos_profile_action_status_default
+        )
+        self.create_subscription(FollowWaypoints.Impl.FeedbackMessage, action + 'feedback', self.feedback, 10)
         self.create_subscription(PointStamped, namespace + '/planner_goal', self.goal, 10)
         self.create_subscription(Odometry, odometry, self.odometry, qos_profile_sensor_data)
-        self.create_timer(.05, self.sample)
+        self.create_timer(0.05, self.sample)
 
     def write(self, event, **fields):
-        self.file.write(json.dumps(dict(unix_s=time.time(), event=event, **fields),
-                                   allow_nan=False) + '\n')
+        self.file.write(json.dumps(dict(unix_s=time.time(), event=event, **fields), allow_nan=False) + '\n')
         self.file.flush()
 
     def link_job(self, uid, path):
         # The gateway assigns the SDK job ID before it submits the ROS goal.
-        request = urllib.request.Request('http://127.0.0.1:8810/state',
-                                         headers={'Authorization': 'Bearer ' + self.token})
+        request = urllib.request.Request(
+            'http://127.0.0.1:8810/state', headers={'Authorization': 'Bearer ' + self.token}
+        )
         for _ in range(12):
             if self.uid != uid:
                 return
             try:
-                with urllib.request.urlopen(request, timeout=.6) as response:
+                with urllib.request.urlopen(request, timeout=0.6) as response:
                     job = json.load(response)['state']['active_job']
                 if job and job['goal_id'] == uid and re.fullmatch('[0-9a-f]{12}', job['id']):
                     alias = self.directory / (job['id'] + '.jsonl')
@@ -63,7 +64,7 @@ class Recorder(Node):
             except (OSError, ValueError, KeyError) as exc:
                 if _ == 11:
                     self.get_logger().warning('SDK job lookup failed: ' + type(exc).__name__)
-            time.sleep(.15)
+            time.sleep(0.15)
 
     def status(self, msg):
         entries = [(bytes(s.goal_info.goal_id.uuid).hex(), s) for s in msg.status_list]
@@ -81,9 +82,16 @@ class Recorder(Node):
                 self.uid, self.start_ns = uid, nanos(s.goal_info.stamp)
                 self.anchor = self.last_sample = None
                 self.index = self.feedback_indices.get(uid)
-                self.write('start', ros_goal_id=uid, accepted_ns=self.start_ns,
-                           radius_m=self.radius, settle_required_s=1., max_drift_m=.02,
-                           max_turn_deg=2., waypoint_index=self.index)
+                self.write(
+                    'start',
+                    ros_goal_id=uid,
+                    accepted_ns=self.start_ns,
+                    radius_m=self.radius,
+                    settle_required_s=1.0,
+                    max_drift_m=0.02,
+                    max_turn_deg=2.0,
+                    waypoint_index=self.index,
+                )
                 if self.target and self.target[0] >= self.start_ns:
                     self.write('target', stamp_ns=self.target[0], xy=self.target[1:])
                 if self.token:
@@ -110,14 +118,15 @@ class Recorder(Node):
 
     def odometry(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        if msg.header.frame_id not in ('odom', 'map') or not all(map(math.isfinite,
-                (p.x, p.y, p.z, q.x, q.y, q.z, q.w))):
+        if msg.header.frame_id not in ('odom', 'map') or not all(
+            map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w))
+        ):
             self.pose = None
             return
         stamp = nanos(msg.header.stamp)
         if self.pose and self.pose[0] == stamp:
             return
-        angle = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z))
+        angle = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         self.pose = stamp, time.monotonic(), p.x, p.y, angle
 
     def sample(self):
@@ -126,25 +135,25 @@ class Recorder(Node):
         stamp, received, x, y, angle = self.pose
         if self.last_sample and self.last_sample['odom_ns'] == stamp:
             return
-        if time.monotonic() - received >= .5:
+        if time.monotonic() - received >= 0.5:
             self.anchor = None
             return
-        if self.anchor and received - self.anchor[-1] >= .5:
+        if self.anchor and received - self.anchor[-1] >= 0.5:
             self.anchor = None
-        distance = math.hypot(self.target[1]-x, self.target[2]-y)
+        distance = math.hypot(self.target[1] - x, self.target[2] - y)
         inside = distance <= self.radius
-        elapsed, drift, turn = 0., None, None
+        elapsed, drift, turn = 0.0, None, None
         reset = None
         if inside:
             if self.anchor:
                 ax, ay, base, since, _ = self.anchor
-                drift = math.hypot(x-ax, y-ay)
-                turn = abs(math.degrees(math.atan2(math.sin(angle-base), math.cos(angle-base))))
-                if drift > .02 or turn > 2.:
+                drift = math.hypot(x - ax, y - ay)
+                turn = abs(math.degrees(math.atan2(math.sin(angle - base), math.cos(angle - base))))
+                if drift > 0.02 or turn > 2.0:
                     reset = 'position_or_yaw_drift'
                     self.anchor = None
                 else:
-                    elapsed = received-since
+                    elapsed = received - since
                     self.anchor = ax, ay, base, since, received
             if self.anchor is None:
                 self.anchor = x, y, angle, received, received
@@ -152,10 +161,19 @@ class Recorder(Node):
             if self.anchor:
                 reset = 'left_radius'
             self.anchor = None
-        self.last_sample = dict(odom_ns=stamp, waypoint_index=self.index, xy=[x,y],
-                                target_xy=self.target[1:], remaining_m=distance, yaw_rad=angle,
-                                inside_radius=inside, observed_settle_s=elapsed, drift_m=drift,
-                                turn_deg=turn, reset=reset)
+        self.last_sample = dict(
+            odom_ns=stamp,
+            waypoint_index=self.index,
+            xy=[x, y],
+            target_xy=self.target[1:],
+            remaining_m=distance,
+            yaw_rad=angle,
+            inside_radius=inside,
+            observed_settle_s=elapsed,
+            drift_m=drift,
+            turn_deg=turn,
+            reset=reset,
+        )
         self.write('sample', **self.last_sample)
 
 

@@ -1,10 +1,10 @@
 """Validate routes and bridge SDK jobs to ROS 2 Foxy's FollowWaypoints action."""
-from collections import deque
+
 import math
 import threading
 import time
 import uuid
-
+from collections import deque
 
 
 def route_params(params):
@@ -24,24 +24,37 @@ def route_params(params):
             raise ValueError('map points need the target body height z')
         if not all(type(v) in (int, float) and math.isfinite(v) for v in p):
             raise ValueError('all coordinates must be finite numbers')
-        normalized.append([float(v) for v in p] + ([0.] if len(p) == 2 else []))
+        normalized.append([float(v) for v in p] + ([0.0] if len(p) == 2 else []))
     task_id = params.get('task_id')
     if 'task_id' in params and (not isinstance(task_id, str) or not task_id.strip() or len(task_id) > 128):
         raise ValueError('task_id must be a nonempty string of at most 128 characters')
     execution = params.get('execution', 'preview')
-    if execution not in ('preview','live'):
+    if execution not in ('preview', 'live'):
         raise ValueError('execution must be preview or live')
     result = {'frame': frame, 'points': normalized, 'task_id': task_id, 'execution': execution}
     if 'approach_epoch' in params:
         epoch = params['approach_epoch']
-        if (frame != 'map' or len(points) != 1 or execution != 'live' or not task_id
-                or not isinstance(epoch,str) or not epoch or 'observe_yaw_rad' in params):
+        if (
+            frame != 'map'
+            or len(points) != 1
+            or execution != 'live'
+            or not task_id
+            or not isinstance(epoch, str)
+            or not epoch
+            or 'observe_yaw_rad' in params
+        ):
             raise ValueError('expected one live fusion waypoint with epoch and task_id')
         result['approach_epoch'] = epoch
     if 'observe_yaw_rad' in params:
         angle = params['observe_yaw_rad']
-        if (frame != 'map' or len(points) != 1 or execution != 'live' or not task_id
-                or type(angle) not in (int, float) or not -math.pi <= angle <= math.pi):
+        if (
+            frame != 'map'
+            or len(points) != 1
+            or execution != 'live'
+            or not task_id
+            or type(angle) not in (int, float)
+            or not -math.pi <= angle <= math.pi
+        ):
             raise ValueError('expected one live odom anchor, task_id and absolute yaw in radians')
         result['observe_yaw_rad'] = angle
     return result
@@ -61,7 +74,7 @@ class RouteJob:
         self.drive_epoch = None
         self.odom_motion = False
         self.plan = None
-        self.plan_stamp = 0.
+        self.plan_stamp = 0.0
 
     def to_dict(self):
         plan = None
@@ -69,11 +82,26 @@ class RouteJob:
             plan = dict(frame=self.plan['frame'], target=self.plan['target'])
             for kind in ('global', 'local'):
                 sample = self.plan.get(kind)
-                if sample and time.monotonic() - sample[0] < 2.:
+                if sample and time.monotonic() - sample[0] < 2.0:
                     plan[kind] = sample[1]
-        return dict(id=self.id, op=self.op, params=self.params, status=self.status, result=self.result, error=self.error,
-                    t0=self.t0, t1=self.t1, elapsed_s=(self.t1 or time.time()) - self.t0, planner_map=plan, phase=self.phase, goal_id=self.goal_id, drive_stop_reason=self.drive_stop_reason, odom_motion=self.odom_motion,
-                    current_waypoint=self.current_waypoint, total_waypoints=len(self.params['points']))
+        return dict(
+            id=self.id,
+            op=self.op,
+            params=self.params,
+            status=self.status,
+            result=self.result,
+            error=self.error,
+            t0=self.t0,
+            t1=self.t1,
+            elapsed_s=(self.t1 or time.time()) - self.t0,
+            planner_map=plan,
+            phase=self.phase,
+            goal_id=self.goal_id,
+            drive_stop_reason=self.drive_stop_reason,
+            odom_motion=self.odom_motion,
+            current_waypoint=self.current_waypoint,
+            total_waypoints=len(self.params['points']),
+        )
 
 
 class Routes:
@@ -89,6 +117,7 @@ class Routes:
     def approach_source(self, epoch):
         if epoch.startswith('static:') and self.lidar is not None:
             from .projection_preview import StaticTargetGuard
+
             return StaticTargetGuard(self.lidar)
         return self.fusion
 
@@ -113,7 +142,9 @@ class Routes:
                 reason = self.drive.reason()
                 if reason:
                     raise ConnectionError(reason)
-            if 'observe_yaw_rad' in params and (not self.lidar or not callable(getattr(self.drive, 'turn', None))):
+            if 'observe_yaw_rad' in params and (
+                not self.lidar or not callable(getattr(self.drive, 'turn', None))
+            ):
                 raise ConnectionError('observation turns unavailable')
             if 'approach_epoch' in params:
                 feed = self.approach_source(params['approach_epoch'])
@@ -133,9 +164,11 @@ class Routes:
             with self.changed:
                 for key, value in values.items():
                     setattr(job, key, value)
+
         try:
             if 'observe_yaw_rad' in job.params:
                 from .observation_turn import align
+
                 status, missed = align(self, job)
             else:
                 status, missed = self.backend.follow(job.params, job.cancel, update)
@@ -181,6 +214,7 @@ class OdometryFeed:
     def __init__(self, node, odom_topic):
         from nav_msgs.msg import Odometry
         from rclpy.qos import qos_profile_sensor_data
+
         self.odom = None
         self.pose_history = deque(maxlen=150)
         self.odom_sub = node.create_subscription(Odometry, odom_topic, self._odom, qos_profile_sensor_data)
@@ -191,19 +225,26 @@ class OdometryFeed:
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
         if self.odom and self.odom[1]['stamp_s'] == stamp:
             return
-        self.odom = (time.monotonic(), {'frame': msg.header.frame_id, 'child_frame': msg.child_frame_id,
-                     'stamp_s': stamp,
-                     'position': [p.x, p.y, p.z], 'orientation_xyzw': [q.x, q.y, q.z, q.w]})
+        self.odom = (
+            time.monotonic(),
+            {
+                'frame': msg.header.frame_id,
+                'child_frame': msg.child_frame_id,
+                'stamp_s': stamp,
+                'position': [p.x, p.y, p.z],
+                'orientation_xyzw': [q.x, q.y, q.z, q.w],
+            },
+        )
 
         if self.pose_history and stamp < self.pose_history[-1]['stamp_s']:
             self.pose_history.clear()
         self.pose_history.append(self.odom[1])
 
     def pose_for_path(self, stamp):
-        if not self.pose_history or time.monotonic() - self.odom[0] > .5:
+        if not self.pose_history or time.monotonic() - self.odom[0] > 0.5:
             return None
         p = min(self.pose_history, key=lambda p: abs(p['stamp_s'] - stamp))
-        if p['frame'].lstrip('/') == 'odom' and abs(p['stamp_s'] - stamp) < .1:
+        if p['frame'].lstrip('/') == 'odom' and abs(p['stamp_s'] - stamp) < 0.1:
             return p
 
     def odometry(self):
@@ -215,6 +256,7 @@ class WaypointAction(OdometryFeed):
     def __init__(self, node, namespace, odom_topic):
         from nav2_msgs.action import FollowWaypoints
         from rclpy.action import ActionClient
+
         super().__init__(node, odom_topic)
         self.node = node
         self.name = namespace.rstrip('/') + '/follow_waypoints'
@@ -227,18 +269,22 @@ class WaypointAction(OdometryFeed):
         from geometry_msgs.msg import PoseStamped
         from nav2_msgs.action import FollowWaypoints
         from unique_identifier_msgs.msg import UUID
+
         goal = FollowWaypoints.Goal()
         for x, y, z in params['points']:
             p = PoseStamped()
             p.header.frame_id = params['frame']
             p.header.stamp = self.node.get_clock().now().to_msg()
             p.pose.position.x, p.pose.position.y, p.pose.position.z = x, y, z
-            p.pose.orientation.w = 1.
+            p.pose.orientation.w = 1.0
             goal.poses.append(p)
         uid = uuid.uuid4()
         update(goal_id=uid.hex)
-        sent = self.client.send_goal_async(goal, goal_uuid=UUID(uuid=list(uid.bytes)),
-            feedback_callback=lambda msg: update(current_waypoint=int(msg.feedback.current_waypoint)))
+        sent = self.client.send_goal_async(
+            goal,
+            goal_uuid=UUID(uuid=list(uid.bytes)),
+            feedback_callback=lambda msg: update(current_waypoint=int(msg.feedback.current_waypoint)),
+        )
         # Keep the job active if the reply is late. Releasing it could submit a second route.
         future_event(sent).wait()
         handle = sent.result()
@@ -251,6 +297,7 @@ class WaypointAction(OdometryFeed):
             if cancel.is_set():
                 update(phase='cancel_requested')
                 reply = handle.cancel_goal_async()
+
                 def cancel_reply(future):
                     try:
                         accepted = bool(future.result().goals_canceling)
@@ -258,6 +305,7 @@ class WaypointAction(OdometryFeed):
                         accepted = False
                     if not accepted and not done.is_set():
                         update(phase='cancel_unconfirmed')
+
                 reply.add_done_callback(cancel_reply)
                 done.wait()
                 break

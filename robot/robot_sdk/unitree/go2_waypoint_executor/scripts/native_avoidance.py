@@ -1,9 +1,9 @@
 """ROS transport for the Go2 ObstaclesAvoidClient velocity protocol (1.0.0.2)."""
+
 import json
 import time
 
 from unitree_api.msg import Request, Response
-
 
 SWITCH_SET = 1001
 SWITCH_GET = 1002
@@ -25,11 +25,12 @@ class NativeAvoidance:
         self.publisher = node.create_publisher(Request, topic, 10)
         if live:
             self.responses = node.create_subscription(
-                Response, 'api/obstacles_avoid/response', self.on_reply, 10)
+                Response, 'api/obstacles_avoid/response', self.on_reply, 10
+            )
         self.pending = None
         self.reply = None
         self.claim_attempted = False
-        self.next_poll = 0.
+        self.next_poll = 0.0
         node.get_logger().info(f'Native avoidance output: {self.publisher.topic_name}')
 
     def on_reply(self, msg):
@@ -77,19 +78,20 @@ class NativeAvoidance:
     def open(self, spin):
         if not self.live:
             return
-        deadline = time.monotonic() + 8.
-        while (not self.publisher.get_subscription_count()
-               or not self.node.count_publishers(self.responses.topic_name)):
+        deadline = time.monotonic() + 8.0
+        while not self.publisher.get_subscription_count() or not self.node.count_publishers(
+            self.responses.topic_name
+        ):
             if time.monotonic() >= deadline:
                 raise RuntimeError('Native avoidance service not discovered')
             spin()
         if not self.call(SWITCH_GET, {}, spin):
             self.call(SWITCH_SET, {'enable': True}, spin)
-            deadline = time.monotonic() + 2.
+            deadline = time.monotonic() + 2.0
             while not self.call(SWITCH_GET, {}, spin):
                 if time.monotonic() >= deadline:
                     raise RuntimeError('Native avoidance is still disabled after SwitchSet')
-                retry = time.monotonic() + .1
+                retry = time.monotonic() + 0.1
                 while time.monotonic() < retry:
                     spin()
         # A lost acknowledgement can mean the service changed the source anyway.
@@ -99,7 +101,7 @@ class NativeAvoidance:
         except RequestRejected:
             self.claim_attempted = False
             raise
-        settle_until = time.monotonic() + .5  # Settling interval in the vendor example.
+        settle_until = time.monotonic() + 0.5  # Settling interval in the vendor example.
         while time.monotonic() < settle_until:
             spin()
         if not self.call(SWITCH_GET, {}, spin):
@@ -122,7 +124,7 @@ class NativeAvoidance:
     def close(self, spin):
         if not self.claim_attempted:
             return
-        self.move(0., 0., 0.)
+        self.move(0.0, 0.0, 0.0)
         for attempt in range(2):
             try:
                 self.call(SELECT_SOURCE, {'is_remote_commands_from_api': False}, spin)
