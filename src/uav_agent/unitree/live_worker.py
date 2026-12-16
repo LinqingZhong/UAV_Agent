@@ -130,8 +130,8 @@ async def main():
         await run_task(port)
 
 
-async def run_task(port):
-    robot=Monitored('127.0.0.1',port,Path('.venv/unitree.token').read_text().strip(),robot_id='go2_01',execution='live',min_battery=MIN_BATTERY)
+async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
+    robot=Monitored('127.0.0.1',port,token_file.read_text().strip(),robot_id='go2_01',execution='live',min_battery=MIN_BATTERY)
     robot.client = TimedClient('127.0.0.1', port, token=robot.client.token, timeout_s=2.,
                                metrics=folder/'requests.jsonl')
     log('channel', dedicated=port != 8810)
@@ -154,7 +154,8 @@ async def run_task(port):
     obs=await skills.observe()
     print(uid,'home',skills.frame,'obstacles',len(m['occupied']),'frame',len(obs.jpeg),flush=True)
     if not execute: return
-    model=Go2Vision(MODEL_PATH,'cuda:0')
+    if model is None:
+        model=Go2Vision(MODEL_PATH,'cuda:0')
     memory=MissionMemory(folder)
     inbox=PlanInbox(Assignment(1,'execute'))
     agent=Search(skills,model,inbox,memory,trace_views=True)
@@ -230,8 +231,8 @@ async def run_task(port):
         log('telemetry_summary', shared_reads=robot._reads.shared)
         memory.close()
 
-def launch(args):
-    global uid, folder, stop, instruction, steps, mission, execute, begin
+def launch(args, *, onboard_model=None, token_file=None):
+    global uid, folder, stop, instruction, steps, mission, execute, begin, task_map
     if len(args) != 2 or args[0] not in ('--execute', '--check') or not re.fullmatch('[0-9a-f]{12}', args[1]):
         raise ValueError('expected operation and task id')
     execute, uid = args[0] == '--execute', args[1]
@@ -240,11 +241,15 @@ def launch(args):
         spec = json.loads((folder/'instruction.json').read_bytes())
         instruction = spec['instruction']
         steps = tuple(Step(**item) for item in spec['steps'])
-        if not steps or not os.environ.get('GO2_AGENT_SSH'):
+        if not steps or (onboard_model is None and not os.environ.get('GO2_AGENT_SSH')):
             raise ValueError('Missing plan or Go2 channel')
         mission = replace(search_mission(instruction), timeout_s=240)
         begin = time.monotonic()
-        asyncio.run(main())
+        task_map = TaskMap()
+        if onboard_model is None:
+            asyncio.run(main())
+        else:
+            asyncio.run(run_task(8810, onboard_model, token_file))
     except Exception as exc:
         (folder/'error.txt').write_text(str(exc)[:300], encoding='utf8')
         raise

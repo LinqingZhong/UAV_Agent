@@ -137,6 +137,8 @@ async def compile_task(model, text):
 
 
 class LiveTasks:
+    inference = '笔记本推理'
+
     def __init__(self, watch, root, ssh_target, model):
         self.model = model
         self.planning = threading.Lock()
@@ -150,7 +152,7 @@ class LiveTasks:
         with self.lock:
             state = self.watch.snapshot()
             if self.current and self.process is None:
-                return dict(self.current, live_input=True)
+                return dict(self.current, live_input=True, inference=self.inference)
             if self.current:
                 same = state.get('id') == self.current['id']
                 code = self.process.poll()
@@ -171,7 +173,7 @@ class LiveTasks:
                         self.process = None
                     else:
                         self.current = None
-            return dict(state, live_input=True)
+            return dict(state, live_input=True, inference=self.inference)
 
     def _stop(self):
         return self.root / (self.current['id']+'.stop')
@@ -226,13 +228,15 @@ class LiveTasks:
             folder = self.root / uid
             folder.mkdir()
             (folder/'instruction.json').write_text(json.dumps(dict(instruction=text, steps=[asdict(s) for s in steps]), ensure_ascii=False), encoding='utf8')
-            env = dict(os.environ, GO2_AGENT_SSH=self.ssh_target)
-            with (folder/'worker.log').open('ab') as out:
-                proc = subprocess.Popen([sys.executable, '-B', '-u', '-m', 'uav_agent.unitree.live_worker',
-                                         '--execute', uid], env=env, stdin=subprocess.DEVNULL,
-                                        stdout=out, stderr=out)
-            self.process = proc
+            self.process = self._start_worker(uid, folder)
             self.current = dict(id=uid, live_watch=True, device='go2_01', model='InternVL3.5-1B',
                                 instruction=text, running=True, status='pending', events=[], history=[],
                                 metrics=dict(distance_traveled_m=0, routes_arrived=0), path=[[0., 0.]])
             return self.snapshot()
+
+    def _start_worker(self, uid, folder):
+        env = dict(os.environ, GO2_AGENT_SSH=self.ssh_target)
+        with (folder/'worker.log').open('ab') as out:
+            return subprocess.Popen([sys.executable, '-B', '-u', '-m', 'uav_agent.unitree.live_worker',
+                                     '--execute', uid], env=env, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=out)

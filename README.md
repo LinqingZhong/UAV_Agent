@@ -2,7 +2,12 @@
 
 基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供本地 1B 单机搜索、WRP 云端编排和室内仿真入口。
 
-Unitree Go2 通过集群 UI 接收自然语言任务，工作站 Agent 生成搜索和接近航点，机载 FAR 与局部规划器执行。新设备从[机载 SDK 部署指南](robot/deploy/unitree/README.md)开始。使用现有设备可直接查看[工作站实机入口](src/uav_agent/README.md#workstation-monitor)或[本地仿真](src/uav_agent/README.md#go2-fleet-simulation-on-windows)。
+Unitree Go2 通过集群 UI 接收自然语言任务。新设备从[机载 SDK 部署指南](robot/deploy/unitree/README.md)开始，仿真见 [Windows 本地仿真](src/uav_agent/README.md#go2-fleet-simulation-on-windows)。实机部署可选择推理位置，两种方式均由机载 FAR 与局部规划器执行航点。
+
+| 部署方式 | 任务解析与视觉推理 | 笔记本职责 |
+|---|---|---|
+| [笔记本推理](robot/deploy/unitree/edge-demo/README.md#笔记本推理) | 笔记本运行 `--live-input` | 运行 Agent、发布指令和可视化 |
+| [端侧推理](robot/deploy/unitree/edge-demo/README.md#端侧推理) | Jetson 运行 `--jetson`，使用 TensorRT FP16 和 llama.cpp Q8_0 | 通过 SSH 转发页面，发布指令和可视化 |
 
 本仓库是当前最新版的完整代码，不包含历史版本。
 

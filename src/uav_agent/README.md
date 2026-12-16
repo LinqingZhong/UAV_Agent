@@ -37,6 +37,10 @@ See [mission.py](mission.py) for the coordinate and revision contract, [robot.py
 
 ## Unitree Go2 waypoints
 
+### Jetson inference
+
+Run `bash robot/deploy/unitree/edge-demo/serve.sh` from the full checkout on a configured Go2. It selects `--jetson` for local planning and vision with TensorRT FP16 and llama.cpp Q8_0. Forward port 8785 to the laptop for the browser. See the [deployment guide](../../robot/deploy/unitree/edge-demo/README.md) for required assets and both launch profiles.
+
 ### Workstation monitor
 
 From the repository root with `PYTHONPATH=src;robot`, run `python -m uav_agent.unitree.watch --help` to see the monitoring and live input options. The previous `uav_agent.go2_watch` command also starts this monitor.

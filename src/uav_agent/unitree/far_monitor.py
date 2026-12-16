@@ -32,7 +32,7 @@ def history(folder):
 
 class FarMonitor:
     def __init__(self, host, link, root):
-        if not re.fullmatch(r'[\w.]+@[\w.-]+', host):
+        if host is not None and not re.fullmatch(r'[\w.]+@[\w.-]+', host):
             raise ValueError('expected user@host')
         self.latest = None
         self.link, self.root, self.host = link, root, host
@@ -49,6 +49,10 @@ class FarMonitor:
         cmd = ['ssh','-T','-o','ClearAllForwardings=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=5',
                '-o','ServerAliveInterval=5','-o','ServerAliveCountMax=2',self.host,
                'source ~/unitree_ros2/setup.sh >&2 && source ~/autonomy_stack_go2/install/setup.bash >&2 && python3 -u -']
+        if self.host is None:
+            setup = ('source ~/unitree_ros2/setup.sh >&2 && '
+                     'source ~/autonomy_stack_go2/install/setup.bash >&2 && exec /usr/bin/python3 -u -')
+            cmd = ['bash', '-c', setup]
         cached, last_id = None, None
         while True:
             try:

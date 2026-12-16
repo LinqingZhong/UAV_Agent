@@ -1330,14 +1330,14 @@ function renderTask(state) {
     go2TaskMap ??= new Go2TaskMap($(".task-lidar"));
     go2TaskMap.set(state);
   } else drawTaskTrack(state, goals);
-  const stamp = [state.id, state.status, state.events.at(-1)?.seq].join("-");
+  const stamp = [state.id, state.status, state.events.at(-1)?.seq, state.inference].join("-");
   if (lastTaskRender === stamp) return;
   if (!lastTaskRender && state.instruction && $("#agent-text").value === $("#agent-text").defaultValue) {
     $("#agent-text").value = state.instruction;
   }
   lastTaskRender = stamp;
   taskId = state.id;
-  $("#agent-model").textContent = state.device + " · " + state.model + " · 本地解析与视觉推理";
+  $("#agent-model").textContent = [state.device, state.model, state.inference || "本地解析与视觉推理"].join(" · ");
   $("#agent-id").textContent = state.id || "";
   $("#agent-state").textContent = labelTask(state.status);
   const log = $("#agent-events");
