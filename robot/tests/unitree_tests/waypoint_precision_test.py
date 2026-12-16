@@ -30,6 +30,7 @@ class ArrivalTests(unittest.TestCase):
         n.pose = NS(position=NS(x=.5, y=0.), orientation=NS(x=0., y=0., z=0., w=1.))
         n.final_radius, n.index, n.leg_stamp = self.module.FINAL_RADIUS_M, 0, 100
         n.shift_since = n.settle_anchor = n.progress = n.waiting_stamp = None
+        n.retry_until = None
         n.leg_started, n.leg_timeout = 0., 120.
         n.ready = lambda now: True
         n.finish, n.hold, n.issue, n.get_logger = Mock(), Mock(), Mock(), Mock()
@@ -66,6 +67,57 @@ class ArrivalTests(unittest.TestCase):
         self.node.issue.assert_called_once()
         self.assertIsNone(self.node.settle_anchor)
         self.node.finish.assert_not_called()
+
+    def test_rebound_rearms_inside_then_requires_full_dwell(self):
+        self.sample(0., .1496)
+        self.sample(.45, .1640)
+        self.sample(.65, .1495)
+        self.sample(.85, .1642)
+        self.assertEqual(self.node.hold.call_count, 2)
+        self.node.issue.assert_called_once_with(self.node.targets[0])
+        self.assertIsNone(self.node.settle_anchor)
+        self.sample(1., .134)
+        self.sample(1.95, .149)
+        self.node.finish.assert_not_called()
+        self.sample(2., .149)
+        self.node.finish.assert_called_once_with('succeed')
+
+    def test_retry_does_not_make_inner_aim_mandatory(self):
+        for t, distance in [(0., .149), (.1, .165), (.5, .145), (1.4, .145), (2.3, .145)]:
+            self.sample(t, distance)
+        self.node.finish.assert_not_called()
+        self.sample(2.5, .145)
+        self.node.finish.assert_called_once_with('succeed')
+
+    def test_stationary_near_miss_replans_once_and_still_aborts(self):
+        self.sample(0., .162)
+        self.sample(1.95, .162)
+        self.node.issue.assert_not_called()
+        self.sample(2., .162)
+        self.sample(4.2, .162)
+        self.node.issue.assert_called_once_with(self.node.targets[0])
+        self.node.hold.assert_called_once()
+        self.node.finish.assert_not_called()
+        self.sample(6., .162)
+        self.node.finish.assert_called_once_with('abort')
+
+    def test_recovery_does_not_override_cancel_stale_or_shift(self):
+        for condition in ('cancel', 'stale', 'shift'):
+            with self.subTest(condition=condition):
+                self.setUp()
+                self.sample(0., .162)
+                if condition == 'cancel':
+                    self.node.active_goal.is_cancel_requested = True
+                elif condition == 'stale':
+                    self.node.ready = lambda now: False
+                else:
+                    self.node.shift_since = 1.
+                self.sample(2., .162)
+                self.node.issue.assert_not_called()
+                if condition == 'shift':
+                    self.node.finish.assert_not_called()
+                else:
+                    self.node.finish.assert_called_once_with('canceled' if condition == 'cancel' else 'abort')
 
     def test_no_motion_aborts_but_does_not_treat_detour_as_stall(self):
         self.sample(0, .55)
