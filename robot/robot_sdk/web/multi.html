@@ -34,6 +34,81 @@
     </aside>
 
     <div class="workspace">
+      <section id="far-panel" class="panel" hidden aria-label="Go2 FAR 地形与航点">
+        <div class="panel-header"><div><h2>FAR 地形与航点</h2><small id="far-source" class="muted"></small></div>
+          <div class="header-actions"><span id="far-state" class="pill">等待数据</span>
+            <button class="button" id="far-freeze">冻结</button><button class="button" id="far-reset">复位</button></div>
+        </div>
+        <div id="far-layers"></div>
+        <canvas id="far-map" aria-label="FAR 俯视图，滚轮缩放、拖动平移、点击查点"></canvas>
+        <div id="far-points" aria-label="历史航点"></div>
+        <div id="far-info"></div>
+        <div class="muted" id="far-note">滚轮缩放 · 拖动平移 · 点击查点　空白表示缺少观测，绿色为 FAR 空闲采样，未验证整条路线。</div>
+      </section>
+      <section id="agent-panel" class="panel" hidden aria-labelledby="agent-heading">
+        <div class="panel-header">
+          <div><h2 id="agent-heading">Agent 任务</h2><p id="agent-model" class="muted"></p></div>
+          <span class="pill" id="agent-state" role="status"></span>
+        </div>
+        <form id="agent-form">
+          <textarea id="agent-text" rows="2" maxlength="400" required aria-label="自然语言任务">向前移动1米，然后观察当前画面，然后返回起点</textarea>
+          <div class="header-actions">
+            <button class="button primary" id="agent-run">执行仿真</button>
+            <button class="button stop" id="agent-stop" type="button" disabled>取消</button>
+          </div>
+        </form>
+        <div id="go2-live-help" hidden>
+          <span>可直接输入“到达蓝色水瓶，然后返回起点”。仅用于静止物体，目标停靠距离约 1.25 米。未指定返程时停在终点。</span>
+          <button class="button" id="go2-compare" type="button">仅对比拆解</button>
+          <div id="go2-results" hidden>
+            <p>整句模型原始输出（仅对照，不执行）</p><code id="go2-raw"></code>
+            <p>实机候选计划（模型与规则校验）</p><div id="go2-hybrid"></div>
+          </div>
+          <div id="go2-feedback" role="status"></div>
+        </div>
+        <dialog id="go2-confirm" aria-labelledby="go2-review-title">
+          <h3 id="go2-review-title">Go2 实机 · 确认执行计划</h3>
+          <p id="go2-original"></p>
+          <ol id="go2-steps"></ol>
+          <p id="go2-warning"></p>
+          <div class="header-actions">
+            <button type="button" class="button" id="go2-back" autofocus>返回编辑</button>
+            <button type="button" class="button primary" id="go2-start">确认启动实机</button>
+          </div>
+        </dialog>
+        <div class="agent-body">
+          <div class="task-lidar">
+            <div class="map-heading"><h3 id="task-map-title">地面轨迹</h3><span class="muted task-grid">每格 0.5 m</span></div>
+            <div class="task-map-box">
+              <canvas id="agent-track" width="600" height="480" aria-label="仿真轨迹与航点"></canvas>
+              <div class="task-tools" hidden>
+                <button data-zoom="1.3" aria-label="放大">＋</button><button data-zoom="0.769" aria-label="缩小">−</button><button data-zoom="fit">全图</button>
+              </div>
+            </div>
+            <div class="task-legend" hidden>
+              <button data-layer="seen" aria-pressed="true" style="--ink:#7cc99b">已观察</button>
+              <button data-layer="hidden" aria-pressed="true" style="--ink:#e6b54a">遮挡盲区</button>
+              <button data-layer="camera" aria-pressed="true" style="--ink:#3980d1">当前视野</button>
+              <button data-layer="cells" aria-pressed="true" style="--ink:#ac6448">雷达障碍</button>
+              <button data-layer="global" aria-pressed="true" style="--ink:#3864d4">全局规划</button>
+              <button data-layer="local" aria-pressed="true" style="--ink:#df7814">局部路径</button>
+              <button data-layer="track" aria-pressed="true" style="--ink:#007c70">实走轨迹</button>
+              <button data-layer="goals" aria-pressed="true" style="--ink:#284491">航点与转向</button>
+            </div>
+            <div class="task-stops"></div>
+            <p class="muted" id="agent-position"></p>
+          </div>
+          <div class="agent-log">
+            <div class="map-heading"><h3>决策与执行</h3><span class="muted" id="agent-id"></span></div>
+            <p id="agent-plan"></p>
+            <ol id="agent-events"></ol>
+          </div>
+        </div>
+        <details class="agent-history">
+          <summary id="agent-summary"></summary>
+          <div id="agent-history"></div>
+        </details>
+      </section>
       <section aria-labelledby="camera-heading">
         <div class="section-title"><h2 id="camera-heading">实时视角</h2><span id="camera-count" class="muted"></span></div>
         <div id="feeds" class="feeds"></div>
@@ -143,10 +218,30 @@
 
   <template id="camera-template">
     <figure class="panel camera">
-      <figcaption><span class="device-label"><i class="device-dot"></i><b></b></span><span class="view-status"></span></figcaption>
+      <figcaption>
+        <span class="device-label"><i class="device-dot"></i><b></b></span>
+        <label class="projection-toggle" hidden><input type="checkbox" class="projection-on"> 雷达叠加</label>
+        <span class="view-status"></span>
+      </figcaption>
       <div class="camera-frame">
         <img alt="" hidden>
+        <canvas class="projection-layer" width="1920" height="1080" aria-label="原装 RGB 与雷达点云叠加" hidden></canvas>
         <span class="camera-placeholder">等待相机</span>
+      </div>
+      <div class="projection-tools" hidden>
+        <div class="projection-bar">
+          <span class="projection-info"></span>
+          <label><input class="projection-floor" type="checkbox"> 显示地面</label>
+          <button type="button" class="button projection-pause">冻结画面</button>
+        </div>
+        <div class="projection-legend">
+          <span>0–2 m</span><span>2–3.5 m</span><span>3.5–5 m</span><span>5 m 以上</span>
+        </div>
+        <details><summary>投影微调 · 官方安装位姿 / 估算内参与畸变</summary>
+          <div class="projection-fields"></div>
+          <div class="projection-bar"><small>按接收时间近似配对，仅供静态观察。调整不影响控制。</small>
+          <button type="button" class="button projection-reset">恢复估算值</button></div>
+        </details>
       </div>
     </figure>
   </template>
@@ -163,8 +258,58 @@
         <label><span>Y <small>左右</small></span><input type="range" aria-label="Y 左右位移" min="-1" max="1" step=".05" value="0"><output>0.00</output></label>
         <label><span>Z <small>升降</small></span><input type="range" aria-label="Z 升降位移" min="-.5" max=".5" step=".05" value="0"><output>0.00</output></label>
         <button type="submit" class="button primary" disabled>执行航点</button>
+        <label class="go2-execution" hidden>Go2 执行
+          <select><option value="live">实机行走</option><option value="preview">规划预览</option></select>
+        </label>
       </form>
     </div>
+  </template>
+
+<datalist id="go2-meter-ticks">
+    <option value="-5"></option>
+    <option value="-4"></option>
+    <option value="-3"></option>
+    <option value="-2"></option>
+    <option value="-1"></option>
+    <option value="0"></option>
+    <option value="1"></option>
+    <option value="2"></option>
+    <option value="3"></option>
+    <option value="4"></option>
+    <option value="5"></option>
+  </datalist>
+
+  <template id="go2-route-template">
+    <form class="go2-route" autocomplete="off">
+      <h3>Go2 航点路线</h3>
+      <div><button type="button" class="button go2-keys" aria-pressed="false" disabled>启用单机键盘</button></div>
+      <small class="muted go2-keys-help" hidden>W/S 前后，A/D 左右，Q/E 转向，空格停车。向前或斜前移动时，估算机头净距 &lt; 0.20 m 会触发停车；无有效回波时此保护不触发。松键后重新按键可再试。侧方与后方请自行确认。</small>
+      <label>航点输入 <select name="entry"><option value="offset">机体系滑条</option><option value="route">多航点 / 地图坐标</option></select></label>
+      <div class="go2-offset">
+        <label><span>X 前后</span><input type="range" name="dx" aria-label="Go2 前后位移（米）" min="-5" max="5" step="0.25" list="go2-meter-ticks" value="0"><output>0.00</output></label>
+        <label><span>Y 左右</span><input type="range" name="dy" aria-label="Go2 左右位移（米）" min="-5" max="5" step="0.25" list="go2-meter-ticks" value="0"><output>0.00</output></label>
+        <label><span>Z 升降</span><input type="range" aria-label="平地高度差固定为零" min="-.5" max=".5" value="0" disabled><output>0.00</output></label>
+      </div>
+      <label class="route-frame" hidden>坐标系 <select name="frame"><option value="base_link">起点机体系</option><option value="map">机器狗地图</option></select></label>
+      <fieldset class="route-modes"><legend>执行方式</legend>
+        <label><input type="radio" name="execution" value="live" checked>实机行走</label>
+        <label><input type="radio" name="execution" value="preview">规划预览</label>
+      </fieldset>
+      <label class="route-points" hidden>航点（米，每行一个 x, y, z）<textarea name="points" rows="3" placeholder="1, 0, 0" disabled required></textarea></label>
+      <small class="muted route-help"></small>
+      <div class="header-actions">
+        <button type="submit" class="button primary">提交实机航点</button>
+        <button type="button" class="button stop cancel-route">取消当前任务</button>
+      </div>
+    </form>
+  </template>
+
+  <template id="go2-map-template">
+    <section class="go2-plan-map">
+      <div class="map-heading"><h3>航点规划地图</h3><small class="muted plan-state"></small></div>
+      <canvas width="800" height="330" aria-label="Go2 雷达俯视图、规划路线和当前航点"></canvas>
+      <div class="plan-legend"><span>■ 雷达障碍物</span><span>蓝线 全局规划</span><span>橙线 局部路径</span><span>◎ 当前航点</span><span>▲ 机器狗</span><span>绿虚线 实走轨迹</span></div>
+    </section>
   </template>
 
   <template id="individual-template">

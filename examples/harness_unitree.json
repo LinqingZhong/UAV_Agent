@@ -1,0 +1,22 @@
+{
+  "mission": {
+    "instruction": "向前移动1米，然后返回起点",
+    "bounds": {"min_m": [-2, -2, -0.3], "max_m": [2, 2, 0.3]},
+    "timeout_s": 90,
+    "exploration": {"max_leg_m": 2.0}
+  },
+  "robots": [
+    {
+      "id": "go2_01",
+      "provider": "unitree",
+      "host": "127.0.0.1",
+      "port": 8810,
+      "token_env": "UNITREE_SDK_TOKEN",
+      "execution": "preview",
+      "capabilities": ["waypoint", "camera", "map3d"],
+      "waypoint_timeout_s": 35,
+      "min_battery": 0.20
+    }
+  ],
+  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"}
+}

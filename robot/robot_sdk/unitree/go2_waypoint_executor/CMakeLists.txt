@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.5)
+project(go2_waypoint_executor)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/waypoint_sequence.py DESTINATION lib/${PROJECT_NAME} RENAME waypoint_sequence)
+install(PROGRAMS scripts/send_route.py DESTINATION lib/${PROJECT_NAME} RENAME send_route)
+install(PROGRAMS scripts/velocity_bridge.py DESTINATION lib/${PROJECT_NAME} RENAME velocity_bridge)
+install(FILES scripts/native_avoidance.py scripts/sport_lease.py DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch
+        FILES_MATCHING PATTERN "*.launch.py")
+ament_package()

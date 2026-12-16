@@ -1,22 +1,26 @@
 # robot/ — 机器人 SDK（基于厂商接口，部署在机器人上）
 
-每种机器人一套 SDK，**每个机器人实例一个进程**；同款多台 = 同一程序多份配置。
-第一套是猫头鹰 OWL mini3L 无人机，提供 `native`、`ego_planner` 和 `captain` 三种控制后端。
+本目录支持猫头鹰 OWL mini3L 无人机和宇树 Unitree Go2 机器狗。每台设备运行自己的 SDK 网关，由工作站上的集群控制台连接。OWL 提供 `native`、`ego_planner` 和 `captain` 三种控制后端。Go2 通过机载 ROS 2 规划器执行平面航点，通过持有 Sport 租约的速度桥驱动底盘。
 
 ```
 robot_sdk/
 ├── owl/            无人机：topics（厂商话题唯一事实源）/ telemetry / camera / control / robot
+├── unitree/        Go2 机载包，包含网关、遥测、航点执行器和底盘速度桥
 ├── teleop.py       键盘控制：按键 → 漂移目标点 → goal；松键/断心跳即悬停
 ├── server.py       机上 HTTP 服务 + 网页控制台（GET /）
 ├── client.py       任意机器可用的 Python 客户端
+├── fleet.py        工作站集群服务，连接设备并向网页提供状态与控制接口
+├── web/multi.html  OWL 和 Go2 共用的集群控制台
 ├── web/teleop.html 网页：相机画面、状态/电量、键盘、航点、起飞/悬停/降落、俯视图
 └── sim/            本机假无人机（fake_ros + fake_drone），无 ROS 也能跑全链路
 deploy/owl/         robot.json、uav.sh（机上一键启停）、systemd service、机上/本机部署脚本、详细 README
-tests/              58 个测试：单元 + 假无人机端到端
+deploy/unitree/      Go2 环境安装、远端部署脚本和用户级 systemd 服务
+tests/              SDK 单元测试和集群控制台端到端测试
+tests/unitree_tests/ Go2 机载 SDK 测试、工作站 Agent 仿真及离线回放
 flight_tests/       真机测试脚本（机上 ~/uav_agent/tests/）：read_only_check.sh 只读检查、flight_test.sh 分步试飞
 ```
 
-机上项目目录 `~/uav_agent/`：`sdk/` = 本目录整体，`tests/` = `flight_tests/`，`logs/` = 服务日志；以后要传的文件都放这里
+OWL 机上项目目录 `~/uav_agent/`：`sdk/` = 本目录整体，`tests/` = `flight_tests/`，`logs/` = 服务日志；以后要传的文件都放这里
 （`bash deploy/owl/deploy.sh mty` 一键推送，无需手动 scp）。
 
 本机体验（无需无人机）：
@@ -51,6 +55,33 @@ EGO 航点执行每次发送设定点前都会检查未来 1.5 秒轨迹扫过�
 
 SDK 先用观测位姿恢复世界目标，再读取当前位姿计算剩余位移。示例里的时间戳和 epoch 换成同一帧的实际值。响应中的 `delta_from_current_world` 是接单时的实际剩余位移。`state.navigation` 显示执行状态，`state.planner` 显示点云和规划器心跳是否就绪。新轨迹通过衔接检查后，执行器按 ROS 时间切换；6 cm 的到达判定使用停稳后的实测位置。厂商 `PolyTraj` 没有任务 ID，换航点时还会重置 `traj_id`。SDK 用 ROS 开始时间排序，并结合终点和衔接检查过滤旧轨迹。
 
+## Unitree Go2 机器狗
+
+### 部署与连接
+
+新设备使用 Ubuntu 20.04 和 ROS 2 Foxy。在工作站的 `robot/` 目录用 Bash 运行以下命令，将 `GO2_HOST` 换成机器狗的 SSH 主机名或 IP。
+
+```bash
+bash deploy/unitree/deploy.sh unitree@GO2_HOST --install
+```
+
+安装完成后，在 Go2 上启动规划器和网关即可预览。当需要实机运动时，再启动底盘桥。
+
+```bash
+systemctl --user start go2@planner go2@gateway
+systemctl --user start go2@chassis
+```
+
+工作站将机载 `~/uav_agent/unitree.token` 复制到仓库根目录的 `.venv/unitree.token`，并通过 SSH 将本机 `127.0.0.1:8810` 转发到机载网关的同一地址。随后按下文启动集群控制台，在设备列表连接 `go2_01`。完整的转发命令、服务启停及多机配置见[部署指南](deploy/unitree/README.md)。已有厂家 ROS 环境和配套规划器的设备，也可以按[机载包说明](robot_sdk/unitree/README.md)单独部署 `unitree/`。
+
+### 控制与监控
+
+- **航点**　单机卡片的 X、Y 滑条设置相对位移，X 向前、Y 向左。每轴范围为 ±5 米，每格 0.25 米。检查路径时选择「规划预览」，需要行走时选择「实机行走」。实机提交前确认底盘就绪、Sport 租约已确认。卡片可查看任务编号、当前航点和最终回执，也可取消任务。Agent 使用 `robot_sdk.client.UnitreeClient.follow_waypoints`，Python 接口默认预览，显式传入 `execution="live"` 才会驱动底盘。
+- **手动控制**　解锁控制并选择 Go2 键盘目标后，W/S 前进和后退，A/D 横移，Q/E 转向，空格停车。前进或斜前移动时，网关用有效前向读数减去 0.34 米估算机头净距，净距小于 0.20 米即触发停车。无有效读数时该规则不触发。触发后松键再按。航点由机载规划器避障。
+- **监控**　实时视角显示前置相机画面，设备卡片显示电量、电压、姿态、运动故障码和机头净距。航点地图显示全局规划与局部路径，右侧三维融合图使用机载雷达点云。接入多台设备时，通过 `map_pose` 将各自的局部图对齐到同一坐标系。
+
+机器狗关机时，可在工作站的 `robot/` 目录运行 `python -m unittest discover -s tests/unitree_tests` 验证本地适配。需要 Foxy 的两项集成测试使用模拟 Action 和 Sport 端点，运行方法见[部署指南的仿真验证章节](deploy/unitree/README.md#仿真验证)。
+
 ## 无人集群控制台
 
 ### 在 Windows 本机启动真机页面
@@ -61,7 +92,7 @@ python -m robot_sdk.fleet --config fleet.json --port 8770
 ```
 
 保持 PowerShell 窗口运行，在本机浏览器打开 [无人集群控制台](http://127.0.0.1:8770/multi.html)。
-后端在本机读取 `fleet.json`，并通过 SSH 读取各台 OWL 自己的 SDK 凭据。
+后端在本机读取 `fleet.json`，通过 SSH 读取各台 OWL 自己的 SDK 凭据。Go2 使用上文配置的 SSH 转发和本机 token 文件。
 从仓库根目录启动时，可以省略 `--config`。如果根目录没有单独的 `fleet.json`，`--config fleet.json` 也会使用仓库自带的 `robot/fleet.json`。指定其他清单时，相对路径以终端的当前目录为准。
 服务在启动时加载设备清单和对应版本的网页。修改清单、更新代码或切换版本后，设备列表上方会提示重启。结束当次操作后，在原 PowerShell 窗口按 `Ctrl+C`，重新运行同一条命令并刷新原网页。网卡改名或更换后，重新连接设备即可刷新网卡选择。
 每个端口只接受一个控制台进程。启动时如果提示端口已被占用，请结束占用该端口的旧控制台，再用原端口启动。Windows 上的占用检查、网页版本快照和建图接口兼容性由 [GitHub Actions 回归测试](../.github/workflows/fleet-console.yml) 检查。
@@ -170,8 +201,9 @@ python -m robot_sdk.fleet --demo --port 8771
 ### 设备清单
 
 设备清单使用 [fleet.json](fleet.json)。`devices` 数组的每一项对应一台设备，`id` 在清单中唯一。
-默认清单有两台 OWL。也可以用 `--config <文件>` 加载另一份清单。
+默认清单包含一台 Go2（`go2_01`）和两台 OWL。也可以用 `--config <文件>` 加载另一份清单。
 
+- Go2 使用 `provider: "unitree"`。将 `robot_id` 设为对应机载配置中的标识，`sdk_port` 设为本机 SSH 转发端口，`token_file` 填相对于仓库根目录的凭据文件路径。每台 Go2 单独配置这三项。
 - OWL 使用 `provider: "owl"`，配置自己的 `ssid` 和 SSH 目标 `host`。默认清单启用
   `auto_interface: true`。在 Windows 连接目标热点后，控制台和 CLI 会按当前 SSID
   查找对应的网卡，设备卡片在连接时显示该网卡名称。热点尚未连接时，提示先在
@@ -221,7 +253,7 @@ python -m robot_sdk.fleet --config robot/fleet.json --port 8770
 
 `--demo` 可体验单机采集、文件下载和导入，以及两台模拟 OWL 的自动重定位。模拟设备使用基础飞控后端。地图航点执行可以通过假 ROS 的 EGO 测试验证，实际点云质量、重定位精度与避障需在实机环境验收。
 
-例如在清单中添加一台使用兼容 HTTP SDK 的机器狗。
+以下为通用 `http` 设备示例。Unitree Go2 的配置可直接参考默认清单中的 `go2_01`。
 
 ```json
 {
