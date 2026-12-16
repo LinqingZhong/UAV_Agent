@@ -60,20 +60,50 @@ def check_sweep(scan, position):
 
 
 class TurnRate:
-    """Use the normal proportional rate unless final yaw stops converging."""
+    """Aim inside the acceptance band so noise cannot toggle stop/turn."""
+
+    ACCEPT = math.radians(5)
+    AIM = math.radians(3.5)
 
     def __init__(self):
         self.anchor = None
+        self.best = None
+        self.boost_until = 0.
 
     def command(self, error, stamp):
-        if abs(error) <= math.radians(5):
+        # Already aligned? Don't move. Once correcting, brake further inside
+        # the band. A sign change in tolerance also brakes without reversing.
+        magnitude = abs(error)
+        if magnitude <= self.ACCEPT and (self.anchor is None or
+                magnitude <= self.AIM or error * self.anchor[0] <= 0):
             self.anchor = None
             return 0.
+        # Keep progress separate from the rate boost. Brief dips below 5 deg
+        # must not restart the watchdog every time the chassis rocks back.
+        if magnitude > math.radians(12):
+            self.best = None
+        elif self.best is None or magnitude <= self.best[0] - math.radians(.5):
+            self.best = (magnitude, stamp)
+        elif stamp - self.best[1] >= 3.:
+            if magnitude <= self.ACCEPT:
+                self.anchor = None
+                return 0.
+            raise RuntimeError('observation turn stalled near target')
         if (self.anchor is None or self.anchor[0] * error <= 0
-                or abs(self.anchor[0]-error) >= math.radians(1)):
+                or magnitude > math.radians(12)):
             self.anchor = (error, stamp)
-        rate = min(.45, max(.12, abs(error)*1.3))
-        if abs(error) <= math.radians(12) and stamp-self.anchor[1] >= .6:
+            self.boost_until = stamp
+        elif stamp >= self.boost_until:
+            if abs(self.anchor[0] - error) >= math.radians(1):
+                self.anchor = (error, stamp)
+            elif stamp - self.anchor[1] >= .6:
+                # A single 50 ms kick can fall straight back into the chassis
+                # deadband. Keep the existing breakaway rate briefly, checking
+                # the stop condition, direction and safety inputs every tick.
+                self.boost_until = stamp + .35
+                self.anchor = (error, stamp)
+        rate = min(.45, max(.12, magnitude*1.3))
+        if stamp < self.boost_until:
             rate = max(rate, .24)
         return math.copysign(rate, error)
 

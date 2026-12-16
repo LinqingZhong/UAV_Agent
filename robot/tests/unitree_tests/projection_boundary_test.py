@@ -120,6 +120,34 @@ class ProjectionBoundary(unittest.TestCase):
             self.assertEqual(c.command(e*.5,1.9),0.)
             self.assertEqual(c.command(direction*2.,2.),direction*.45)
 
+    def test_turn_already_inside_and_reacquisition(self):
+        for sign in (-1, 1):
+            c = TurnRate()
+
+            def step(deg, stamp, direction=sign, controller=c):
+                return direction * controller.command(direction * math.radians(deg), stamp)
+
+            self.assertEqual(step(4.99, 0.), 0.)
+            self.assertGreater(step(5.2, .1), 0.)
+            for i in range(1, 12):
+                self.assertGreater(step(4.95 if i%2 else 5.05, .1 + i*.05), 0.)
+            self.assertEqual(step(4.95, .8), .24)
+            self.assertEqual(step(3.8, .85), .24)
+            self.assertEqual(step(3.4, .9), 0.)
+            self.assertEqual(step(4.9, 1.), 0.)
+            self.assertGreater(step(6., 1.1), 0.)
+            self.assertEqual(step(-4.8, 1.2), 0.)
+
+    def test_stuck_turn_ends_without_false_success(self):
+        c = TurnRate()
+        for i in range(60):
+            c.command(math.radians(5.1 if i%2==0 else 4.95), i*.05)
+        with self.assertRaisesRegex(RuntimeError, 'stalled'):
+            c.command(math.radians(5.1), 3.)
+        c = TurnRate()
+        c.command(math.radians(5.1), 0.)
+        self.assertEqual(c.command(math.radians(4.9), 3.1), 0.)
+
     def test_replay_with_synthetic_low_speed_deadband(self):
         c = TurnRate()
         error = math.radians(99.3)

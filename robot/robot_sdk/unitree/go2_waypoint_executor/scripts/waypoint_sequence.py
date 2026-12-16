@@ -184,10 +184,20 @@ class WaypointSequence(Node):
         target.header.stamp = self.get_clock().now().to_msg()
         self.leg_stamp = stamp_ns(target.header)
         self.progress = None
+        self.retry_until = None
         self.issue(target)
         feedback = FollowWaypoints.Feedback()
         feedback.current_waypoint = self.index
         self.active_goal.publish_feedback(feedback)
+
+    def reacquire(self, target, now, distance):
+        # Same vetted goal, no direct velocity or extension of either timeout.
+        # Avoid grabbing the first noisy 15 cm sample on the way back in.
+        self.hold()
+        self.settle_anchor = None
+        self.retry_until = now + 1.25
+        self.get_logger().info(f'Reacquiring final waypoint, remaining {distance:.3f} m')
+        self.issue(target)
 
     def finish(self, state):
         self.hold()
@@ -237,10 +247,15 @@ class WaypointSequence(Node):
                 return
         if self.progress is None:
             self.progress = (p.x, p.y, heading, now)
+        # Only recovery changes the control aim. Fall back to the
+        # normal entry radius if the planner stops short of the inner aim.
+        entry = self.final_radius
+        if self.retry_until is not None and now < self.retry_until:
+            entry -= min(.015, .1 * entry)
         if not last and distance <= self.pass_radius:
             self.index += 1
             self.start_leg()
-        elif last and distance <= self.final_radius + (.01 if self.settle_anchor is not None else 0.):
+        elif last and distance <= (self.final_radius + .01 if self.settle_anchor is not None else entry):
             # Enter at 15 cm by default, keep holding through boundary noise up to 16 cm.
             # The original displacement, heading and odometry dwell checks still apply.
             if self.settle_anchor is None:
@@ -254,8 +269,13 @@ class WaypointSequence(Node):
                     return
             self.settle_anchor = (p.x, p.y, heading, self.odom_at)
         elif self.settle_anchor is not None:
-            self.settle_anchor = None
-            self.issue(target)
+            self.reacquire(target, now, distance)
+        elif (last and self.retry_until is None and self.waiting_stamp is None
+              and self.final_radius < distance <= self.final_radius + .05
+              and now - self.progress[3] >= 2.):
+            # One fresh FAR request for a stationary near miss. Never pulse
+            # the drive or count an out-of-radius stop as success.
+            self.reacquire(target, now, distance)
         elif self.waiting_stamp is not None and now - self.sent_at >= 1.0:
             # FAR ignores goals sent before its visibility graph is initialized.
             self.issue(target)
