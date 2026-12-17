@@ -31,6 +31,7 @@ from uav_agent.unitree.return_route import TransitChanged
 from uav_agent.unitree.robot import Go2Skills, UnitreeRobot
 from uav_agent.unitree.task_map import TaskMap
 
+from .capture_window import CaptureWindow
 from .live_tasks import GREEN_TREE, MODEL_PATH
 from .static_object import StaticObjectAgent
 from .static_tree import TreeVerifier
@@ -65,6 +66,17 @@ def log(kind, **data):
 class Monitored(UnitreeRobot):
     origin = None
     map_epoch = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.capture_window = CaptureWindow()
+
+    async def monitor_state(self):
+        generation = self._dispatch_generation
+        raw = await super().monitor_state()
+        if generation == self._dispatch_generation:
+            self.capture_window.observe(raw, generation)
+        return raw
 
     def _check_dispatch(self):
         if not execute or stop.exists() or time.monotonic() - begin > mission.timeout_s + 15:

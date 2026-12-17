@@ -15,16 +15,71 @@ os.environ.pop('FASTRTPS_DEFAULT_PROFILES_FILE', None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import rclpy
+from geometry_msgs.msg import PointStamped
 from nav2_msgs.action import FollowWaypoints
+from nav_msgs.msg import Odometry
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from robot_sdk.client import RobotClientError, UnitreeClient
 from robot_sdk.unitree.gateway import serve
+from robot_sdk.unitree.go2_waypoint_executor.scripts.waypoint_sequence import WaypointSequence
 from robot_sdk.unitree.waypoints import Routes, WaypointAction
+from std_msgs.msg import Float32
 
 
 class WaypointContract(unittest.TestCase):
+    def test_static_approach_at_boundary(self):
+        # Private domain and namespace, synthetic odometry, no chassis or velocity bridge.
+        rclpy.init(args=['--ros-args', '-r', '__ns:=/settle_fixture'])
+        sequence = WaypointSequence()
+        node = rclpy.create_node('settle_fixture_client')
+        backend = WaypointAction(node, '/settle_fixture', 'odometry')
+        odometry = node.create_publisher(Odometry, 'odometry', 5)
+        runtime = node.create_publisher(Float32, 'runtime', 1)
+        path = node.create_publisher(PointStamped, 'way_point', 1)
+        targets = []
+        node.create_subscription(PointStamped, 'planner_goal', targets.append, 1)
+
+        def feed():
+            odom = Odometry()
+            odom.header.frame_id = 'odom'
+            odom.header.stamp = node.get_clock().now().to_msg()
+            odom.pose.pose.orientation.w = 1.0
+            odometry.publish(odom)
+            runtime.publish(Float32())
+            if targets:
+                targets[-1].header.stamp = odom.header.stamp
+                path.publish(targets[-1])
+
+        node.create_timer(0.04, feed)
+        executor = MultiThreadedExecutor(num_threads=3)
+        executor.add_node(node)
+        executor.add_node(sequence)
+        spin = threading.Thread(target=executor.spin, daemon=True)
+        spin.start()
+        cancel = threading.Event()
+        watchdog = threading.Timer(10, cancel.set)
+        try:
+            self.assertTrue(backend.approach_client.wait_for_server(timeout_sec=5))
+            watchdog.start()
+            params = dict(frame='map', points=[[0.156, 0.0, 0.0]], approach_target=[1.406, 0.0])
+            result = backend.follow(params, cancel, lambda **kw: None)
+            self.assertEqual(result, (4, []))
+            self.assertTrue(sequence.static_approach)
+            self.assertTrue(targets)
+        finally:
+            watchdog.cancel()
+            executor.shutdown()
+            spin.join(timeout=2)
+            backend.client.destroy()
+            backend.approach_client.destroy()
+            sequence.server.destroy()
+            sequence.approach_server.destroy()
+            sequence.destroy_node()
+            node.destroy_node()
+            rclpy.shutdown()
+
     def test_routes(self):
         rclpy.init(args=[])
         node = rclpy.create_node('waypoint_sdk_contract')
@@ -122,6 +177,7 @@ class WaypointContract(unittest.TestCase):
             executor.shutdown()
             spin.join(timeout=2)
             backend.client.destroy()
+            backend.approach_client.destroy()
             action.destroy()
             node.destroy_node()
             rclpy.shutdown()

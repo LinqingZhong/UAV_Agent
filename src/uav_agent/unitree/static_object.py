@@ -417,18 +417,38 @@ class StaticObjectAgent(Go2ApproachAgent):
                 plan, ViewChange(change.heading, change.stamp, change.epoch, state, True), index
             )
 
+    async def _first_projection(self, plan, start, previous_stamp, alignment):
+        robot = self.skills.robot
+        window = getattr(robot, 'capture_window', None)
+        since = window.since(start) if self.continuous_search and window else None
+        if since is not None:
+            # Capture a new synchronized packet. Never reuse the earlier search image or range.
+            packet = await self._current(robot.projection_frame(), plan)
+            alignment.check_epoch(packet['epoch'])
+            if (
+                packet.get('cloud_start_stamp', 0) >= since
+                and 0 <= packet.get('image_age_s', math.inf) <= 0.35
+                and packet['cloud_stamp'] - previous_stamp >= 0.55
+                and window.since(start) is not None
+            ):
+                self.record('capture_dwell_reused', plan.revision, cloud_stamp=packet['cloud_stamp'])
+                return packet
+        await self._current(asyncio.sleep(0.65), plan)
+        return await self._current(robot.projection_frame(), plan)
+
     async def _sample_object(self, plan, target, previous_stamp, alignment):
         robot = self.skills.robot
         start = await self._current(self.skills._localized(moving=True), plan)
         verifier = self.verifier_for(target)
         verifier.reference = getattr(self, '_target_reference', None)
         self._target_reference = None
-        await self._current(asyncio.sleep(0.65), plan)
         for i in range(4):
             if i:
                 await self._current(asyncio.sleep(0.60), plan)
                 start = await self._current(self.skills._localized(moving=True), plan)
-            packet = await self._current(robot.projection_frame(), plan)
+                packet = await self._current(robot.projection_frame(), plan)
+            else:
+                packet = await self._first_projection(plan, start, previous_stamp, alignment)
             alignment.check_epoch(packet['epoch'])
             pose, ts = packet['pose'], packet['cloud_stamp']
             if ts - previous_stamp < 0.55:

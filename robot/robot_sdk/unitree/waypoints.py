@@ -317,6 +317,15 @@ class WaypointAction(OdometryFeed):
         self.node = node
         self.name = namespace.rstrip('/') + '/follow_waypoints'
         self.client = ActionClient(node, FollowWaypoints, self.name)
+        self.approach_client = ActionClient(
+            node, FollowWaypoints, namespace.rstrip('/') + '/follow_static_approach'
+        )
+
+    def route_client(self, params):
+        # Older executors retain the stricter entry radius. Never resend a dispatched route.
+        if 'approach_target' in params and self.approach_client.server_is_ready():
+            return self.approach_client
+        return self.client
 
     def ready(self):
         return self.client.server_is_ready()
@@ -336,7 +345,7 @@ class WaypointAction(OdometryFeed):
             goal.poses.append(p)
         uid = uuid.uuid4()
         update(goal_id=uid.hex)
-        sent = self.client.send_goal_async(
+        sent = self.route_client(params).send_goal_async(
             goal,
             goal_uuid=UUID(uuid=list(uid.bytes)),
             feedback_callback=lambda msg: update(current_waypoint=int(msg.feedback.current_waypoint)),

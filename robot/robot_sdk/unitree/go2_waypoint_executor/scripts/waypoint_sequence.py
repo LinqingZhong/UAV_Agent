@@ -50,6 +50,7 @@ class WaypointSequence(Node):
         self.odom_at = self.runtime_at = -math.inf
         self.odom_stamp = None
         self.reserved = self.enabled = False
+        self.static_approach = False
         self.shift_since = None
         self.waiting_stamp = self.settle_anchor = self.active_goal = None
         self.server = ActionServer(
@@ -58,6 +59,15 @@ class WaypointSequence(Node):
             'follow_waypoints',
             self.execute,
             goal_callback=self.accept,
+            cancel_callback=lambda handle: CancelResponse.ACCEPT,
+        )
+        # Both actions share the same reservation, stop logic and velocity publisher.
+        self.approach_server = ActionServer(
+            self,
+            FollowWaypoints,
+            'follow_static_approach',
+            self.execute,
+            goal_callback=self.accept_approach,
             cancel_callback=lambda handle: CancelResponse.ACCEPT,
         )
         self.create_timer(0.05, self.tick)
@@ -135,6 +145,7 @@ class WaypointSequence(Node):
             return
         if gap > radius:
             if self.shift_since is None:
+                self.boundary = None
                 self.get_logger().warning(f'FAR endpoint differs by {gap:.3f} m; holding')
                 self.shift_since = time.monotonic()
                 self.hold()
@@ -167,7 +178,12 @@ class WaypointSequence(Node):
         stop.header.stamp = self.get_clock().now().to_msg()
         self.output.publish(stop)
 
-    def accept(self, request):
+    def accept_approach(self, request):
+        if len(request.poses) != 1 or request.poses[0].header.frame_id != 'map':
+            return GoalResponse.REJECT
+        return self.accept(request, static_approach=True)
+
+    def accept(self, request, *, static_approach=False):
         if self.reserved or not request.poses:
             return GoalResponse.REJECT
         for waypoint in request.poses:
@@ -177,6 +193,7 @@ class WaypointSequence(Node):
             ):
                 return GoalResponse.REJECT
         self.reserved = True
+        self.static_approach = static_approach
         return GoalResponse.ACCEPT
 
     async def execute(self, handle):
@@ -214,6 +231,7 @@ class WaypointSequence(Node):
         target.header.stamp = self.get_clock().now().to_msg()
         self.leg_stamp = stamp_ns(target.header)
         self.progress = None
+        self.boundary = None
         self.retry_until = None
         self.issue(target)
         feedback = FollowWaypoints.Feedback()
@@ -224,10 +242,41 @@ class WaypointSequence(Node):
         # Same vetted goal, no direct velocity or extension of either timeout.
         # Avoid grabbing the first noisy 15 cm sample on the way back in.
         self.hold()
+        self.boundary = None
         self.settle_anchor = None
         self.retry_until = now + 1.25
         self.get_logger().info(f'Reacquiring final waypoint, remaining {distance:.3f} m')
         self.issue(target)
+
+    def stable_approach(self, distance, heading, now):
+        # A follower at rest just outside the entry radius may already be inside
+        # the hold band. Never brake a moving robot on a single boundary sample.
+        if (
+            not self.static_approach
+            or self.final_radius != FINAL_RADIUS_M
+            or self.settle_anchor is not None
+            or not self.enabled
+            or self.waiting_stamp is not None
+            or not self.final_radius < distance <= self.final_radius + 0.01
+            or (self.retry_until is not None and now < self.retry_until)
+        ):
+            self.boundary = None
+            return False
+        p = self.pose.position
+        stamp = self.odom_stamp
+        if self.boundary is not None:
+            x, y, angle, start, last, count = self.boundary
+            if stamp == last:
+                return False
+            if (
+                0 < stamp - last <= 250_000_000
+                and math.hypot(x - p.x, y - p.y) <= 0.005
+                and abs(math.remainder(heading - angle, math.tau)) <= math.radians(1)
+            ):
+                self.boundary = (x, y, angle, start, stamp, count + 1)
+                return count + 1 >= 6 and stamp - start >= 500_000_000
+        self.boundary = (p.x, p.y, heading, stamp, stamp, 1)
+        return False
 
     def finish(self, state):
         self.hold()
@@ -282,13 +331,18 @@ class WaypointSequence(Node):
         entry = self.final_radius
         if self.retry_until is not None and now < self.retry_until:
             entry -= min(0.015, 0.1 * entry)
+        at_boundary = last and self.stable_approach(distance, heading, now)
         if not last and distance <= self.pass_radius:
             self.index += 1
             self.start_leg()
-        elif last and distance <= (self.final_radius + 0.01 if self.settle_anchor is not None else entry):
+        elif at_boundary or (
+            last and distance <= (self.final_radius + 0.01 if self.settle_anchor is not None else entry)
+        ):
             # Enter at 15 cm by default, keep holding through boundary noise up to 16 cm.
             # The original displacement, heading and odometry dwell checks still apply.
             if self.settle_anchor is None:
+                if at_boundary:
+                    self.get_logger().info(f'Static approach stable at {distance:.3f} m, starting hold')
                 self.hold()
             else:
                 x, y, angle, since = self.settle_anchor
@@ -323,6 +377,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        node.approach_server.destroy()
         node.server.destroy()
         node.destroy_node()
         if rclpy.ok():

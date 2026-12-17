@@ -58,7 +58,8 @@ def preview(monitor, lidar):
     if skew > 0.20 or abs(stamp - pose['stamp_s']) > 0.45:
         raise ConnectionError('no recent scan near JPEG reception')
     # Keep odom-registered geometry, never merge a map epoch or quantize into occupancy voxels.
-    nearby = [cloud_xyz(cloud, max_samples=16000) for at, _, cloud in scans if abs(at - rx) <= 0.26]
+    window = [sample for sample in scans if abs(sample[0] - rx) <= 0.26]
+    nearby = [cloud_xyz(cloud, max_samples=16000) for _, _, cloud in window]
     points = np.concatenate(nearby)
     R = rotation(pose['orientation_xyzw'])
     xyz = (points - pose['position']) @ R - CAMERA_XYZ
@@ -77,6 +78,8 @@ def preview(monitor, lidar):
         epoch=epoch,
         pose=pose,
         cloud_stamp=stamp,
+        cloud_start_stamp=min(sample[1] for sample in window),
+        image_age_s=image_age,
         received=received,
         source='go2_front',
         time_basis='receipt',
