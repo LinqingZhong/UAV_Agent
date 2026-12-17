@@ -1,0 +1,6 @@
+# OWL-01 only, PX4 1.15.3. Ground maintenance only. See README before import.
+# Requires valid external vision height fusion (EKF2_EV_CTRL=11) and baro backup.
+# Reboot and verify estimator flags before use. No changes to terrain sensing.
+# Vehicle-Id	Component-Id	Name	Value	Type
+1	1	EKF2_HGT_REF	3	6
+1	1	EKF2_RNG_CTRL	0	6

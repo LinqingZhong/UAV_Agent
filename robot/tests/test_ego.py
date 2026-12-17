@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sdk.client import RobotClient
 from robot_sdk.owl import OwlRobot, SafetyError
-from robot_sdk.owl.ego import EgoControl, Polynomial, TrajectoryBounds
+from robot_sdk.owl.ego import EgoControl, Polynomial, SurveyHeightGuard, TrajectoryBounds
 from robot_sdk.server import serve
 from robot_sdk.sim import fake_ros
 
@@ -28,6 +28,34 @@ def trajectory(identity, stamp, x, vx=0.0, ax=0.0, duration=2.0):
         coef_y=[0] * 6,
         coef_z=[0, 0, 0, 0, 0, 1],
     )
+
+
+class SurveyHeightTest(unittest.TestCase):
+    def test_only_opposing_corrections_fade_and_inward_recovery_is_preserved(self):
+        for sign in (-1, 1):
+            guard = SurveyHeightGuard(0.75, 1.05, sign * 0.375)
+            self.assertAlmostEqual(guard.position(0.9, 0.9 - sign * 0.1), 0.9 - sign * 0.05)
+            self.assertAlmostEqual(guard.position(0.9, 0.9 + sign * 0.1), 0.9 + sign * 0.1)
+            self.assertAlmostEqual(guard.position(0.9 + sign * 0.13, 0.9), 0.9 + sign * 0.026)
+            self.assertAlmostEqual(guard.position(0.9 + sign * 0.15, 0.9), 0.9)
+            self.assertAlmostEqual(guard.attenuate(-sign * 0.12), -sign * 0.06)
+            self.assertAlmostEqual(guard.attenuate(sign * 0.12), sign * 0.12)
+
+    def test_bias_uses_remaining_room_without_changing_planned_motion(self):
+        for sign in (-1, 1):
+            for residual in (None, 0.0, 0.1, -0.1):
+                guard = SurveyHeightGuard(0.75, 1.05, residual)
+                command = 0.9 + sign * 0.09
+                self.assertEqual(guard.position(0.9, command), command)
+                self.assertAlmostEqual(guard.velocity(command, sign * 0.02, sign * 0.12), sign * 0.04)
+                self.assertAlmostEqual(guard.velocity(command, sign * 0.08, sign * 0.12), 0.0)
+                self.assertAlmostEqual(guard.velocity(command, sign * 0.08, -sign * 0.12), -sign * 0.12)
+                self.assertAlmostEqual(guard.velocity(0.9, 0, sign * 0.17), sign * 0.15)
+                edge = guard.upper if sign > 0 else guard.lower
+                self.assertEqual(guard.velocity(edge, 0, sign * 0.25), 0.0)
+                self.assertAlmostEqual(
+                    guard.velocity(edge - sign * 0.03, sign * 0.02, sign * 0.25), sign * 0.01
+                )
 
 
 class EgoTest(unittest.TestCase):
@@ -175,6 +203,39 @@ class EgoTest(unittest.TestCase):
                 self.send(safe)
                 self.assertIsNotNone(self.ctrl._pending)
                 self.assertAlmostEqual(self.ctrl._pending.sample(safe.start_time.to_sec() + 1)[0][2], 0.74)
+
+    def test_only_initial_height_rejection_with_healthy_planner_is_retryable(self):
+        bounds = dict(origin=[0, 0, -0.10747], heading=0, min_m=[None, None, 0.75], max_m=[None, None, 1.05])
+        for case in ('planning', 'stale_cloud', 'executing', 'outside', 'timeout', 'invalid'):
+            with self.subTest(case=case):
+                self.pose(0, 0, z=0.79)
+                self.robot.set_goal(1.3, 0, 0.80442, trajectory_bounds=bounds)
+                candidate = trajectory(7, self.new_trajectory_time(), 0, vx=0.25)
+                candidate.coef_z = [0, 0, 0, -0.12, 0.24, 0.79]
+                self.send(candidate)
+                self.assertIsNone(self.ctrl._pending)
+                request = self.ctrl._request
+                self.assertAlmostEqual(request.rejected_height['maximum_m'], 1.01747)
+                self.assertAlmostEqual(request.rejected_height['upper_m'], 1.0)
+                self.assertEqual(request.rejected_height['trajectory_id'], 7)
+                request.plan_by = 0
+                if case == 'stale_cloud':
+                    self.ctrl._cloud_stamp = 0
+                elif case == 'executing':
+                    request.state, request.finish_by = 'executing', 0
+                elif case == 'outside':
+                    self.pose(0, 0, z=0.96)
+                elif case == 'timeout':
+                    request.finish_by = 0
+                elif case == 'invalid':
+                    candidate.order = 4
+                    self.send(candidate)
+                self.ctrl._navigation_tick(self.robot.tele.snapshot(), time.monotonic())
+                status = self.ctrl.navigation_status()
+                self.assertEqual(status['state'], 'failed')
+                self.assertEqual(
+                    status['failure_reason'] == 'survey_height_plan_rejected', case == 'planning'
+                )
 
     def test_motion_failure_names_the_exceeded_limit_and_logs_sample_values(self):
         self.ctrl.max_vel = 0.6
@@ -864,6 +925,87 @@ class EgoTest(unittest.TestCase):
         self.assertIn('measured_z=1.160', status['error'])
         self.assertIn('map_command_z=', status['error'])
         self.assertIn('offset_z=0.100', status['error'])
+
+    def test_flight_613_survey_reversal_does_not_stack_a_stale_descent_bias(self):
+        # At 24.64 s local Z rose about 4.5 cm in 100 ms while PX4 vz was
+        # negative. FAST-LIO was still inside the band. Check the published
+        # MAVROS target, including the formerly unguarded velocity term.
+        c = self.ctrl
+        s = self.robot.tele.snapshot()
+        c.flight_height_reference = 'vision'
+        c._vision_ground = (s['odom_frame'], s['odom_epoch'], -0.072)
+        c._global_height_difference_action = 'record'
+        c._flight_height_offset = 0.059
+        s['position'] = (0, 0, 0.69)
+        s['velocity'] = (0, 0, -0.208)
+        s['vision_height'] = dict(frame=s['odom_frame'], epoch=s['odom_epoch'], z=0.905, vz_mps=0.119)
+        prev = dict(position=(0, 0, 0.645), velocity=(0, 0, -0.132))
+        bounds = dict(origin=[0, 0, -0.072], heading=0, min_m=[None, None, 0.75], max_m=[None, None, 1.05])
+        with (
+            patch.object(self.robot.tele, 'snapshot', return_value=s),
+            patch.object(self.robot.tele, 'observation_pose', return_value=prev) as history,
+            patch.object(c, '_height_velocity_correction', return_value=-0.171) as learn,
+        ):
+            self.robot.set_goal(0.6, 0, 0.828, trajectory_bounds=bounds)
+            plan = trajectory(1, time.time() - 0.25, 0, vx=0.3)
+            plan.coef_z[-1] = 0.828
+            c._active, c._request.state = Polynomial(plan), 'executing'
+            c._z_trim, c._height_velocity_bias = -0.01, -0.171
+            c._tick()
+            command = self.spy.last('/mavros/setpoint_raw/local')
+            self.assertAlmostEqual(command.position.z, 0.69)
+            self.assertAlmostEqual(command.velocity.z, 0.0)
+            self.assertAlmostEqual(command.velocity.y, 0.3)
+            self.assertEqual(c._height_velocity_bias, 0.0)
+            self.assertEqual(c._z_trim, -0.01)
+            self.assertEqual(c._request.state, 'executing')
+            history.assert_called_once_with(s['odom_stamp_s'] - 0.1, s['odom_epoch'])
+            learn.assert_not_called()
+            diag = c.navigation_status()['height_difference']
+            self.assertAlmostEqual(diag['z_residual_mps'], 0.62)
+            self.assertTrue(diag['correction_suspended'])
+            self.assertEqual(diag['applied_vz_mps'], 0.0)
+            self.assertEqual(diag['learned_vz_mps'], 0.0)
+            # The logged out-of-band sample must still terminate the leg.
+            s['vision_height']['z'] = 0.674
+            c._tick()
+            self.assertEqual(c.navigation_status()['failure_reason'], 'trajectory_bounds_violation')
+            self.assertEqual(c._z_trim, -0.01)
+            learn.assert_not_called()
+
+    def test_survey_slow_height_drift_freezes_corrections_until_recovery(self):
+        c = self.ctrl
+        s = self.robot.tele.snapshot()
+        c.flight_height_reference = 'vision'
+        c._vision_ground = (s['odom_frame'], s['odom_epoch'], 0.0)
+        c._global_height_difference_action = 'record'
+        c._flight_height_offset = 0.05
+        s['vision_height'] = dict(frame=s['odom_frame'], epoch=s['odom_epoch'], z=0.96, vz_mps=0.0)
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
+        with (
+            patch.object(self.robot.tele, 'snapshot', return_value=s),
+            patch.object(c, '_vertical_residual', return_value=0.0),
+            patch.object(c, '_height_velocity_correction', return_value=-0.08) as learn,
+        ):
+            self.robot.set_goal(0.6, 0, 1, trajectory_bounds=bounds)
+            c._active = Polynomial(trajectory(1, time.time() - 0.25, 0, vx=0.3))
+            c._request.state = 'executing'
+            c._z_trim, c._height_velocity_bias = 0.02, -0.21
+            for deviation in (-0.16, -0.12):
+                s['position'] = (0, 0, 0.96 + 0.05 + deviation)
+                c._tick()
+                command = self.spy.last('/mavros/setpoint_raw/local')
+                self.assertAlmostEqual(command.position.z, 1 + 0.05 + deviation)
+                self.assertEqual(command.velocity.z, 0.0)
+                self.assertEqual(c._z_trim, 0.02)
+                self.assertEqual(c._height_velocity_bias, 0.0)
+                self.assertTrue(c.navigation_status()['height_difference']['correction_suspended'])
+            learn.assert_not_called()
+            s['position'] = (0, 0, 0.96 + 0.05 - 0.09)
+            c._tick()
+            learn.assert_called_once()
+            self.assertFalse(c.navigation_status()['height_difference']['correction_suspended'])
+            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').velocity.z, -0.08)
 
     def test_global_height_difference_recording_keeps_map_and_freshness_guards(self):
         for failure in ('stale', 'bounds'):

@@ -22,6 +22,7 @@ const eventNames = {
   waypoint_submitted: '下发航点', waypoint_arrived: '到达航点', view_selected: '选择视点',
   map_area_planned: '建图范围',
   frontier_exploration_finished: '连续探索结束',
+  survey_settle_timeout: '建图停稳确认超时', survey_settled: '建图停稳已确认',
   frontier_waypoints_blocked: '前沿航点筛选详情',
   observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
   photo_distance_checked: '拍照距离核验', target_distance_checked: '目标距离核验',
@@ -35,7 +36,8 @@ const eventNames = {
   approach_target_reacquire: '原地重新确认目标', approach_target_unavailable: '目标抵近暂不可完成',
   mission_blocked: '任务受阻', assignment_superseded: '撤销任务分配',
   mission_finished: '任务收尾', cleanup_failed: '收尾状态未确认',
-  web_preflight_cancelled: '预检已中止', web_operator_requested: '人工控制请求',
+  web_preflight_cancelled: '预检已中止', web_operator_requested: '控制请求已发送',
+  web_link_warning: '心跳延迟', web_link_landing: '失联保护降落',
   web_operator_holding: '已确认悬停', web_operator_grounded: '已确认落地与锁桨',
 };
 const skillNames = {
@@ -46,6 +48,7 @@ const skillNames = {
 };
 const frontierEndReasons = {
   frontiers_exhausted: '可达前沿已耗尽', frontiers_blocked: '仍有受阻前沿',
+  survey_settle_timeout: '两次未能确认停稳，结束探索',
   return_battery_reserve_reached: '达到返航电量阈值', battery_below_motion_minimum: '电量低于移动下限',
   battery_unavailable: '电量遥测不可用', localization_unavailable: '定位不可用',
   exploration_map_unavailable: '实时地图不可用', mapping_capture_stopped: '地图采集停止',
@@ -59,8 +62,9 @@ function element(tag, className, content) {
   return node;
 }
 
-async function api(path, body) {
-  const options = { cache: 'no-store', signal: AbortSignal.timeout(4000) };
+async function api(path, body, timeout = 4000) {
+  const options = { cache: 'no-store', signal: AbortSignal.timeout(timeout) };
+  if (path.endsWith('/presence')) options.priority = 'high';
   if (body !== undefined) {
     options.method = 'POST';
     options.headers = { 'Content-Type': 'application/json' };
@@ -167,6 +171,7 @@ function renderOperator() {
 function renderDevices() {
   const devices = state.session?.devices || [];
   if (!devices.includes(state.camera)) state.camera = devices[0] || null;
+  window.updateRecordingDevices?.([...state.devices.values()], state.camera);
   const cards = devices.map((id) => {
     const active = state.activeRuns.find(run => run.device === id);
     const mode = active?.vision_mode || state.visionModes[id];
@@ -268,6 +273,15 @@ function appendEvent(run, turn, event) {
   const details = element('details', 'agent-event');
   const summary = element('summary');
   let name = eventNames[event.event] || event.event;
+  if (event.event === 'survey_settle_timeout' && event.data.retry) name += ' · 等待新扫描后重试';
+  if (event.event === 'survey_settled' && Array.isArray(event.data.corrected_xy_mps)) {
+    name += ' · 校正后水平速度 ' + Math.hypot(...event.data.corrected_xy_mps).toFixed(3) + ' m/s';
+  }
+  if (event.event === 'web_link_warning' || event.event === 'web_link_landing') {
+    const reasons = {page_gap: '页面心跳间隔过长', sdk_heartbeat: '机上心跳未确认', status_timeout: '状态查询暂时失败',
+      heartbeat_timeout: '机上心跳超时', sdk_unavailable: '无法确认 SDK 连接'};
+    name += ' · ' + (reasons[event.data.reason] || event.data.reason);
+  }
   if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
   if (event.event === 'fixed_camera_reframing') {
     const { height_m: height, selected_offset_m: goal } = event.data;
@@ -334,20 +348,27 @@ async function refresh() {
   if (state.refreshing) return;
   state.refreshing = true;
   try {
-    const [root, fleet] = await Promise.all([api('/api/agent'), api('/api/fleet')]);
+    const [root, fleet] = await Promise.all([
+      api('/api/agent'), api('/api/fleet').catch(() => null),
+    ]);
     const changed = JSON.stringify(root.sessions) !== JSON.stringify(state.sessions);
     state.sessions = root.sessions;
     state.configured = root.devices;
     state.visionModes = root.vision_modes || {};
     state.activeRuns = root.active_runs || (root.active ? [root.active] : []);
-    state.devices = new Map(fleet.devices.map((device) => [device.id, device]));
+    // A failed telemetry refresh must not suppress a connected page's heartbeats.
+    state.devices = new Map((fleet?.devices || []).map((device) => [device.id, device]));
     state.connected = true;
+    if (!fleet) notify('设备遥测暂不可用，请检查连接');
     if (!state.selected && state.sessions.length) selectSession(root.active?.session_id || state.sessions[0].id);
     else if (changed) renderSessions();
     if (state.selected) {
       const sessionId = state.selected;
-      const session = await api('/api/agent/sessions/' + sessionId);
-      if (sessionId === state.selected) renderSession(session);
+      const session = await api('/api/agent/sessions/' + sessionId).catch(error => {
+        notify(error.message);
+        return null;
+      });
+      if (session && sessionId === state.selected) renderSession(session);
     } else if (!state.configured.length) {
       $('welcome-message').textContent = '启动集群控制台时使用 --agent-profile 配置 OWL 任务。';
     }
@@ -508,12 +529,36 @@ $('operator-run').addEventListener('change', renderOperator);
 $('stop-run').addEventListener('click', () => operator('stop'));
 $('land-run').addEventListener('click', () => operator('land'));
 
-async function presence() {
-  if (state.connected) {
-    await Promise.allSettled(state.activeRuns.map(run =>
-      api('/api/agent/runs/' + run.id + '/presence', {})));
+const pendingPulses = new Set();
+const delayedUntil = new Map();
+
+async function pulse(run) {
+  if (pendingPulses.has(run.id)) return;
+  pendingPulses.add(run.id);
+  try {
+    const reply = await api('/api/agent/runs/' + run.id + '/presence', {}, 650);
+    if (!reply?.ok || reply.delayed) delayedUntil.set(run.id, Date.now() + 3000);
+  } catch {
+    delayedUntil.set(run.id, Date.now() + 3000);
+  } finally {
+    pendingPulses.delete(run.id);
   }
-  setTimeout(presence, 500);
+}
+
+function presence() {
+  // Schedule before sending. A slow device cannot delay the other aircraft.
+  setTimeout(presence, 250);
+  const warnings = [];
+  for (const run of state.activeRuns) {
+    if (state.connected) pulse(run);
+    if (run.status === 'running' && (!state.connected || delayedUntil.get(run.id) > Date.now())) {
+      warnings.push(run.device);
+    }
+  }
+  for (const [id, until] of delayedUntil) if (until <= Date.now()) delayedUntil.delete(id);
+  const message = warnings.length
+    ? warnings.join('、') + ' 心跳延迟，请检查连接。机上连续 2 秒未收到有效心跳将自动降落。' : '';
+  if ($('link-notice').textContent !== message) notify(message, 'link-notice');
 }
 presence();
 

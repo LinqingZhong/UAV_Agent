@@ -66,7 +66,12 @@ class RunControl:
     present: float = 0.0
     link_watch: bool = False
     presence_sequence: int = 0
-    heartbeat_sequence: int = -1
+    heartbeat_client: RobotClient | None = field(default=None, repr=False)
+    heartbeat_lock: threading.Lock = field(default_factory=threading.Lock)
+    acknowledged: float = 0.0
+    last_warning: float = -float('inf')
+    status_retry: bool = False
+    landing_reason: str | None = None
 
 
 class AgentConsole:
@@ -275,8 +280,12 @@ class AgentConsole:
     def _endpoint(self, run, *, reserve=False):
         device = self.fleet.devices[run['device']]
         with device.lock:
-            device._poll(force=True)
-            if not device.linked or not device.sdk or not device.state:
+            # Preflight needs fresh telemetry. An existing owner must be able to
+            # query the SDK or request landing even if a dashboard poll timed out.
+            check_state = reserve or device.agent_run != run['id']
+            if check_state:
+                device._poll(force=True)
+            if not device.linked or not device.sdk or (check_state and not device.state):
                 raise FleetError('SDK 未连接，请在集群控制台检查设备')
             if reserve:
                 if (
@@ -297,6 +306,7 @@ class AgentConsole:
         return client
 
     def _release_local(self, run):
+        self.controls[run['id']].heartbeat_client = None
         device = self.fleet.devices.get(run['device'])
         if device is not None:
             with device.lock:
@@ -375,7 +385,10 @@ class AgentConsole:
                 if time.monotonic() - control.present >= 1.5:
                     raise ValueError('页面心跳已超时，请保持 Agent 页面连接')
             await asyncio.to_thread(client.operator, 'link_watch')
+            heartbeat = self.client_factory(endpoint[0], endpoint[1], token=endpoint[2], timeout_s=0.45)
+            heartbeat.agent_run = run_id
             with self.lock:
+                control.heartbeat_client = heartbeat
                 control.link_watch = True
                 self.wake.set()
             with self.lock:
@@ -482,6 +495,63 @@ class AgentConsole:
                 )
                 control.recovery.start()
 
+    def _presence(self, run_id):
+        # The HTTP server already gives each request a thread. Forward only a
+        # real page pulse, outside the fleet lock and the recovery/telemetry loop.
+        now = time.monotonic()
+        with self.lock:
+            control = self.controls.get(run_id)
+            if not control or self.closing.is_set():
+                raise ValueError('任务已结束')
+            run = self.history.run(run_id)
+            if run != self.history.active(run['device']):
+                raise ValueError('任务已结束')
+            gap = now - control.present
+            if gap < 0 or time.monotonic() - now > 0.5:
+                return {'ok': False}
+            control.present = now
+            control.presence_sequence += 1
+            sequence = control.presence_sequence
+            client = control.heartbeat_client
+            if not client or control.unknown.is_set():
+                return {'ok': not control.link_watch}
+            if not control.heartbeat_lock.acquire(blocking=False):
+                return {'ok': False}
+        try:
+            remote = client.operator('link_beat', sequence=sequence)
+            watch = remote.get('link_watch') or {}
+            if watch.get('expired') or watch.get('sequence') != sequence:
+                self.wake.set()
+                return {'ok': False}
+            control.acknowledged = time.monotonic()
+        except (RobotClientError, OSError, ValueError):
+            # No synthetic retries. The next fresh page pulse gets its own sequence.
+            self._link_warning(run, control, 'sdk_heartbeat')
+            return {'ok': False}
+        finally:
+            control.heartbeat_lock.release()
+        if gap >= 1.0:
+            self._link_warning(run, control, 'page_gap', gap_s=round(gap, 3))
+        return {'ok': True, 'delayed': gap >= 1.0}
+
+    def _link_warning(self, run, control, reason, **data):
+        now = time.monotonic()
+        if now - control.last_warning >= 5:
+            control.last_warning = now
+            self._operator_event(run, 'web_link_warning', reason=reason, **data)
+
+    def _link_landing(self, run, control, reason):
+        if control.landing_reason is None:
+            control.landing_reason = reason
+            now = time.monotonic()
+            self._operator_event(
+                run,
+                'web_link_landing',
+                reason=reason,
+                page_age_s=round(now - control.present, 3) if control.present else None,
+                ack_age_s=round(now - control.acknowledged, 3) if control.acknowledged else None,
+            )
+
     def _recover_run(self, run, executing):
         try:
             self._reconcile(run, executing)
@@ -498,33 +568,49 @@ class AgentConsole:
                     control.stop_requested.set()
                     fields['intent'] = 'land'
                 self.history.update(run['id'], status='unverified', error=f'状态未确认 · {exc}', **fields)
+            if control.link_watch and not run['intent']:
+                self._link_landing(run, control, 'sdk_unavailable')
 
     def _reconcile(self, run, executing):
         if not self._updated_run(run['id'])['acquired']:
             return
         client = self._client(run)
         control = self.controls[run['id']]
-        if control.link_watch and not control.unknown.is_set():
-            with self.lock:
-                sequence = control.presence_sequence
-                fresh = time.monotonic() - control.present < 1.5
-            if fresh and sequence > control.heartbeat_sequence:
-                client.operator('link_beat', sequence=sequence)
-                control.heartbeat_sequence = sequence
         request = (run['id'], run['intent'])
         if run['intent'] and request != control.sent:
             remote = client.operator(run['intent'])
             control.sent = request
-            self._operator_event(run, 'web_operator_requested', action=run['intent'])
+            if not control.landing_reason:
+                self._operator_event(run, 'web_operator_requested', action=run['intent'])
         else:
-            remote = client.operator('status')
+            try:
+                remote = client.operator('status')
+            except (RobotClientError, OSError) as exc:
+                # Only tolerate one lost read while a separate, fresh pulse was
+                # confirmed by this owner. Never retry a command or an SDK refusal.
+                if (
+                    not executing
+                    or run['intent']
+                    or control.status_retry
+                    or getattr(exc, 'status', 0)
+                    or not control.acknowledged
+                    or time.monotonic() - control.acknowledged >= 0.75
+                ):
+                    raise
+                control.status_retry = True
+                self._link_warning(run, control, 'status_timeout')
+                return
+            control.status_retry = False
         phase = remote['phase']
         if (remote.get('link_watch') or {}).get('expired'):
             control.stop_requested.set()
             control.unknown.set()
             if run['intent'] != 'land':
                 self._update(run['id'], intent='land', error=remote.get('error'))
+                self._link_landing(run, control, 'heartbeat_timeout')
                 run = dict(run, intent='land')
+        if phase == 'running' and executing and not run['intent']:
+            return
         state = client.state()
         if phase in ('stopping', 'landing'):
             self._update(run['id'], status=phase, error=None)
@@ -616,16 +702,10 @@ class AgentConsole:
                 parts[1], body.get('instructions'), body.get('request_id'), body.get('vision_mode')
             )
         if len(parts) >= 3 and parts[0] == 'runs':
+            if method == 'POST' and parts[2:] == ['presence']:
+                return self._presence(parts[1])
             with self.lock:
                 run = self.history.run(parts[1])
-                if method == 'POST' and parts[2:] == ['presence']:
-                    control = self.controls.get(run['id'])
-                    if not control or run != self.history.active(run['device']):
-                        raise ValueError('任务已结束')
-                    control.present = time.monotonic()
-                    control.presence_sequence += 1
-                    self.wake.set()
-                    return {'ok': True}
             if method == 'POST' and len(parts) == 3 and parts[2] in ('stop', 'land'):
                 return self.interrupt(run['id'], parts[2])
             if method == 'GET' and parts[2:] == ['events']:

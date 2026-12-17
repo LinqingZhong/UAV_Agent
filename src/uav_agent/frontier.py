@@ -37,6 +37,43 @@ class FrontierMap:
     def center(self, cell: Cell) -> tuple[float, float]:
         return tuple((axis + 0.5) * self.voxel for axis in cell)
 
+    def confirmed_departure(self, local: dict, state: dict, start: tuple) -> tuple[int, int, int] | None:
+        """Identify the aircraft's own previously observed voxel, never an adjacent one."""
+        session = state.get('localization_session')
+        frame, epoch = state.get('odom_frame'), state.get('odom_epoch')
+        stamp, odom = local.get('free_stamp_s'), state.get('odom_stamp_s')
+        if (
+            state.get('backend') != 'ego_planner'
+            or state.get('airborne') is not True
+            or state.get('mode') != 'OFFBOARD'
+            or state.get('localisation_ok') is not True
+            or state.get('planner_ready', (state.get('planner') or {}).get('ready')) is not True
+            or not session
+            or not frame
+            or epoch is None
+            or local.get('frame_id') != frame
+            or local.get('epoch') != f'{session}:{epoch}'
+            or local.get('free_voxel_m') != self.voxel
+            or not isinstance(stamp, (int, float))
+            or not isinstance(odom, (int, float))
+            or not abs(stamp - odom) <= 0.45
+        ):
+            return None
+        cell = self.cell(start)
+        layer = math.floor(start[2] / self.voxel + 1e-9)
+        if (
+            self._key != (frame, epoch, local['epoch'], self.voxel, layer)
+            or cell not in self.free
+            or cell in self.occupied
+        ):
+            return None
+        pose = local.get('position')
+        if not isinstance(pose, (tuple, list)) or len(pose) != 3 or not math.dist(pose, start) <= 0.04:
+            return None
+        if self.cell(pose) != cell or math.floor(pose[2] / self.voxel + 1e-9) != layer:
+            return None
+        return (*cell, layer)
+
     def integrate(
         self,
         evidence: FreeSpace,

@@ -595,6 +595,7 @@ async function pollMaps() {
 }
 
 function render() {
+  window.updateRecordingDevices?.(devices);
   $("#group-individual-waypoints").disabled = members("group").length < 2;
   const linked = devices.filter(device => device.linked);
   const controlled = devices.filter(device => device.enabled && device.online && !device.agent_busy);

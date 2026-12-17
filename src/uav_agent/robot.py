@@ -9,6 +9,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from .free_space import FreeSpace
+from .frontier import FrontierMap
 from .mission import InstructionMission, MissionFrame, SearchMission, Waypoint, number, point3
 
 DEFAULT_BATTERY_FRACTION = 0.20
@@ -32,8 +33,24 @@ class UnconfirmedCorridor(SkillError):
     """Latest map evidence is insufficient for this translation."""
 
 
+class SurveyPlanRejected(SkillError):
+    """EGO could not plan within the survey altitude band before starting the leg."""
+
+    def __init__(self, navigation: dict):
+        self.navigation = navigation
+        super().__init__(navigation.get('error') or 'survey height plan rejected')
+
+
 class TurnNotSettled(SkillError):
     """The robot accepted the flight but rejected a turn while it was moving."""
+
+
+class SurveyNotSettled(SkillError):
+    """No stationary window for a new survey scan within the allotted time."""
+
+    def __init__(self, diagnostics: dict):
+        self.diagnostics = diagnostics
+        super().__init__('survey rescan could not confirm a stationary hold within 2.8 s')
 
 
 @dataclass(frozen=True)
@@ -371,6 +388,8 @@ def compact_state(state: dict) -> dict:
             result['navigation']['failure_reason'] = reason
         if rejection := state['navigation'].get('trajectory_rejection'):
             result['navigation']['trajectory_rejection'] = rejection
+        if rejected_height := state['navigation'].get('rejected_height'):
+            result['navigation']['rejected_height'] = rejected_height
     return result
 
 
@@ -409,6 +428,7 @@ class RobotSkills:
         self.flight_owned = False
         self.height_reference: dict | None = None
         self.limit_global_survey_height = False
+        self.survey_frontier: FrontierMap | None = None
         self.motion_attempted = False
         self.waypoints_dispatched = 0
         self._flown_corridors: list[tuple[tuple, tuple, float]] = []
@@ -754,27 +774,46 @@ class RobotSkills:
             except ValueError as exc:
                 raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
 
-    async def wait_until_settled(self) -> None:
-        deadline = time.monotonic() + 2.8
+    async def wait_until_settled(self, *, survey: bool = False) -> dict | None:
+        observer = None
+        if survey and (self.height_reference or {}).get('source') == 'vision':
+            from robot_sdk.hover_velocity import HoverVelocity
+
+            observer = HoverVelocity()
+        started = time.monotonic()
+        deadline = started + 2.8
         anchor = None
-        since = time.monotonic()
+        since = started
+        diagnostics = {}
         while time.monotonic() < deadline:
             state = await self._localized(moving=True)
             position = self.navigation_position(state)
             velocity = state.get('linear_velocity', state.get('velocity'))
             vx, vy, vz = point3(velocity, 'velocity') if isinstance(velocity, (list, tuple)) else (0, 0, 0)
             navigation = state.get('navigation') or {}
-            if (
-                anchor is None
-                or math.dist(anchor, position) > 0.06
-                or math.hypot(vx, vy) > 0.11
-                or abs(vz) > 0.15
-                or navigation.get('state') in ('planning', 'executing')
-            ):
-                anchor, since = position, time.monotonic()
-            elif time.monotonic() - since >= 0.36:
-                return
+            stamp = time.monotonic()
+            if stamp >= deadline:
+                break
+            moving = math.hypot(vx, vy) > 0.11
+            if observer is not None and state.get('backend') == 'ego_planner':
+                diagnostics = observer.survey_motion(state, stamp - started)
+                moving = diagnostics['status'] != 'stable'
+                # Repeated reads of a frozen pose must never count as a stable interval.
+                stamp = diagnostics.get('stamp_s')
+            if survey:
+                diagnostics.update(raw_speed_mps=math.hypot(vx, vy), vz_mps=vz)
+                odom_stamp = state.get('odom_stamp_s')
+                if isinstance(odom_stamp, (int, float)) and math.isfinite(odom_stamp):
+                    diagnostics['odom_stamp_s'] = odom_stamp
+            if moving or abs(vz) > 0.15 or navigation.get('state') in ('planning', 'executing'):
+                anchor = None
+            elif anchor is None or math.dist(anchor, position) > 0.06:
+                anchor, since = position, stamp
+            elif stamp - since >= 0.36:
+                return diagnostics if survey else None
             await asyncio.sleep(0.12)
+        if survey:
+            raise SurveyNotSettled(diagnostics)
         raise SkillError('robot did not settle before the in-place turn')
 
     async def preview(
@@ -800,6 +839,9 @@ class RobotSkills:
                 raise SkillError('in-place turn outside the mission bounds')
             return WaypointPreview(start, yaw, 'in_place', None)
         position = self.frame.to_world(waypoint.offset)
+        if recent_reverse and self.limit_global_survey_height:
+            # A blocked exploration may only retrace its latest verified leg.
+            return await self._preview_flown_corridor(position, yaw, recent_reverse=True)
         ego_return = returning and state.get('backend') == 'ego_planner'
         local = {}
         map_status, direct_clearance = 'unsupported', None
@@ -870,18 +912,50 @@ class RobotSkills:
             )
         tolerance = self.profile.arrival_m
         if recent_reverse:
-            # User-requested reversals must nearly match both endpoints of a just-verified leg.
+            # Reversals must nearly match both endpoints of a just-verified leg.
             # Fresh occupied and free-space streams remain required, even when some rays are missing.
             try:
-                FreeSpace(local)
+                free = FreeSpace(local)
             except ValueError as exc:
                 raise UnconfirmedCorridor(str(exc)) from exc
             now = time.monotonic()
+            corridors = self._flown_corridors
+            if self.limit_global_survey_height:
+                corridors = corridors[-1:]
+                stamp = local.get('free_stamp_s')
+                occupied_stamp = local.get('stamp_s')
+                odom = state.get('odom_stamp_s')
+                if (
+                    not self.localization_session
+                    or not self.flight_owned
+                    or local.get('epoch') != f'{self.localization_session}:{self.frame.epoch}'
+                    or not isinstance(local.get('occupied'), list)
+                    or state.get('mode') != 'OFFBOARD'
+                    or state.get('armed') is not True
+                    or state.get('airborne') is not True
+                    or state.get('backend') != 'ego_planner'
+                    or self.motion_battery(state) <= self.profile.return_battery_threshold + 1e-7
+                    or not 0.25 <= math.dist(start, position) <= self.mission.max_leg_m
+                    or not isinstance(stamp, (int, float))
+                    or not isinstance(occupied_stamp, (int, float))
+                    or not isinstance(odom, (int, float))
+                    or not -0.05 <= odom - stamp <= 0.45
+                    or not -0.05 <= odom - occupied_stamp <= 1.0
+                ):
+                    raise UnconfirmedCorridor(
+                        'survey retreat requires a fresh scan and available flight reserve'
+                    )
+                frontier = self.survey_frontier
+                departure = frontier.confirmed_departure(local, state, start) if frontier else None
+                if departure is None or not free.recorded_slice_covers_leg(
+                    start, position, departure[2], frontier.free
+                ):
+                    raise UnconfirmedCorridor('survey retreat left the observed flight-height slice')
             matches = any(
-                now - stamp <= 12.0
+                0 <= now - stamp <= 12.0
                 and math.dist(start, end) <= tolerance
                 and math.dist(position, origin) <= tolerance
-                for origin, end, stamp in self._flown_corridors
+                for origin, end, stamp in corridors
             )
         else:
             matches = any(
@@ -915,7 +989,10 @@ class RobotSkills:
                 free = FreeSpace.from_recent_maps(local, recent)
             except ValueError as exc:
                 raise UnconfirmedCorridor(str(exc)) from exc
-            issue = free.corridor_issue(start, position, clearance_m=clearance_m)
+            departure = None
+            if self.survey_frontier is not None and self.limit_global_survey_height:
+                departure = self.survey_frontier.confirmed_departure(local, state, start)
+            issue = free.corridor_issue(start, position, clearance_m=clearance_m, departure_cell=departure)
             if issue is None:
                 return start
             if attempt < 2:
@@ -1021,6 +1098,12 @@ class RobotSkills:
                 on_approach = None
             if goal.get('id') and navigation.get('id') == goal['id']:
                 if navigation.get('state') in ('failed', 'cancelled', 'superseded'):
+                    if (
+                        self.limit_global_survey_height
+                        and navigation['state'] == 'failed'
+                        and navigation.get('failure_reason') == 'survey_height_plan_rejected'
+                    ):
+                        raise SurveyPlanRejected(navigation)
                     if navigation.get('failure_reason') in (
                         'trajectory_bounds_violation',
                         'localization_unavailable',

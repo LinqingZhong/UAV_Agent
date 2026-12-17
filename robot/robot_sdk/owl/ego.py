@@ -16,7 +16,7 @@ import numpy as np
 from . import topics
 from .control import ControlError, SafetyError
 from .map_feed import cloud_xyz
-from .native import TAKEOFF_OVERSHOOT_M, NativeControl
+from .native import PHYSICAL_VZ_BIAS_MAX_MPS, TAKEOFF_OVERSHOOT_M, NativeControl
 
 LOGGER = logging.getLogger('rosout.robot_sdk.ego')
 ZERO = (0.0, 0.0, 0.0)
@@ -29,12 +29,54 @@ TRANSIT_HANDOVER_M = 0.45
 HANDOVER_LIMITS = (0.08, 0.2, 1.0)  # m, m/s, m/s² at the handover time
 TERMINAL_Z_TRIM_M = 0.18
 SURVEY_HEIGHT_TRACKING_MARGIN_M = 0.05
+SURVEY_Z_WINDOW_S = 0.10  # two stream ticks
+SURVEY_VZ_HORIZON_S = 1.0  # OWL MPC_Z_P = 1/s, velocity feed-forward adds to position feedback
+SURVEY_HEIGHT_REJOIN_M = 0.10  # require 5 cm of recovery before resuming adaptive corrections
 LOOKAHEAD_S = 1.5
 SWEEP_SAMPLE_S = 0.10
 OBSTACLE_HISTORY_S = 1.0
 TURN_DRIFT_LIMIT_M = 0.12
 TURN_PAUSE_M = 0.08
 TURN_RESUME_M = 0.05
+
+
+@dataclass(frozen=True)
+class SurveyHeightGuard:
+    """Limit additional OFFBOARD corrections, never the measured or planned path."""
+
+    lower: float
+    upper: float
+    residual_mps: float | None
+
+    def attenuate(self, value):
+        # A fast estimator correction can move local Z opposite to reported vz.
+        # Withdraw only the opposing part, without differentiating delayed LiDAR
+        # samples or introducing a new velocity command.
+        residual = self.residual_mps
+        if residual is None or residual * value >= 0:
+            return value
+        scale = max(0.0, min(1.0, 2.0 - abs(residual) / PHYSICAL_VZ_BIAS_MAX_MPS))
+        return value * scale
+
+    def position(self, measured, command):
+        # Both inputs are already in bounds and in the same height datum.
+        # Progressively preserve inward recovery near a boundary, without
+        # switching the entire position loop on/off at the tracking margin.
+        delta = command - measured
+        limited = self.attenuate(delta)
+        if limited == delta:
+            return command
+        remaining = self.upper - measured if delta < 0 else measured - self.lower
+        weight = max(0.0, min(1.0, remaining / SURVEY_HEIGHT_TRACKING_MARGIN_M))
+        return command + weight * (limited - delta)
+
+    def velocity(self, command, planned_vz, bias):
+        # Budget only the *additional* bias. Don't reverse it, clip the planner
+        # or assume the position and velocity loops have separate headroom.
+        # A large learned bias must never expand the available height band.
+        lo = (self.lower - command) / SURVEY_VZ_HORIZON_S - planned_vz
+        hi = (self.upper - command) / SURVEY_VZ_HORIZON_S - planned_vz
+        return max(min(0.0, lo), min(max(0.0, hi), bias))
 
 
 @dataclass(frozen=True)
@@ -90,7 +132,7 @@ class TrajectoryBounds:
             )
         )
 
-    def contains_polynomial(self, trajectory, *, height_margin=0.0):
+    def contains_polynomial(self, trajectory, *, height_margin=0.0, violation=None):
         # Transform the polynomial into task axes and check each segment's exact extrema.
         positions = trajectory.derivatives[0].copy()
         positions[..., -1] -= self.origin[:, None]
@@ -100,7 +142,9 @@ class TrajectoryBounds:
                 continue
             lower = self.lower[axis] + (height_margin if axis == 2 else 0.0)
             upper = self.upper[axis] - (height_margin if axis == 2 else 0.0)
-            for coefficients, duration in zip(pieces, np.diff(trajectory.ends, prepend=0)):
+            for index, (coefficients, duration) in enumerate(
+                zip(pieces, np.diff(trajectory.ends, prepend=0))
+            ):
                 times = [0.0, duration]
                 roots = np.roots(np.polyder(coefficients))
                 times.extend(
@@ -108,6 +152,15 @@ class TrajectoryBounds:
                 )
                 values = np.polyval(coefficients, times)
                 if not np.all((values >= lower - 1e-8) & (values <= upper + 1e-8)):
+                    if violation is not None and np.isfinite(values).all():
+                        violation.update(
+                            piece=index,
+                            axis=axis,
+                            minimum_m=float(values.min()),
+                            maximum_m=float(values.max()),
+                            lower_m=float(lower),
+                            upper_m=float(upper),
+                        )
                     return False
         return True
 
@@ -205,9 +258,11 @@ class Goal:
     error: str | None = None
     failure_reason: str | None = None
     rejection: str | None = None
+    rejected_height: dict | None = None
     poses: deque = field(default_factory=deque)
     height_difference: dict | None = None
     height_log_at: float = -math.inf
+    guard_log_at: float = -math.inf
     terminal_hold: dict | None = None
     turn_start_xy: tuple | None = None
     turn_paused: bool = False
@@ -224,6 +279,7 @@ class Goal:
             error=self.error,
             failure_reason=self.failure_reason,
             trajectory_rejection=self.rejection,
+            **({'rejected_height': self.rejected_height} if self.rejected_height else {}),
             observation_stamp_s=self.observation,
             delta_from_current_world=self.delta,
             turn_only=self.turn_only,
@@ -546,6 +602,7 @@ class EgoControl(NativeControl):
                 candidate = Polynomial(msg)
             except (ValueError, OverflowError) as exc:
                 request.rejection = str(exc)
+                request.rejected_height = None
                 return
             now = self._ros.Time.now().to_sec()
             # The vendor resets traj_id when a new global waypoint is accepted.
@@ -563,11 +620,23 @@ class EgoControl(NativeControl):
                 # tracking error. Reject it before execution, without clipping its XYZ
                 # geometry/derivatives or changing the measured-position safety band.
                 margin = SURVEY_HEIGHT_TRACKING_MARGIN_M if envelope.height_only else 0.0
+                violation = {}
+                request.rejected_height = None
                 try:
-                    inside = envelope.contains_polynomial(candidate, height_margin=margin)
+                    inside = envelope.contains_polynomial(
+                        candidate, height_margin=margin, violation=violation
+                    )
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                     inside = False
                 if not inside:
+                    if envelope.height_only and violation:
+                        request.rejected_height = dict(violation, trajectory_id=candidate.id)
+                        LOGGER.warning(
+                            'survey_height_rejected goal=%s state=%s relative_to_origin=%s',
+                            request.id,
+                            request.state,
+                            request.rejected_height,
+                        )
                     request.rejection = (
                         f'EGO trajectory leaves the global survey height band tracking reserve ({margin:.2f} m)'
                         if envelope.height_only
@@ -1049,10 +1118,28 @@ class EgoControl(NativeControl):
         successor.state, successor.rejection = 'executing', None
         return successor
 
+    def _vertical_residual(self, s):
+        """Compare PX4 displacement with its velocity on the same odometry clock."""
+        end = s['odom_stamp_s']
+        prev = self.tele.observation_pose(end - SURVEY_Z_WINDOW_S, s['odom_epoch'])
+        if prev is None:
+            return None
+        dz = s['position'][2] - prev['position'][2]
+        mean_vz = 0.5 * (s['velocity'][2] + prev['velocity'][2])
+        residual = dz / SURVEY_Z_WINDOW_S - mean_vz
+        return residual if math.isfinite(residual) else None
+
     def _navigation_tick(self, s, now):
         with self._lock:
             request = self._request
             if request is None:
+                # Keep the inter-leg hover from learning the same bad bias.
+                if self._height_correction_suspended:
+                    reference = self.height_reference_status(s)
+                    if reference and reference['ready']:
+                        difference = s['position'][2] - s['vision_height']['z']
+                        if abs(difference - (self._flight_height_offset or 0.0)) <= SURVEY_HEIGHT_REJOIN_M:
+                            self._height_correction_suspended = False
                 return False
             stamp = self._ros.Time.now().to_sec()
             if (
@@ -1076,11 +1163,22 @@ class EgoControl(NativeControl):
                 else 'abort'
             )
             height_exceeded = False
+            suspend_correction = False
             if reference is not None and reference['ready']:
                 difference = s['position'][2] - s['vision_height']['z']
                 deviation = difference - height_offset
                 height_exceeded = abs(deviation) > TAKEOFF_OVERSHOOT_M
                 previous = request.height_difference
+                # Drift can be consistent with PX4 vz. Check the calibrated
+                # difference as well, across successive goals in this flight.
+                was_suspended = self._height_correction_suspended
+                suspend_correction = (height_action == 'record' and height_exceeded) or (
+                    was_suspended and abs(deviation) > SURVEY_HEIGHT_REJOIN_M
+                )
+                self._height_correction_suspended = suspend_correction
+                if suspend_correction:
+                    self._height_velocity_bias = 0.0
+                    self._height_velocity_at = None
                 request.height_difference = dict(
                     difference_m=difference,
                     takeoff_offset_m=height_offset,
@@ -1088,17 +1186,20 @@ class EgoControl(NativeControl):
                     limit_m=TAKEOFF_OVERSHOOT_M,
                     exceeded=height_exceeded,
                     action=height_action,
+                    correction_suspended=suspend_correction,
                     max_abs_deviation_m=max(abs(deviation), (previous or {}).get('max_abs_deviation_m', 0)),
                 )
                 if (
                     now >= request.height_log_at
                     or previous is None
                     or previous['exceeded'] != height_exceeded
+                    or was_suspended != suspend_correction
                 ):
                     log = LOGGER.warning if height_exceeded else LOGGER.info
                     log(
                         'navigation_height goal=%s action=%s difference_m=%.3f takeoff_offset_m=%.3f '
-                        'deviation_m=%.3f limit_m=%.3f exceeded=%s controller_z_m=%.3f vision_z_m=%.3f',
+                        'deviation_m=%.3f limit_m=%.3f exceeded=%s controller_z_m=%.3f vision_z_m=%.3f '
+                        'correction_suspended=%s',
                         request.id,
                         height_action,
                         difference,
@@ -1108,6 +1209,7 @@ class EgoControl(NativeControl):
                         height_exceeded,
                         s['position'][2],
                         s['vision_height']['z'],
+                        suspend_correction,
                     )
                     request.height_log_at = now + 0.5
             if reference is not None and (
@@ -1125,14 +1227,28 @@ class EgoControl(NativeControl):
                 return True
             vision = s['vision_height'] if reference is not None else None
             measured = (*s['position'][:2], vision['z']) if vision is not None else s['position']
-            if now >= request.finish_by or (
-                request.plan_required
-                and (
-                    (request.state == 'planning' and now >= request.plan_by)
-                    or not self._planner_ready(s, stamp, now)
+            plan_expired = request.plan_required and request.state == 'planning' and now >= request.plan_by
+            planner_lost = request.plan_required and not self._planner_ready(s, stamp, now)
+            if now >= request.finish_by or plan_expired or planner_lost:
+                # Only a rejected *initial* plan can prompt a new, shorter goal. Never
+                # confuse a stale rejection with a control, sensor or execution failure.
+                reason = None
+                if (
+                    plan_expired
+                    and now < request.finish_by
+                    and not planner_lost
+                    and self._active is None
+                    and self._pending is None
+                    and request.rejected_height
+                    and not height_exceeded
+                    and request.trajectory_bounds.contains((measured,))
+                ):
+                    reason = 'survey_height_plan_rejected'
+                self._finish(
+                    'failed',
+                    request.rejection or 'planner, cloud or trajectory deadline expired',
+                    reason=reason,
                 )
-            ):
-                self._finish('failed', request.rejection or 'planner, cloud or trajectory deadline expired')
                 super().hover()
                 return True
 
@@ -1208,6 +1324,8 @@ class EgoControl(NativeControl):
                     return True
             dt = min(0.1, max(0.0, now - self._last_out)) if self._last_out else 0.05
             command_position = position
+            survey = None
+            previous_trim = self._z_trim
             if vision is not None:
                 px, py, pz = position
                 command_z_limits = None
@@ -1220,6 +1338,8 @@ class EgoControl(NativeControl):
                         envelope.origin[2] + envelope.lower[2] + offset,
                         envelope.origin[2] + envelope.upper[2] + offset,
                     )
+                    if envelope.height_only:
+                        survey = SurveyHeightGuard(*command_z_limits, self._vertical_residual(s))
                 command_position = (
                     px,
                     py,
@@ -1231,6 +1351,13 @@ class EgoControl(NativeControl):
                         controller_z=s['position'][2],
                     ),
                 )
+                if survey is not None:
+                    raw_z = command_position[2]
+                    guarded_z = survey.position(s['position'][2], raw_z)
+                    if guarded_z != raw_z:
+                        # Don't integrate an error whose correction was withheld.
+                        self._z_trim = previous_trim
+                        command_position = (px, py, guarded_z)
             elif active is None or stamp >= active.end:
                 px, py, pz = position
                 terminal_hold = (
@@ -1253,6 +1380,7 @@ class EgoControl(NativeControl):
             if request.trajectory_bounds is not None and not request.trajectory_bounds.contains(
                 (measured, position, map_command)
             ):
+                self._z_trim = previous_trim
                 bounds = (
                     'global survey height band' if request.trajectory_bounds.height_only else 'mission bounds'
                 )
@@ -1375,12 +1503,48 @@ class EgoControl(NativeControl):
             else:
                 self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*position, yaw)))
             reference = dict(zip(('x', 'y', 'z', 'yaw'), (*command_position, yaw)))
+            correction = None
+            if survey is not None:
+                # Explicit zero prevents _publish from sampling the learner again.
+                learned = 0.0 if suspend_correction else self._height_velocity_correction(s)
+                # Retire a stale bias on a rapid datum reversal. An ordinary
+                # budget limit affects only this output, not the slow learner.
+                self._height_velocity_bias = survey.attenuate(learned)
+                planned_vz = 0.0 if terminal or waiting else velocity[2]
+                correction = survey.velocity(command_position[2], planned_vz, self._height_velocity_bias)
+                if now >= request.guard_log_at and (guarded_z != raw_z or correction != learned):
+                    LOGGER.info(
+                        'survey_height_guard goal=%s residual_mps=%s measured_z=%.3f reference_z=%.3f '
+                        'raw_map_z=%.3f applied_map_z=%.3f planned_vz=%.3f learned_vz=%.3f applied_vz=%.3f',
+                        request.id,
+                        survey.residual_mps,
+                        measured[2],
+                        position[2],
+                        raw_z - height_offset,
+                        map_command[2],
+                        planned_vz,
+                        learned,
+                        correction,
+                    )
+                    request.guard_log_at = now + 0.20
+                if request.height_difference is not None:
+                    request.height_difference.update(
+                        z_residual_mps=survey.residual_mps,
+                        learned_vz_mps=learned,
+                        applied_vz_mps=correction,
+                    )
             if terminal or waiting:
                 # At a fixed endpoint both derivatives are zero. Use the same
                 # position-control publisher as hover, never a moving polynomial.
-                self._publish(reference, s=s)
+                self._publish(reference, s=s, height_correction_mps=correction)
             else:
-                self._publish(reference, velocity=velocity, acceleration=acceleration, s=s)
+                self._publish(
+                    reference,
+                    velocity=velocity,
+                    acceleration=acceleration,
+                    s=s,
+                    height_correction_mps=correction,
+                )
             self._last_out = now
             if request.turn_paused:
                 request.poses.clear()

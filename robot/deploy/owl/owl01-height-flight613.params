@@ -1,0 +1,5 @@
+# OWL-01 only. Restore these two fields only if they match the pre-change backup.
+# Baseline from flight 613, PX4 1.15.3. Ground maintenance only. Reboot required.
+# Vehicle-Id	Component-Id	Name	Value	Type
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_HGT_REF	2	6

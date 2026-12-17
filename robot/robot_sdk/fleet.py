@@ -26,6 +26,7 @@ from .fleet_transport import (
 from .inventory import DEFAULT_CONFIG, configuration, resolve_config_path, validated_specs
 from .inventory import inventory as inventory
 from .mapping import FusionMap
+from .recording import ConsoleRecording
 from .survey import Survey
 from .survey_map import FILE_LIMIT
 from .vision_tunnel import configured_tunnel
@@ -39,6 +40,7 @@ FILES = {
     '/agent.html': ('agent.html', 'text/html; charset=utf-8'),
     '/agent.css': ('agent.css', 'text/css; charset=utf-8'),
     '/agent.js': ('agent.js', 'text/javascript; charset=utf-8'),
+    '/recording.js': ('recording.js', 'text/javascript; charset=utf-8'),
     '/map3d.js': ('map3d.js', 'text/javascript; charset=utf-8'),
     '/survey.js': ('survey.js', 'text/javascript; charset=utf-8'),
 }
@@ -625,10 +627,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header(
             'Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
         )
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(content)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
+            # Navigation can cancel an in-flight preview before even the headers arrive.
             pass
 
     def dispatch(self, method):
@@ -655,6 +658,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if method == 'GET' and path == '/api/maps':
                 return self.send(fleet.maps.view())
+            if method == 'GET' and path == '/api/recording':
+                return self.send(self.server.recording.view(page=self.headers.get('X-Console-Page')))
             if path == '/api/agent' or path.startswith('/api/agent/'):
                 service = self.server.agent
                 if service is None:
@@ -678,19 +683,32 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'GET' and path.startswith('/api/camera/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:
-                    return self.send(device.camera(), 'image/jpeg')
+                    return self.send(self.server.recording.preview(device), 'image/jpeg')
             if method == 'GET' and path.startswith('/api/map/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:
                     image = device.map_image()
                     return self.send(image, 'image/png' if image.startswith(b'\x89PNG') else 'image/jpeg')
-            if method == 'POST' and path == '/api/action':
+            if method == 'POST' and path in ('/api/action', '/api/recording'):
                 size = int(self.headers.get('Content-Length', '0'))
                 if not 0 < size <= 8192 or self.headers.get_content_type() != 'application/json':
                     raise FleetError('请求必须是 JSON')
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise FleetError('请求必须是 JSON 对象')
+                if path == '/api/recording':
+                    recording = self.server.recording
+                    page = self.headers.get('X-Console-Page')
+                    if data.get('action') == 'start':
+                        recording.start(fleet.devices.get(data.get('device')))
+                    elif data.get('action') == 'stop':
+                        recording.stop(data.get('session'))
+                    elif data.get('action') == 'leave':
+                        recording.leave(page)
+                        return self.send({})
+                    else:
+                        raise FleetError('未知的录制操作')
+                    return self.send(recording.view(page=page))
                 return self.send({'results': fleet.batch(data)})
             return self.send({'error': '找不到接口'}, status=404)
         except (FleetError, KeyError, ValueError, TypeError, OSError) as exc:
@@ -755,6 +773,7 @@ class ConsoleServer(ThreadingHTTPServer):
     def __init__(self, port, fleet, config_path, config, *, agent=None):
         self.fleet = fleet
         self.agent = agent
+        self.recording = ConsoleRecording()
         self.config_path = config_path
         self.loaded_config = config
         # Keep static pages tied to the routes loaded by this process. Reading live
@@ -773,6 +792,10 @@ class ConsoleServer(ThreadingHTTPServer):
         if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def server_close(self):
+        super().server_close()
+        self.recording.close()
 
     def source_changed(self):
         try:

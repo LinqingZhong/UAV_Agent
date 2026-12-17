@@ -6,6 +6,7 @@
   <title>Agent · 无人集群</title>
   <link rel="stylesheet" href="/multi.css">
   <link rel="stylesheet" href="/agent.css">
+  <script defer src="/recording.js"></script>
   <script defer src="/agent.js"></script>
 </head>
 <body class="agent-page">
@@ -16,11 +17,20 @@
         <h1>无人集群 <span class="agent-brand-label">Agent</span></h1>
       </div>
       <div class="summary">
+        <div class="recording">
+          <select id="record-device" aria-label="录制第一视角的无人机" hidden></select>
+          <button id="record-toggle" type="button" class="toggle" role="switch" aria-checked="false"
+                  aria-label="录制无人机第一视角和当前屏幕" disabled>
+            <span id="record-label">录制第一视角与屏幕</span><i aria-hidden="true"></i>
+          </button>
+        </div>
         <span><i id="connection-dot" class="status-dot"></i><span id="connection-state">连接中</span></span>
         <a class="button agent-nav" href="/multi.html">集群控制台</a>
       </div>
     </div>
   </header>
+  <div id="record-notice" class="notice" role="status" hidden></div>
+  <div id="link-notice" class="notice" role="alert" hidden></div>
 
   <main class="agent-layout">
     <aside class="agent-history" aria-labelledby="history-heading">

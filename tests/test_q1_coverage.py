@@ -8,7 +8,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from robot_sdk.survey_map import Capture, SavedMap
 from test_map_skills import ScanRobot
@@ -19,7 +19,14 @@ from uav_agent.map_skills import MapSkills
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, InstructionMission, MissionFrame, PlanInbox, Waypoint
 from uav_agent.models import InternVL
-from uav_agent.robot import RobotProfile, RobotSkills, SkillError, UnconfirmedCorridor
+from uav_agent.robot import (
+    RobotProfile,
+    RobotSkills,
+    SdkRobot,
+    SkillError,
+    SurveyNotSettled,
+    UnconfirmedCorridor,
+)
 from uav_agent.simulation import FixtureModel, RoomRobot, RoomScene
 from uav_agent.web_mission import prepare
 
@@ -126,7 +133,7 @@ class FrontierSuccessorTests(unittest.IsolatedAsyncioTestCase):
 
 class FrontierFreshEvidenceRetryTests(unittest.IsolatedAsyncioTestCase):
     async def retry_scenario(
-        self, *, failures=1, fresh=True, failure_type=UnconfirmedCorridor, clear_attempts=False
+        self, *, failures=1, fresh=True, failure_type=UnconfirmedCorridor, clear_attempts=False, settle=None
     ):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -151,6 +158,10 @@ class FrontierFreshEvidenceRetryTests(unittest.IsolatedAsyncioTestCase):
         agent.skills.frame = MissionFrame((0, 0, 0), 0, 1)
         agent.skills.flight_owned = True
         agent.map_area_call = {'bounds': 0}
+        if settle is not None:
+            agent.skills.robot = Mock(spec=SdkRobot)
+            agent.skills.robot.supports_transit.return_value = True
+            agent.skills.wait_until_settled = settle
         agent.deadline = asyncio.get_running_loop().time() + 10
         state = {
             'position': [0, 0, 0.75],
@@ -206,6 +217,12 @@ class FrontierFreshEvidenceRetryTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await agent._explore_continuously(agent.inbox.current)
         return result, attempts, attempt_stamps
+
+    async def test_survey_hold_retries_once_and_does_not_repeat_motion(self):
+        for second, reason in (({}, 'frontiers_exhausted'), (SurveyNotSettled({}), 'survey_settle_timeout')):
+            settle = AsyncMock(side_effect=[SurveyNotSettled({}), second])
+            result, attempts, _ = await self.retry_scenario(failures=0, settle=settle)
+            self.assertEqual((result['reason'], attempts, settle.await_count), (reason, 1, 2))
 
     async def test_transient_corridor_failure_is_rechecked_on_new_scan_without_slice_growth(self):
         result, attempts, stamps = await self.retry_scenario()

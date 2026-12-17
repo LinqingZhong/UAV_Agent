@@ -48,6 +48,22 @@ def frame(i, velocity=(-0.10, -0.06), motion=(0.0, 0.0), delay=0.0):
 
 
 class VelocityCheck(unittest.TestCase):
+    def test_survey_bias_needs_two_fresh_stationary_tracks(self):
+        for drift, status in ((0.0, 'stable'), (0.09, 'drifting')):
+            observer = HoverVelocity()
+            for i in range(20):
+                sample = frame(i, velocity=(0.14, 0.0), delay=0.08)
+                sample['linear_velocity'][2] = -0.10
+                sample['odom_age_s'] = 0.01
+                sample['vision_height']['position'][0] += i * 0.1 * drift
+                result = observer.survey_motion(sample, i * 0.1)
+            self.assertEqual(result['status'], status)
+            if not drift:
+                self.assertAlmostEqual(result['corrected_xy_mps'][0], 0.02)
+                self.assertEqual(sample['linear_velocity'][0], 0.14)
+            sample['vision_fresh'] = False
+            self.assertNotEqual(observer.survey_motion(sample, 2.0)['status'], 'stable')
+
     def run_frames(self, **kwargs):
         check = HoverVelocity()
         output = []

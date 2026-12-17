@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/multi.css">
   <script defer src="/map3d.js"></script>
   <script defer src="/survey.js"></script>
+  <script defer src="/recording.js"></script>
   <script defer src="/multi.js"></script>
 </head>
 <body>
@@ -17,6 +18,13 @@
         <h1>无人集群</h1>
       </div>
       <div class="summary" aria-live="polite">
+        <div class="recording" aria-live="off">
+          <select id="record-device" aria-label="录制第一视角的无人机" hidden></select>
+          <button id="record-toggle" type="button" class="toggle" role="switch" aria-checked="false"
+                  aria-label="录制无人机第一视角和当前屏幕" disabled>
+            <span id="record-label">录制第一视角与屏幕</span><i aria-hidden="true"></i>
+          </button>
+        </div>
         <a class="button agent-nav" href="/agent.html">Agent</a>
         <span id="environment" class="pill" hidden>模拟模式</span>
         <span><i class="status-dot" id="connection-dot"></i><b id="connection-count">0</b> 已连接</span>
@@ -24,6 +32,7 @@
       </div>
     </div>
   </header>
+  <div id="record-notice" class="notice" role="status" hidden></div>
 
   <main class="layout">
     <aside class="device-column" aria-labelledby="inventory-heading">

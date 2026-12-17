@@ -84,6 +84,60 @@ class HoverVelocity:
         except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
             return self._reset('invalid_sample')
 
+    def survey_motion(self, state, elapsed):
+        """Host-only estimate for a stationary rescan. Never feed it to a motion command."""
+        velocity = state.get('linear_velocity')
+        age = state.get('odom_age_s')
+        if (
+            not _finite(age)
+            or not 0 <= age <= 0.15
+            or not _finite(state.get('t'))
+            or not isinstance(velocity, (list, tuple))
+            or len(velocity) != 3
+            or not all(map(_finite, velocity))
+            or (state.get('navigation') or {}).get('state') in ('planning', 'executing')
+            or abs(velocity[2]) > 0.15
+            or math.hypot(*velocity[:2]) > 0.18
+        ):
+            return self._reset('moving_or_invalid')
+
+        # The SDK's t is the odometry receipt time on the aircraft, not the PC clock.
+        sample = self.observe(dict(state, t=state['t'] + age), elapsed, 'hold')
+        if sample['status'] != 'observed':
+            return sample
+        end = sample['stamp_s']
+        rates = [
+            tuple((b - a) / self.WINDOW_S for a, b in zip(start, finish))
+            for start, finish in sample['positions']
+        ]
+        # Reject excursions (including out-and-back motion) hidden by a small net displacement.
+        for stream in (self._odom, self._vision):
+            points = [row[1:3] for row in stream if row[0] >= end - self.WINDOW_S]
+            if math.hypot(*(max(col) - min(col) for col in zip(*points))) > 0.06:
+                return {'status': 'drifting'}
+            # A late acceleration can be invisible in the full window average.
+            recent = _at(stream, end - 0.36)
+            if math.dist(recent[1:3], stream[-1][1:3]) > 0.11 * (stream[-1][0] - recent[0]):
+                return {'status': 'drifting'}
+        bias = sample['window_bias_xy_mps']
+        mean = tuple(v + b for v, b in zip(sample['window_velocity_xy_mps'], bias))
+        correction = _limit(bias, self.MAX_CONFIRMED_BIAS)
+        corrected = tuple(v - b for v, b in zip(mean, correction))
+        stable = (
+            math.dist(*rates) <= self.MAX_RATE_DISAGREEMENT
+            and all(math.hypot(*rate) <= self.MAX_HOLD_SPEED for rate in rates)
+            and math.hypot(*corrected) <= self.MAX_HOLD_SPEED
+        )
+        return dict(
+            status='stable' if stable else 'moving',
+            stamp_s=end,
+            mean_xy_mps=mean,
+            bias_xy_mps=correction,
+            corrected_xy_mps=corrected,
+            odom_speed_mps=math.hypot(*rates[0]),
+            vision_speed_mps=math.hypot(*rates[1]),
+        )
+
     def _bias_limit(self, target, end, takeoff_hold):
         """Qualify the speed residual without using distance to a goal or commands."""
         magnitude = math.hypot(*target)

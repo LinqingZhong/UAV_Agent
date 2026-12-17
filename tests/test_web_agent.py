@@ -230,12 +230,33 @@ class FlightConsoleTest(unittest.TestCase):
         self.assertEqual((final['status'], final['intent'], final['error']), ('completed', None, None))
 
     def test_browser_heartbeat_loss_lands_onboard_without_operator_request(self):
-        self.submit('起飞')
+        run = self.submit('起飞')
         until(lambda: self.aircraft.airborne)
         self.presence_enabled = False
         until(lambda: 'failsafe_land' in self.aircraft.commands)
         self.assertFalse(self.aircraft.airborne)
         self.assertTrue(self.sdk.operator.takeoff_cancel.is_set())
+        self.status(run, 'cancelled')
+        events = self.console.history.events(run['id'], 0)
+        self.assertIn('heartbeat_timeout', [e['data'].get('reason') for e in events])
+        self.assertNotIn('web_operator_requested', [e['event'] for e in events])
+
+    def test_page_pulses_bypass_busy_device_and_recover_after_one_lost_ack(self):
+        run = self.submit('起飞')
+        until(lambda: self.aircraft.airborne)
+        self.presence_enabled = False
+        control = self.console.controls[run['id']]
+        watch = self.sdk.operator.link_watch
+        path = '/api/agent/runs/' + run['id'] + '/presence'
+        with self.fleet.devices['OWL-01'].lock:
+            before = watch.sequence
+            with patch.object(control.heartbeat_client, 'operator', side_effect=TimeoutError):
+                self.assertFalse(self.request(path, {})['ok'])
+            self.assertTrue(self.request(path, {})['ok'])
+            self.assertGreater(watch.sequence, before)
+            self.assertFalse(control.unknown.is_set())
+        self.request('/api/agent/runs/' + run['id'] + '/land', {})
+        self.status(run, 'cancelled')
 
     def test_console_heartbeat_forwarding_stops_and_onboard_monitor_still_lands(self):
         self.submit('起飞')

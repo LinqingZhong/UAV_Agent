@@ -138,6 +138,21 @@ test('page heartbeats cover every active task and stop when disconnected', async
   assert.equal(vm.runInContext('heartbeats.length', context), 0);
 });
 
+test('a stalled presence call cannot delay another aircraft or queue duplicates', async () => {
+  const { context } = boot();
+  vm.runInContext(`
+    state.activeRuns = [{id:'one'}, {id:'two'}];
+    var calls = [];
+    api = (path) => {
+      calls.push(path.split('/')[4]);
+      return path.includes('/one/') ? new Promise(() => {}) : Promise.resolve({ok:true});
+    };
+  `, context);
+  await vm.runInContext('presence()', context);
+  await vm.runInContext('presence()', context);
+  assert.deepEqual(Array.from(context.calls), ['one', 'two', 'two']);
+});
+
 test('OWL telemetry distinguishes lost RC from lost console without disabling landing', () => {
   const { context, elements } = boot();
   vm.runInContext(`

@@ -222,6 +222,7 @@ class NativeControl:
                 raise ValueError(f'{name} must be finite and in (0, {maximum}]')
         self._vision_ground: tuple | None = None
         self._flight_height_offset: float | None = None
+        self._height_correction_suspended = False
         self._height_velocity_bias = 0.0
         self._height_velocity_at = None
         self._height_velocity_log_at = -math.inf
@@ -770,8 +771,11 @@ class NativeControl:
     ):
         offset = controller_z - vision['z'] if vision is not None and controller_z is not None else 0.0
         controller_reference = reference_z + offset
-        correction = self._z_trim
-        if vision is not None:
+        # During a datum disagreement keep frame conversion, floor and limits,
+        # but neither apply nor learn extra proportional/integral corrections.
+        suspend_correction = self._height_correction_suspended
+        correction = 0.0 if suspend_correction else self._z_trim
+        if vision is not None and not suspend_correction:
             self._trim_altitude(reference_z, vision['z'], dt, PHYSICAL_ALT_TRIM_M)
             correction = self._z_trim + PHYSICAL_ALT_ERROR_GAIN * (reference_z - vision['z'])
         correction = max(-PHYSICAL_ALT_TRIM_M, min(PHYSICAL_ALT_TRIM_M, correction))
@@ -779,7 +783,7 @@ class NativeControl:
         if command_z_limits is not None:
             lower, upper = command_z_limits
             limited = max(lower, min(upper, command))
-            if limited != command and vision is not None:
+            if limited != command and vision is not None and not suspend_correction:
                 # Back-calculate the integral so saturation does not carry into the next segment.
                 trim = limited - controller_reference - PHYSICAL_ALT_ERROR_GAIN * (reference_z - vision['z'])
                 self._z_trim = max(-PHYSICAL_ALT_TRIM_M, min(PHYSICAL_ALT_TRIM_M, trim))
@@ -809,6 +813,7 @@ class NativeControl:
         vision = s.get('vision_height') if s is not None else None
         if not (
             position_control
+            and not self._height_correction_suspended
             and reference
             and reference['ready']
             and s['armed']
@@ -907,6 +912,7 @@ class NativeControl:
         s: Optional[Dict[str, Any]] = None,
         *,
         acceleration: Optional[tuple] = None,
+        height_correction_mps: Optional[float] = None,
     ) -> None:
         m = self._PositionTarget()
         m.header.stamp = self._ros.Time.now()
@@ -929,10 +935,13 @@ class NativeControl:
         else:
             vx, vy, vz = world_to_map(*velocity)
             m.velocity.x, m.velocity.y, m.velocity.z = vx, vy, vz
-        m.velocity.z += self._height_velocity_correction(
-            s,
-            position_control=velocity is None or acceleration is not None,
-        )
+        # EGO may already have sampled and limited the bias against the survey band.
+        # Never advance the filter a second time, including for a locked-out zero.
+        if height_correction_mps is None:
+            height_correction_mps = self._height_velocity_correction(
+                s, position_control=velocity is None or acceleration is not None
+            )
+        m.velocity.z += height_correction_mps
         horizontal = self._horizontal_compensation.update(
             dict(s, height_reference=self.height_reference_status(s)) if s is not None else {},
             time.monotonic(),
@@ -1071,6 +1080,7 @@ class NativeControl:
             self._landing_hold = None
             self._last_controller_hold = None
             self._flight_height_offset = None
+            self._height_correction_suspended = False
             self._hold = dict(
                 x=s0['position'][0], y=s0['position'][1], z=s0['position'][2], yaw=s0['heading']
             )

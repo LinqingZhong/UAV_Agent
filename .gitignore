@@ -21,6 +21,7 @@ desktop.ini
 # ---- 运行产出：scripts/env.sh 的 RESULTS 目录，以及 run5.py / run_car.py 写出的日志、图、视频 ----
 results/
 outputs/
+/recordings/
 *.log
 *.jsonl
 maps/

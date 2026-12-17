@@ -308,6 +308,9 @@ class ExplorationMap:
         except ValueError as exc:
             raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
         current = frame.to_local(point3(state['position'], 'position'))
+        departure = None
+        if continuous and self.mission.map_limited and free_space:
+            departure = self.frontier.confirmed_departure(local_map, state, state['position'])
         now = time.monotonic()
         if not self.mission.contains(current):
             raise SkillError('robot position is outside the instruction volume')
@@ -367,7 +370,10 @@ class ExplorationMap:
                         reason = 'visited' if grid in self.visited else 'eligible'
                         if free_space:
                             detail = free_space.corridor_issue(
-                                world_origin, frame.to_world(endpoint), clearance_m=self.mission.clearance_m
+                                world_origin,
+                                frame.to_world(endpoint),
+                                clearance_m=self.mission.clearance_m,
+                                departure_cell=departure if origin == current else None,
                             )
                             if detail is not None:
                                 reason = 'unconfirmed'

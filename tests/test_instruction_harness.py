@@ -1827,6 +1827,51 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             'incomplete LiDAR free-space coverage', partial.corridor_issue(start, goal, clearance_m=0.50)
         )
 
+    def test_survey_departure_requires_same_verified_voxel_and_live_corridor(self):
+        start, target = (0.08, 0.1, 0.79), (0.88, 0.1, 0.79)
+        state = dict(
+            backend='ego_planner',
+            planner_ready=True,
+            mode='OFFBOARD',
+            airborne=True,
+            localisation_ok=True,
+            localization_session='s',
+            odom_frame='world',
+            odom_epoch=1,
+            odom_stamp_s=3.0,
+        )
+        local = dict(
+            status='ready',
+            free_status='ready',
+            position=start,
+            epoch='s:1',
+            frame_id='world',
+            free_voxel_m=0.2,
+            free_stamp_s=3.1,
+            occupied=[],
+        )
+        points = [(0.1, 0.1, 0.9)] + [
+            (x, y, 0.7) for x in (0.1, 0.3, 0.5, 0.7, 0.9) for y in (-0.1, 0.1, 0.3) if (x, y) != (0.1, 0.1)
+        ]
+        frontier = FrontierMap()
+        self.assertIsNone(frontier.confirmed_departure(local, state, start))
+        frontier.integrate(FreeSpace(dict(local, free=[(0.1, 0.1, 0.7)])), 0.79, ('world', 1, 's:1'))
+        cell = frontier.confirmed_departure(local, state, start)
+        self.assertEqual(cell, (0, 0, 3))
+        self.assertIsNone(frontier.confirmed_departure(dict(local, epoch='s:2'), state, start))
+        self.assertIsNone(frontier.confirmed_departure(dict(local, free_stamp_s=1), state, start))
+        self.assertIsNone(frontier.confirmed_departure(dict(local, position=target), state, start))
+        free = FreeSpace(dict(local, free=points))
+        self.assertFalse(free.supports_leg(start, target))
+        self.assertIsNone(free.corridor_issue(start, target, clearance_m=0.32, departure_cell=cell))
+        for missing in ((0.1, 0.1, 0.9), (0.1, -0.1, 0.7), (0.3, 0.1, 0.7), (0.9, 0.1, 0.7)):
+            gap = FreeSpace(dict(local, free=[p for p in points if p != missing]))
+            self.assertIsNotNone(gap.corridor_issue(start, target, clearance_m=0.32, departure_cell=cell))
+        obstacle = FreeSpace(dict(local, free=points, occupied=[(0.2, 0.1, 0.79)]))
+        self.assertIn(
+            'known obstacle', obstacle.corridor_issue(start, target, clearance_m=0.32, departure_cell=cell)
+        )
+
     def test_search_prefers_long_frontiers_with_similar_view_coverage(self):
         spec = InstructionMission.parse(
             {'instruction': 'Find a water bottle', 'exploration': {'max_leg_m': 3.0}}

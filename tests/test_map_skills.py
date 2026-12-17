@@ -19,9 +19,16 @@ from uav_agent.exploration import ExplorationMap
 from uav_agent.instruction_agent import InstructionAgent
 from uav_agent.map_skills import MapSkillError, MapSkills
 from uav_agent.memory import MissionMemory
-from uav_agent.mission import Assignment, InstructionMission, MissionFrame, PlanInbox
+from uav_agent.mission import Assignment, InstructionMission, MissionFrame, PlanInbox, Waypoint
 from uav_agent.models import InternVL, object_name
-from uav_agent.robot import RobotProfile, RobotSkills, RobotUnavailable, SdkRobot, SkillError
+from uav_agent.robot import (
+    RobotProfile,
+    RobotSkills,
+    RobotUnavailable,
+    SdkRobot,
+    SkillError,
+    SurveyPlanRejected,
+)
 from uav_agent.simulation import DOORWAY, FixtureModel, Obstacle, RoomRobot, RoomScene
 from uav_agent.web_mission import WebProfile, prepare
 
@@ -804,6 +811,175 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(returned['cause'], reason, returned)
                     self.assertNotEqual(robot.position, robot.home)
+
+    async def airborne_survey(self):
+        agent, robot = self.mapping_agent({'map_name': 'recovery', 'bounds': 0})
+        await prepare(agent)
+        agent.skills.profile = replace(agent.skills.profile, allowed_backends=frozenset({'ego_planner'}))
+        agent.deadline = float('inf')
+        robot.position = (1.3, 0.0, 0.95)
+        robot.armed = robot.airborne = agent.skills.flight_owned = True
+        state = robot.state
+
+        async def ego_state():
+            return {**await state(), 'mode': 'OFFBOARD', 'backend': 'ego_planner', 'battery_fraction': 0.35}
+
+        robot.state = ego_state
+        agent.last_state = await robot.state()
+        agent._return_route = [(x, 0.0, 0.95) for x in (0.0, 0.65, 1.3)]
+        return agent, robot
+
+    async def test_survey_gap_only_retreats_on_latest_verified_leg_with_live_clearance(self):
+        agent, robot = await self.airborne_survey()
+        skills = agent.skills
+        previous, current = agent._return_route[-2:]
+        cell = agent.exploration.cell(current)
+        detail = dict(
+            cell=agent.exploration.cell(previous), detail='incomplete LiDAR free-space coverage 0.10 m'
+        )
+        data = await robot.local_map()
+        data.update(epoch=f'{robot.session}:1', free=[(1.3, 0.1, 0.9)], stamp_s=time.time(), position=current)
+        frontier = agent.exploration.frontier
+        frontier._key = ('world', 1, data['epoch'], 0.2, 4)
+        frontier.free = {(x, y) for x in range(3, 7) for y in (-1, 0)}
+        robot.local_map = AsyncMock(return_value=data)
+
+        async def retreat():
+            return await agent._retreat_for_survey_scan(
+                agent.inbox.current, cell, {'candidates': [detail]}, {}
+            )
+
+        valid = previous, current, time.monotonic()
+        for last in (
+            (previous, current, time.monotonic() - 13),
+            (previous, (1.0, 0, 0.95), time.monotonic()),
+        ):
+            skills._flown_corridors = [valid, last]
+            self.assertFalse(await retreat())
+        skills._flown_corridors = [valid]
+        frontier.free.remove((4, -1))
+        self.assertFalse(await retreat())
+        frontier.free.add((4, -1))
+        for change in (
+            dict(occupied=[(1.0, 0.36, 0.95)]),
+            dict(free_stamp_s=time.time() - 1),
+            dict(epoch='wrong:1'),
+            dict(stamp_s=time.time() - 2),
+        ):
+            robot.local_map.return_value = {**data, **change}
+            self.assertFalse(await retreat())
+        self.assertEqual(robot.routes, [])
+        robot.local_map.return_value = dict(data, free_stamp_s=time.time(), stamp_s=time.time())
+        self.assertTrue(await retreat())
+        self.assertEqual(robot.position, previous)
+        self.assertEqual(agent._return_route[-1], previous)
+        self.assertGreater(agent.exploration.retry_after[cell], time.monotonic())
+
+    async def test_rejected_initial_survey_plan_splits_only_once_and_rechecks_both_legs(self):
+        agent, robot = await self.airborne_survey()
+        goal = robot.goal
+        target = Waypoint('home_rejoin_38', agent._return_route[-2])
+
+        async def reject(position, yaw):
+            robot.navigation = dict(
+                id='rejected', state='failed', failure_reason='survey_height_plan_rejected'
+            )
+            return robot.navigation.copy()
+
+        async def dispatch(position, yaw):
+            if not robot.routes and position == target.offset:
+                return await reject(position, yaw)
+            return await goal(position, yaw)
+
+        robot.goal = dispatch
+        with patch.object(agent.skills, 'preview', wraps=agent.skills.preview) as preview:
+            await agent._navigate_return_leg(agent.inbox.current, target)
+        self.assertEqual(
+            [call.args[0].id for call in preview.await_args_list],
+            ['home_rejoin_38', 'home_rejoin_38', 'home_midpoint', 'home_rejoin_38'],
+        )
+        self.assertEqual(robot.position, target.offset)
+        self.assertEqual(len(robot.routes), 2)
+        self.assertTrue(all(route['direct_m'] < 0.34 for route in robot.routes))
+        self.assertEqual(agent._return_route, [(0.0, 0.0, 0.95), target.offset])
+        robot.goal = AsyncMock(side_effect=reject)
+        with self.assertRaises(SurveyPlanRejected):
+            await agent._navigate_return_leg(agent.inbox.current, Waypoint('home', agent._return_route[0]))
+        self.assertEqual(robot.goal.await_count, 1)
+
+    async def test_global_return_rechecks_home_visibility_after_backtracking(self):
+        agent, robot = await self.airborne_survey()
+        agent._return_route = [(x, 0.0, 0.95) for x in (0.0, 0.32, 0.65, 1.3)]
+        await agent._follow_return_route(agent.inbox.current)
+        self.assertEqual([route['target'][0] for route in robot.routes], [0.65, 0.0])
+
+    async def test_height_retry_does_not_fly_second_half_through_a_new_obstacle(self):
+        agent, robot = await self.airborne_survey()
+        goal, read = robot.goal, robot.local_map
+
+        async def dispatch(position, yaw):
+            if not robot.routes and position == (0.65, 0.0, 0.95):
+                robot.navigation = dict(
+                    id='rejected', state='failed', failure_reason='survey_height_plan_rejected'
+                )
+                return robot.navigation.copy()
+            return await goal(position, yaw)
+
+        async def live_map():
+            data = await read()
+            if robot.routes:
+                data['occupied'].append((0.65, 0.0, 0.95))
+            return data
+
+        robot.goal, robot.local_map = dispatch, live_map
+        with self.assertRaisesRegex(SkillError, 'lost its verified corridor'):
+            await agent._follow_return_route(agent.inbox.current)
+        self.assertEqual(len(robot.routes), 1)
+        self.assertAlmostEqual(robot.position[0], 0.975)
+
+    async def test_still_blocked_after_retreat_exits_without_shuttling(self):
+        agent, robot = await self.airborne_survey()
+        sdk = Mock(spec=SdkRobot)
+        sdk.supports_transit.return_value = True
+        sdk.state = robot.state
+        agent.skills.robot = sdk
+        agent.skills.maps.capture = Mock(stop_reason=None)
+        agent.skills.wait_until_settled = AsyncMock(return_value={})
+        agent.exploration.visited.update(agent.exploration.cell(p) for p in agent._return_route)
+        agent.exploration.frontier.free.add((0, 0))
+        agent.exploration.frontier_groups = 1
+        scans = []
+
+        async def read():
+            scans.append(robot.position)
+            return dict(await robot.local_map(), free_stamp_s=time.time(), epoch=f'{robot.session}:1')
+
+        async def reverse(plan, waypoint, *, recent_reverse):
+            self.assertTrue(recent_reverse)
+            robot.position = waypoint.offset
+            agent._return_route.pop()
+            agent.last_state = await robot.state()
+
+        def blocked(*args, blocked_details, **kwargs):
+            blocked_details['candidates'] = [
+                dict(
+                    cell=agent.exploration.cell(agent._return_route[-2]),
+                    detail='incomplete LiDAR free-space coverage 0.10 m',
+                )
+            ]
+            return []
+
+        sdk.local_map = read
+        with (
+            patch.object(agent.exploration, 'candidates', side_effect=blocked),
+            patch.object(agent, '_navigate_waypoint', side_effect=reverse) as navigate,
+        ):
+            result = await asyncio.wait_for(agent._explore_continuously(agent.inbox.current), 5)
+        navigate.assert_awaited_once()
+        self.assertEqual(result['reason'], 'frontiers_blocked')
+        self.assertFalse(result['coverage_complete'])
+        self.assertEqual(scans.count((1.3, 0.0, 0.95)), 4)
+        self.assertEqual(scans.count((0.65, 0.0, 0.95)), 4)
 
     async def test_global_ego_return_checks_the_shorter_corridor_before_backtracking(self):
         for corridor_lost_after in (None, 0, 1):

@@ -23,6 +23,7 @@ class FreeSpace:
         if not 0.04 <= self.voxel <= 0.25:
             raise ValueError('free-space voxel size must be between 0.04 and 0.25 m')
         self.cells = {self._cell(point3(point, 'free voxel')) for point in free}
+        self._live_cells = self.cells
         self.occupied = np.asarray(
             [point3(point, 'occupied voxel') for point in local_map.get('occupied', [])], dtype=float
         ).reshape(-1, 3)
@@ -34,7 +35,7 @@ class FreeSpace:
         return self._cell(point) in self.cells
 
     def include_recent(self, other: FreeSpace) -> None:
-        self.cells.update(other.cells)
+        self.cells = self.cells | other.cells
         self.occupied = np.concatenate((self.occupied, other.occupied))
 
     @classmethod
@@ -77,7 +78,31 @@ class FreeSpace:
     def supports_leg(self, start: tuple, end: tuple, *, clearance_m: float = 0.32) -> bool:
         return self.corridor_issue(start, end, clearance_m=clearance_m) is None
 
-    def corridor_issue(self, start: tuple, end: tuple, *, clearance_m: float) -> str | None:
+    @staticmethod
+    def _corridor_offsets(direction):
+        horizontal = math.hypot(direction[0], direction[1])
+        if horizontal > 1e-6:
+            side = np.array((-direction[1], direction[0], 0)) * (0.18 / horizontal)
+            return np.zeros(3), side, -side
+        return np.array(((0, 0, 0), (0.18, 0, 0), (-0.18, 0, 0), (0, 0.18, 0), (0, -0.18, 0)))
+
+    def recorded_slice_covers_leg(self, start, end, layer, free_xy) -> bool:
+        """Additional veto for a recent reversal. Never add old cells to live evidence."""
+        a = np.asarray(start)
+        direction = np.asarray(end) - a
+        offsets = self._corridor_offsets(direction)
+        samples = max(1, math.ceil(math.dist(start, end) / (self.voxel / 2)))
+        for index in range(samples + 1):
+            center = a + direction * (index / samples)
+            for offset in offsets:
+                x, y, z = self._cell(center + offset)
+                if z != layer or (x, y) not in free_xy:
+                    return False
+        return True
+
+    def corridor_issue(
+        self, start: tuple, end: tuple, *, clearance_m: float, departure_cell: tuple | None = None
+    ) -> str | None:
         """Explain the first clearance or scan-coverage failure on a straight leg."""
         separation = math.dist(start, end)
         if separation <= 0.05:
@@ -90,15 +115,29 @@ class FreeSpace:
             nearest = float(np.linalg.norm(delta - progress[:, None] * direction, axis=1).min())
             if nearest < clearance_m:
                 return f'known obstacle {nearest:.2f} m from corridor is inside the {clearance_m:.2f} m clearance'
-        horizontal = math.hypot(direction[0], direction[1])
-        if horizontal > 1e-6:
-            side = np.array((-direction[1], direction[0], 0)) * (0.18 / horizontal)
-            offsets = (np.zeros(3), side, -side)
-        else:
-            offsets = np.array(((0, 0, 0), (0.18, 0, 0), (-0.18, 0, 0), (0, 0.18, 0), (0, -0.18, 0)))
+        offsets = self._corridor_offsets(direction)
         samples = max(1, math.ceil(separation / (self.voxel / 2)))
+        evidence = self.cells
         for index in range(1, samples + 1):
             center = a + direction * (index / samples)
-            if not all(self.contains(center + offset) for offset in offsets):
-                return f'incomplete LiDAR free-space coverage {separation * index / samples:.2f} m along the corridor'
+            if all(self._cell(center + offset) in evidence for offset in offsets):
+                continue
+            # The elevated LiDAR can miss the voxel occupied by the airframe.
+            # Only the first centre sample can use confirmed departure evidence.
+            # Both flanks, the next centre, and the full obstacle check stay live.
+            if (
+                index == 1
+                and departure_cell is not None
+                and samples > 1
+                and separation / samples <= 0.100001
+                and abs(direction[2]) <= 0.05
+                and math.hypot(direction[0], direction[1]) >= 0.25
+                and clearance_m >= 0.32
+                and self._cell(a) == self._cell(center) == departure_cell
+                and (*departure_cell[:2], departure_cell[2] + 1) in self._live_cells
+                and all(self._cell(center + offset) in self._live_cells for offset in offsets[1:])
+            ):
+                evidence = self._live_cells
+                continue
+            return f'incomplete LiDAR free-space coverage {separation * index / samples:.2f} m along the corridor'
         return None

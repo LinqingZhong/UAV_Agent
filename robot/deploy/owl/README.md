@@ -56,6 +56,25 @@ OwlRobot ──► NativeControl ──► /mavros/set_mode(OFFBOARD) ──► 
 
 单位：米、弧度。偏航右手系（z 向上），正 = 逆时针（左转）。
 
+### OWL-01 室内高度融合（PX4 1.15.3，待地面验证）
+
+第 613 架次使用下视测距作高度基准并持续融合测距。针对平整室内场地和持续有效的 FAST-LIO 高度输入，
+[高度参数文件](owl01-vision-height.params) 将 `EKF2_HGT_REF` 从 2 切至 3，将 `EKF2_RNG_CTRL` 从 2 切至 0。
+这样下视测距不再参与 EKF 高度融合。保留气压辅助、地形估计配置和外部位置输入，不开启外部速度融合。
+这是整架飞机的参数，影响起飞、悬停和自动降落。SDK 部署和启动均不会自动导入。
+
+1. 先排除撞击损伤。拆桨、地面锁桨、停止任务后备份本机完整参数。核对机型和固件，确认系统 ID 和组件 ID 均为 1，
+   且 `EKF2_EV_CTRL=11`、`EKF2_BARO_CTRL=1`、`MPC_Z_P=1.0`。确认外部高度有连续时间戳、
+   方向和尺度正确，且估计器实际在融合外部高度。任一项不符时不套用本文件。
+2. 在地面站检查仅有上述两个参数发生变化，维护状态下导入并重启飞控。重新读取参数，确认
+   `estimator_status_flags` 中 `cs_ev_hgt=1`、`cs_rng_hgt=0`、`cs_baro_hgt=1`，本地高度有效。
+   机身固定时改变下视测距目标，核对测距读数变化而融合高度无同步跳变。拆桨抬升时核对两路高度增量与方向。
+   地面验证不能替代闭环飞行验收。若验证失败，停止使用并恢复本机备份，重启复核。
+3. [第 613 架次回退文件](owl01-height-flight613.params) 仅在备份中两项均为 2 时适用。回退会重新启用测距融合。
+
+参数含义见 [PX4 1.15 参数表](https://docs.px4.io/v1.15/en/advanced_config/parameter_reference#EKF2_HGT_REF)
+和 [EKF 测距融合说明](https://docs.px4.io/v1.15/en/advanced_config/tuning_the_ecl_ekf#range-height-fusion)。
+
 ### 可选的 FAST-LIO 外部速度输入
 
 **试验补丁，尚未通过实机悬停稳定性验收。** 2026-12-10 的锁桨抬升验证了垂直速度方向和幅度，

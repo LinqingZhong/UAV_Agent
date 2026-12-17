@@ -33,7 +33,7 @@ button:disabled { cursor: default; }
 .brand-mark { width: 32px; height: 32px; padding: 7px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 3px; border: 1px solid #cab279; border-radius: 8px; background: #f3d88f; }
 .brand-mark i { border-radius: 2px; background: #785017; }
 .brand-mark i:nth-child(2), .brand-mark i:nth-child(3) { opacity: .45; }
-.summary { gap: 17px; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
+.summary { gap: 17px; flex-wrap: wrap; justify-content: flex-end; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
 .summary b { color: var(--text); }
 .pill { display: inline-block; padding: 4px 8px; border-radius: 6px; background: #efe5cd; color: #66522a; font-size: .77rem; white-space: nowrap; }
 .status-dot, .device-dot { width: 8px; height: 8px; display: inline-block; border-radius: 50%; background: var(--device-color); flex: 0 0 auto; }
@@ -57,6 +57,12 @@ button:disabled { cursor: default; }
 .toggle[aria-checked="true"] i { background: #d8ad55; border-color: #aa7d2d; }
 .toggle[aria-checked="true"] i::after { transform: translateX(14px); background: #fffcf3; }
 .toggle:disabled { opacity: .43; }
+.recording { display: flex; align-items: center; gap: 8px; }
+.recording select { margin: 0; max-width: 135px; font-size: inherit; }
+.recording .toggle { border: 0; white-space: nowrap; color: var(--text); font-weight: 600; }
+.recording .toggle[aria-checked="true"] { color: #a03429; }
+.recording .toggle[aria-checked="true"] i { background: #ba4035; border-color: #9d3329; }
+#record-notice { top: 76px; bottom: auto; overflow-wrap: anywhere; }
 .device-vision { container-type: inline-size; margin: 0 0 12px; }
 .vision-options {
   display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px;
@@ -174,7 +180,7 @@ select { margin-left: 3px; max-width: 104px; }
   .layout { display: block; padding-top: 12px; }
   .layout > * + * { margin-top: 17px; }
   .device-list { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
-  .topbar-inner { padding-inline: 13px; }
+  .topbar-inner { padding-inline: 13px; flex-wrap: wrap; gap: 5px 12px; }
   .summary { gap: 7px; font-size: .75rem; }
   .panel-header { flex-wrap: wrap; }
   .individual-body { grid-template-columns: 1fr; }

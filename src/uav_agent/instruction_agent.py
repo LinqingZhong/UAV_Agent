@@ -30,7 +30,16 @@ from .mission import Assignment, InstructionMission, PlanInbox, Waypoint, parse_
 from .models import Detection
 from .open_vocabulary import OpenVocabularyDetector
 from .photo_range import PhotoRange, estimate_photo_range, horizontal_angle, photo_approach_distance
-from .robot import Observation, RobotSkills, RobotUnavailable, SdkRobot, SkillError, UnconfirmedCorridor
+from .robot import (
+    Observation,
+    RobotSkills,
+    RobotUnavailable,
+    SdkRobot,
+    SkillError,
+    SurveyNotSettled,
+    SurveyPlanRejected,
+    UnconfirmedCorridor,
+)
 
 # Match the precise EGO waypoint radius when carrying a target into the next leg.
 PRECISE_ARRIVAL_M = 0.06
@@ -89,6 +98,7 @@ class InstructionAgent(EdgeAgent):
         self._search_height: float | None = None
         self._initial_search_scan_done = False
         self._return_route: list[tuple[float, float, float]] = []
+        self._return_height_retry_used = False
         self._view_frames: dict[tuple, dict] = {}
         self._photo_references: dict[int, dict] = {}
         self._range_references: dict[int, list[dict]] = {}
@@ -1369,6 +1379,42 @@ class InstructionAgent(EdgeAgent):
             # Evidence collection must never prevent return or landing.
             return dict(status='unavailable', complete=False, error=str(exc)[:200])
 
+    async def _retreat_for_survey_scan(self, plan, cell, details, diagnostic) -> bool:
+        """Leave a scan gap by reversing one verified leg, never by opening an unknown route."""
+        if (
+            not self.skills.limit_global_survey_height
+            or len(self._return_route) < 2
+            or self.exploration.observed_neighbors.get(cell)
+        ):
+            return False
+        previous = self._return_route[-2]
+        target = self.exploration.cell(previous)
+        if target == cell or not any(
+            tuple(check['cell']) == target
+            and check.get('detail', '').startswith('incomplete LiDAR free-space coverage')
+            for check in details.get('candidates', ())
+        ):
+            return False
+        waypoint = Waypoint(
+            'survey_retreat', previous, self.skills.frame.local_yaw_deg(self.last_state['heading'])
+        )
+        self.active = waypoint.id
+        self.skills.survey_frontier = self.exploration.frontier
+        try:
+            await self._navigate_waypoint(plan, waypoint, recent_reverse=True)
+        except UnconfirmedCorridor as exc:
+            self.record('survey_retreat_unavailable', plan.revision, error=str(exc))
+            return False
+        finally:
+            self.skills.survey_frontier = None
+        # Do not immediately send the vehicle back into the same blind spot.
+        self.exploration.retry_after[cell] = time.monotonic() + 12.0
+        self._continuous_actions += 1
+        self.record(
+            'survey_retreat_completed', plan.revision, leg=(cell, target), diagnostic_snapshot=diagnostic
+        )
+        return True
+
     async def _explore_continuously(self, plan: Assignment) -> dict:
         frame = self.skills.frame
         height = None
@@ -1387,6 +1433,9 @@ class InstructionAgent(EdgeAgent):
         )
         endpoint_margin_m = 0.20 if transit and not self.mission.map_limited else 0.0
         settled_for_finish = False
+        settle_retry = False
+        before_settle_stamp = None
+        last_retreat_views = -1
         self._frontier_passed_cells.clear()
         corridor_rechecks = Counter()
         pending_rechecks = {}
@@ -1451,6 +1500,17 @@ class InstructionAgent(EdgeAgent):
                     self.record('view_checked', plan.revision, waypoint=f'frontier_view_{cell[0]}_{cell[1]}')
                 free_stamp = local_map.get('free_stamp_s')
                 valid_stamp = isinstance(free_stamp, (int, float)) and math.isfinite(free_stamp)
+                if before_settle_stamp is not None:
+                    if not valid_stamp or free_stamp <= before_settle_stamp:
+                        duplicate_scans += 1
+                        if duplicate_scans >= 3:
+                            raise RobotUnavailable(
+                                'no fresh LiDAR scan after survey hold', reason='exploration_map_unavailable'
+                            )
+                        await self._current(asyncio.sleep(0.2), plan)
+                        continue
+                    before_settle_stamp = None
+                    duplicate_scans = 0
                 for retry_leg, previous_stamp in list(pending_rechecks.items()):
                     if valid_stamp and free_stamp > previous_stamp:
                         del pending_rechecks[retry_leg]
@@ -1486,12 +1546,32 @@ class InstructionAgent(EdgeAgent):
                 ]
                 if trace is not None:
                     self.view_traces.append(trace)
+                if self.map_area_call and transit and not settled_for_finish and (not views or settle_retry):
+                    # Re-enter the main loop between attempts to recheck the battery,
+                    # deadline, localisation and scan. Do not fly a newly visible leg
+                    # while the previous hold still needs confirmation.
+                    try:
+                        motion = await self._current(self.skills.wait_until_settled(survey=True), plan)
+                    except SurveyNotSettled as exc:
+                        motion = exc.diagnostics
+                        self.record('survey_settle_timeout', plan.revision, retry=not settle_retry, **motion)
+                        if settle_retry:
+                            reason, error = 'survey_settle_timeout', str(exc)
+                            break
+                        settle_retry = True
+                    else:
+                        self.record('survey_settled', plan.revision, retried=settle_retry, **(motion or {}))
+                        settle_retry = False
+                        settled_for_finish = True
+                    # LiDAR and odometry share the aircraft clock. Ignore scans
+                    # captured during the hold, even if they arrived afterwards.
+                    before_settle_stamp = max(
+                        free_stamp if valid_stamp else -math.inf,
+                        (motion or {}).get('odom_stamp_s', -math.inf),
+                    )
+                    continue
                 if not views:
                     if self.map_area_call:
-                        if transit and not settled_for_finish:
-                            await self._current(self.skills.wait_until_settled(), plan)
-                            settled_for_finish = True
-                            continue
                         stamp = local_map.get('free_stamp_s')
                         if stamp is not None and last_empty_stamp is not None and stamp <= last_empty_stamp:
                             duplicate_scans += 1
@@ -1527,6 +1607,18 @@ class InstructionAgent(EdgeAgent):
                                 attempts=sorted(corridor_rechecks.items()),
                             ),
                         )
+                        if (
+                            settled_for_finish
+                            and valid_stamp
+                            and len(self.exploration.visited) > last_retreat_views
+                            and await self._retreat_for_survey_scan(plan, cell, blocked_details, diagnostic)
+                        ):
+                            last_retreat_views = len(self.exploration.visited)
+                            empty_scans = duplicate_scans = 0
+                            last_empty_stamp = None
+                            settled_for_finish = False
+                            before_settle_stamp = self.last_state.get('odom_stamp_s', free_stamp)
+                            continue
                         self.record(
                             'frontier_waypoints_blocked',
                             plan.revision,
@@ -1545,6 +1637,8 @@ class InstructionAgent(EdgeAgent):
                 self._continuous_actions += 1
                 leg = cell, view.cell
                 self.exploration.attempted_frontier_legs.add(leg)
+                if self.map_area_call and self.mission.map_limited:
+                    self.skills.survey_frontier = self.exploration.frontier
                 try:
                     if transit:
                         await self._navigate_waypoint(
@@ -1581,6 +1675,8 @@ class InstructionAgent(EdgeAgent):
                     detail = str(exc)[:240]
                     self.exploration.failed_frontier_legs[leg] = detail
                     self.record('skill_failed', plan.revision, waypoint=self.active, error=detail)
+                finally:
+                    self.skills.survey_frontier = None
             except (OSError, RuntimeError) as exc:
                 if height is None and self.map_area_call is None:
                     raise
@@ -2552,14 +2648,73 @@ class InstructionAgent(EdgeAgent):
             self._remember_return_waypoint(self.skills.frame.to_local(self.skills.navigation_position(state)))
         return recorded
 
+    async def _navigate_return_leg(self, plan: Assignment, waypoint: Waypoint, *, returning=False) -> None:
+        try:
+            await self._navigate_waypoint(plan, waypoint, returning=returning)
+        except SurveyPlanRejected as exc:
+            if not self.skills.limit_global_survey_height or self._return_height_retry_used:
+                raise
+            await self._current(self.skills.wait_until_settled(survey=True), plan)
+            held = await self._current(self.skills.check_hold(), plan)
+            start = self.skills.frame.to_local(self.skills.navigation_position(held))
+            distance = math.dist(start, waypoint.offset)
+            if (
+                held.get('mode') != 'OFFBOARD'
+                or held.get('backend') != 'ego_planner'
+                or (held.get('navigation') or {}).get('state') != 'failed'
+                or (held.get('navigation') or {}).get('id') != exc.navigation['id']
+                or self.skills.motion_battery(held) <= self.skills.profile.return_battery_threshold + 1e-7
+                or not 0.5 <= distance <= self.mission.max_leg_m
+            ):
+                raise
+            self._return_height_retry_used = True
+            midpoint = Waypoint(
+                'home_midpoint', tuple((a + b) / 2 for a, b in zip(start, waypoint.offset)), waypoint.yaw_deg
+            )
+            self.record(
+                'return_height_replan',
+                plan.revision,
+                waypoint=waypoint.id,
+                goal_id=exc.navigation['id'],
+                rejected_height=exc.navigation.get('rejected_height'),
+                midpoint=midpoint.as_mission_goal(),
+            )
+            # The shorter route needs positive evidence for the entire corridor and
+            # a fresh preview before each dispatch. Never retry a control violation.
+            try:
+                await self._current(self.skills.preview(waypoint), plan)
+                self.active = midpoint.id
+                await self._navigate_waypoint(plan, midpoint)
+                self.active = waypoint.id
+                await self._navigate_waypoint(plan, waypoint)
+            except UnconfirmedCorridor as gap:
+                raise SkillError(f'return height replan lost its verified corridor: {gap}') from gap
+
     async def _follow_return_route(self, plan: Assignment, stop_index: int = 0) -> None:
         partial_legs = 0
         recovery_rechecked = False
+        initial_length = len(self._return_route)
+        shortcut_distance = 2 * self.mission.max_leg_m
         while len(self._return_route) > stop_index + 1:
+            if (
+                self.skills.limit_global_survey_height
+                and stop_index == 0
+                and 2 < len(self._return_route) < initial_length
+                and not partial_legs
+                and not recovery_rechecked
+            ):
+                # The full home corridor may only fit in the local scan after backtracking.
+                home = Waypoint('home', self._return_route[0], 0.0)
+                position = self.skills.frame.to_local(self.skills.navigation_position(self.last_state))
+                distance = math.dist(position, home.offset)
+                if distance <= shortcut_distance:
+                    shortcut_distance = distance - self.mission.spacing_m
+                    if await self._return_by_live_corridor(plan, home):
+                        return
             waypoint = Waypoint(f'home_leg_{len(self._return_route) - 1}', self._return_route[-2], 0.0)
             self.active = waypoint.id
             try:
-                await self._navigate_waypoint(plan, waypoint)
+                await self._navigate_return_leg(plan, waypoint)
                 partial_legs = 0
                 recovery_rechecked = False
             except UnconfirmedCorridor:
@@ -2575,13 +2730,13 @@ class InstructionAgent(EdgeAgent):
                 if not recovery:
                     await self._current(self.skills.hold(), plan)
                     self.record('return_replan', plan.revision, waypoint=waypoint.id)
-                    await self._navigate_waypoint(plan, waypoint, returning=True)
+                    await self._navigate_return_leg(plan, waypoint, returning=True)
                     partial_legs = 0
                     recovery_rechecked = False
                     continue
                 if len(recovery) > 1:
                     try:
-                        await self._navigate_waypoint(plan, waypoint, returning=True)
+                        await self._navigate_return_leg(plan, waypoint, returning=True)
                     except UnconfirmedCorridor:
                         pass
                     else:
@@ -2600,7 +2755,7 @@ class InstructionAgent(EdgeAgent):
                         await super()._navigate_waypoint(plan, segment)
                     if rejoins:
                         self.active = recovery[-1].id
-                        await self._navigate_waypoint(plan, recovery[-1])
+                        await self._navigate_return_leg(plan, recovery[-1])
                         partial_legs = 0
                     else:
                         partial_legs += 1
@@ -2613,7 +2768,7 @@ class InstructionAgent(EdgeAgent):
                         continue
                     self.record('return_replan', plan.revision, waypoint=waypoint.id)
                     self.active = waypoint.id
-                    await self._navigate_waypoint(plan, waypoint, returning=True)
+                    await self._navigate_return_leg(plan, waypoint, returning=True)
                     partial_legs = 0
                     recovery_rechecked = False
 
@@ -2636,7 +2791,7 @@ class InstructionAgent(EdgeAgent):
                     waypoint = Waypoint(f'home_direct_{leg}', offset, home.yaw_deg)
                 self.active = waypoint.id
                 # Recheck each leg against the latest map before the SDK plans it.
-                await self._navigate_waypoint(plan, waypoint)
+                await self._navigate_return_leg(plan, waypoint)
         except RobotUnavailable:
             raise
         except SkillError as exc:
