@@ -227,7 +227,11 @@ class Go2InstructionAgent(InstructionAgent):
                 self._alternate_hint = evidence
 
         self._prediction = None
-        pending = asyncio.create_task(preplan(self, plan)) if self.continuous_search else None
+        # A prefetched first vote may exit immediately. Do not race the
+        # real map read with speculative work on the same observation.
+        pending = (
+            asyncio.create_task(preplan(self, plan)) if self.continuous_search and not prechecked else None
+        )
         try:
             matched = await self._inspect(
                 plan,
@@ -290,7 +294,16 @@ class Go2InstructionAgent(InstructionAgent):
                     attempt=search.shifts,
                 )
         try:
+            started = time.monotonic()
             views = super()._candidate_views(plan, frame, local_map, trace, bearing, retreat)
+            if self.continuous_search:
+                self.record(
+                    'view_ranking',
+                    plan.revision,
+                    elapsed_ms=round(1000 * (time.monotonic() - started), 1),
+                    options=len(views),
+                    preplanned=bool(prediction),
+                )
             if prediction and views and not hint and bearing is None and not retreat:
                 view, state, epoch, created = prediction
                 if (

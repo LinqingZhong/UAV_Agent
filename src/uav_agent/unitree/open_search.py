@@ -138,10 +138,20 @@ class OpenSearchMap(Go2ExplorationMap):
         start = cov.moves == 0 and len(self.trail) <= 1
         weights = cov.sector_weights(self.seen, step)
 
+        # Candidates for one endpoint are consecutive. Reuse only that
+        # endpoint's visibility, never a map or score from a prior search.
+        last_origin = visibility = None
+
         def benefit(end, yaw, intermediate=None):
-            fresh = self._camera_footprint(end, yaw, obstacles) - self.seen
+            nonlocal last_origin, visibility
+            if last_origin != tuple(end):
+                last_origin = tuple(end)
+                visibility = cov.visibility(end, obstacles, step)
+            fov = self.camera_horizontal_fov_deg
+            fresh = cov.sector_cells(visibility, yaw, fov, include_hidden=False)[0]
             if intermediate is not None:
-                fresh |= self._camera_footprint(end, intermediate, obstacles) - self.seen
+                fresh.update(cov.sector_cells(visibility, intermediate, fov, include_hidden=False)[0])
+            fresh.difference_update(self.seen)
             score = sum(weights.get(cell, 0.2) for cell in fresh)
             return len(fresh), (score + 1.5 * len(fresh & cov.hidden)) * step**2
 
@@ -241,9 +251,12 @@ class OpenSearchMap(Go2ExplorationMap):
                         wp, distance, None, g, new_visible_cells=gain, priority=score
                     )
         if self._flow and (choices or options):
-            # Let the preplan break close ties only when the latest map agrees.
+            # Only break near ties within the fresh, clearance-checked shortlist.
             ranked = sorted([*choices.values(), *options], key=lambda v: -v.priority)
-            return [v for v in ranked if v.priority >= ranked[0].priority - 0.15], 'go2_motion_priority'
+            shortlist = [v for v in ranked if v.priority >= ranked[0].priority - 0.15]
+            return [
+                min(shortlist, key=lambda v: handoff_cost(v, current, self._heading))
+            ], 'go2_motion_priority'
         if choices:
             ranked = sorted(choices.values(), key=lambda v: -v.priority)
             # The VLM may break close ties, but cannot override coverage with a low-value leg.
@@ -290,6 +303,17 @@ class OpenSearchMap(Go2ExplorationMap):
         # when a comparable candidate exists. Keep the hard leg limit unchanged.
         shorter = [v for v in choices if v.distance_m <= self.mission.max_leg_m - DISPATCH_MARGIN_M]
         return shorter or choices
+
+
+def handoff_cost(view, current, heading):
+    """Prefer a single motion without a second stop to face the camera."""
+    wp = view.waypoint
+    if view.orientation is not None:
+        return abs(math.remainder(wp.yaw_deg - heading, 360)) / 20
+    course = math.degrees(math.atan2(wp.offset[1] - current[1], wp.offset[0] - current[0]))
+    entry = abs(math.remainder(course - heading, 360))
+    correction = abs(math.remainder(wp.yaw_deg - course, 360))
+    return (entry + correction) / 20 + (1.5 if correction > 8 else 0)
 
 
 def motion_priority(coverage, distance, turn, correction, forward=False):

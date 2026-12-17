@@ -201,7 +201,10 @@ class WaypointDrive:
         routes = self.routes
         epoch = job.params['approach_epoch']
         goal = job.params['points'][0]
-        while not job.cancel.wait(0.12):
+        # Include scan processing in the 120 ms interval. Never queue missed ticks.
+        next_sample = time.monotonic() + 0.12
+        while not job.cancel.wait(max(0.04, next_sample - time.monotonic())):
+            next_sample = time.monotonic() + 0.12
             with routes.changed:
                 if routes.active is not job or job.drive_epoch != self.lease_epoch:
                     return
@@ -211,10 +214,16 @@ class WaypointDrive:
                 odom = routes.backend.odometry()
                 p, _ = pose(odom)
                 distance = math.dist(p[:2], goal[:2])
-                if not 0.15 < distance < 0.85:
+                if not 0.15 < distance < 1.25:
                     continue
                 # Dense scans are read outside the command and cancellation lock.
                 scan = routes.lidar.read_turn()
+                # Validate the current body sweep after the dense conversion.
+                odom = routes.backend.odometry()
+                p, _ = pose(odom)
+                distance = math.dist(p[:2], goal[:2])
+                if not 0.15 < distance < 1.25:
+                    continue
                 check_sweep(scan, p)
                 check_sweep(scan, goal)
                 if (

@@ -35,8 +35,16 @@ before('      if (vehicleYawRate > maxYawRate', '''      if (autonomyMode && !sa
           pathSize > 1 && dis > stopDisThre && hint && hint->header.frame_id == "odom") {
         const auto &p = hint->point;
         const double error = std::remainder(std::atan2(p.y - vehicleY, p.x - vehicleX) - vehicleYaw, 2 * PI);
+        const bool omni = dis < goalCloseDis;
+        const double nominal = vehicleYawRate;
         vehicleYawRate = approachYaw(vehicleYawRate, dirDiff, error, p.z, vehicleSpeed,
-                                     odomTime - rclcpp::Time(hint->header.stamp).seconds());
+                                     odomTime - rclcpp::Time(hint->header.stamp).seconds(),
+                                     omni ? omniDirDiffThre : dirDiffThre, omni);
+        if (std::abs(vehicleYawRate - nominal) > 0.01) {
+          RCLCPP_INFO_THROTTLE(nh->get_logger(), *nh->get_clock(), 400,
+                               "Approach yaw distance=%.2f error=%.3f nominal=%.3f requested=%.3f omni=%d",
+                               p.z, error, nominal, static_cast<double>(vehicleYawRate), static_cast<int>(omni));
+        }
       }''')
 path.write_text(code)
 PY

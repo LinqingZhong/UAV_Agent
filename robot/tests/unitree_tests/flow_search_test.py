@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 from robot_sdk.unitree.gateway import serve
 from robot_sdk.unitree.waypoints import Routes, route_params
 
@@ -19,9 +20,10 @@ from uav_agent.mission import Assignment, MissionFrame, PlanInbox, Waypoint
 from uav_agent.models import Detection
 from uav_agent.robot import RobotProfile
 from uav_agent.unitree.live_worker import Search
-from uav_agent.unitree.open_search import FlowSearchMap, motion_priority, search_mission
+from uav_agent.unitree.open_search import FlowSearchMap, handoff_cost, motion_priority, search_mission
 from uav_agent.unitree.robot import Go2Skills, UnitreeRobot
 from uav_agent.unitree.search_pipeline import clear_negative
+from uav_agent.unitree.visual_coverage import VisualCoverage
 
 if __package__:
     from .fleet_sim import GroundRoom
@@ -108,6 +110,30 @@ class SweepGatewayTests(unittest.TestCase):
 
 
 class FlowPolicyTests(unittest.TestCase):
+    def test_handoff_prefers_aligned_motion_and_wraps_heading(self):
+        def cost(yaw):
+            view = CandidateView(Waypoint('test', (-1, 0, 0), yaw), 1, None, (-2, 0))
+            return handoff_cost(view, (0, 0, 0), -178)
+
+        self.assertAlmostEqual(cost(-180), 0.10)
+        self.assertLess(cost(179), cost(160))
+
+    def test_visibility_wraps_bins_and_preserves_the_closest_return(self):
+        coverage = VisualCoverage()
+        obstacles = np.array([[1, -0.01, 0], [2, 0.01, 0], [-1, 0, 0], [0, 1, 2], [0.1, 0, 0]])
+        args = (0, 0, 0), obstacles, 0.25
+        visibility = coverage.visibility(*args)
+        front, shadow = coverage.sector_cells(visibility, 0, 60)
+        self.assertIn((4, 0), front)
+        self.assertIn((6, 0), shadow)
+        self.assertIn((12, -1), shadow)
+        self.assertIn((12, 1), shadow)
+        self.assertEqual((front, shadow), coverage.footprint(args[0], 360, obstacles[::-1], 0.25, 60))
+        for yaw in (-180, 180):
+            self.assertIn((-10, 0), coverage.sector_cells(visibility, yaw, 60)[1])
+        self.assertIn((0, 10), coverage.sector_cells(visibility, 90, 60)[0])
+        self.assertFalse(coverage.footprint(args[0], 0, obstacles[:0], 0.25, 60)[1])
+
     def test_negative_requires_explicit_no_without_evidence(self):
         self.assertTrue(clear_negative(Detection(False, detail=' No ')))
         for detection in (

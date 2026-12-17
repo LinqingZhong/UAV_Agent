@@ -257,12 +257,14 @@ class ContinuousSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(search.coverage.looks, 0)
         agent = Search.__new__(Search)
         agent.exploration, agent.last_state = search, self.state
+        agent.record = Mock()
         agent._alternate_hint = None
         with patch('uav_agent.instruction_agent.InstructionAgent._candidate_views', return_value=[candidate]):
             for epoch in ('new', 'map'):
                 agent._prediction = prediction
                 agent._candidate_views(self.plan, self.frame, dict(self.map, epoch=epoch), None, None, False)
                 self.assertEqual(agent._preferred is candidate, epoch == 'map')
+                self.assertEqual(agent.record.call_args.args[0], 'view_ranking')
 
     def pair(self, length=1.4, **overrides):
         return transit_pair(
