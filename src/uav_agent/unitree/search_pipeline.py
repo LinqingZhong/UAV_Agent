@@ -31,13 +31,14 @@ def same_pose(state, anchor):
 class ArrivalScan:
     """One early hint and one stationary first vote during the ROS dwell."""
 
-    def __init__(self, agent, plan, waypoint, target, detector):
+    def __init__(self, agent, plan, waypoint, target, detector, *, stationary_only=False):
         self.agent, self.plan = agent, plan
         self.waypoint, self.target, self.detector = waypoint, target, detector
         self.end = agent.skills.frame.to_world(waypoint.offset)
         self.anchor = self.worker = self.vote_anchor = None
-        self.hinted = False
+        self.hinted = stationary_only
         self.hint = None
+        self.moving_box = None
         self.attempts = 0
         self.last_stamp = None
 
@@ -90,7 +91,14 @@ class ArrivalScan:
         if anchor and not self._valid_frame(anchor, obs):
             return
         started = time.monotonic()
-        result = await agent._current(self.detector(self.target, obs), plan)
+        result = None
+        if anchor and self.moving_box and hasattr(agent, 'track_motion'):
+            result = await agent._current(
+                agent.track_motion(self.target, self.hint, self.moving_box, obs), plan
+            )
+        tracked = result is not None
+        if not tracked:
+            result = await agent._current(self.detector(self.target, obs), plan)
         elapsed = time.monotonic() - started
         agent.record(
             'settling_observation' if anchor else 'moving_observation',
@@ -101,12 +109,15 @@ class ArrivalScan:
             model_latency_s=round(elapsed, 3),
             box_1000=result.box,
             candidate=result.confirmed,
+            tracked=tracked,
             uncertain=result.uncertain,
         )
         agent.show_candidate(obs, result, '到点预检' if anchor else '行进预判')
         if not anchor:
             if result.box and (result.confirmed or result.reframe or result.uncertain):
                 self.hint = obs
+                if result.confirmed:
+                    self.moving_box = result.box
             return
         return obs, result, elapsed
 

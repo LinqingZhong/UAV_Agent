@@ -107,7 +107,7 @@ def project_region(packet, box, *, stats=None):
     return cloud, rgb, (box_left, box_top, box_right, box_bottom), u, v, valid, keep
 
 
-def projected_fix(packet, box, *, mask_provider=None, stats=None):
+def projected_fix(packet, box, *, mask_provider=None, anchor_provider=None, stats=None):
     """Locate a confirmed 0..1000 box in odom. Optional mask uses original RGB image pixels."""
     cloud, rgb, (box_left, box_top, box_right, box_bottom), u, v, valid, keep = project_region(
         packet, box, stats=stats
@@ -152,5 +152,7 @@ def projected_fix(packet, box, *, mask_provider=None, stats=None):
 
     xyz = cloud[ids, :3] + np.asarray(packet['camera_xyz'])
     world = xyz @ rotation(pose['orientation_xyzw']).T + pose['position']
+    if anchor_provider is not None:
+        world = anchor_provider(world, height[ids], stats)
     xy = np.median(world[:, :2], axis=0)
     return tuple(map(float, xy)), int(len(ids))

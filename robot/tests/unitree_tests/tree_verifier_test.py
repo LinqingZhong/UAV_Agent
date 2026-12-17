@@ -9,7 +9,8 @@ import numpy as np
 
 from uav_agent.models import Detection
 from uav_agent.robot import Observation
-from uav_agent.unitree.static_tree import TreeVerifier
+from uav_agent.unitree.object_vision import Go2Vision
+from uav_agent.unitree.static_tree import StaticTreeAgent, TreeVerifier, foliage_candidate, lower_support
 
 
 def frame(t, green=150):
@@ -84,3 +85,69 @@ class TreeTests(unittest.IsolatedAsyncioTestCase):
         image[100:300, 155:160, 1] = 0
         obs = replace(frame(1), jpeg=cv2.imencode('.png', image)[1].tobytes())
         self.assertIsNone(TreeVerifier.foliage(obs, box)[0])
+
+
+class ContinuityTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.model = Mock(spec=Go2Vision)
+        self.verifier = TreeVerifier(self.model)
+        self.model.detect = AsyncMock(
+            side_effect=lambda target, obs, suggested_box: Detection(True, suggested_box, 'Yes')
+        )
+
+    async def test_registered_frame_requires_its_own_semantic_confirmation(self):
+        box = (100, 100, 300, 900)
+        prior = frame(1)
+        self.verifier.first(prior, Detection(True, box))
+        other = AsyncMock(return_value=Detection(True, (600, 100, 700, 900)))
+        fresh = frame(2, 165)
+        vote = await self.verifier.check('tree', fresh, other)
+        self.assertTrue(vote.confirmed)
+        self.model.detect.assert_awaited_once_with('tree', fresh, suggested_box=box)
+        other.assert_not_awaited()
+        self.model.detect.side_effect = None
+        self.model.detect.return_value = Detection(False, box, 'No')
+        self.assertFalse((await self.verifier.check('tree', frame(3, 120), other)).confirmed)
+        self.assertIs(self.verifier.reference[0], fresh)
+
+    def scene(self, centers):
+        image = np.zeros((270, 480, 3), np.uint8)
+        for x in centers:
+            image[15:180, x - 15 : x + 15, 1] = 150
+        return replace(frame(2), jpeg=cv2.imencode('.jpg', image)[1].tobytes())
+
+    async def test_reacquisition_requires_unambiguous_bearing_and_new_vote(self):
+        obs = self.scene([240])
+        for bad, bearing in [(self.scene([209, 271]), 0), (obs, 0.7), (self.scene([]), 0)]:
+            self.assertIsNone(foliage_candidate(bad, bearing))
+            self.assertFalse((await self.verifier.preview('tree', bad, bearing)).confirmed)
+        self.model.detect.assert_not_awaited()
+        self.assertTrue((await self.verifier.preview('tree', obs, 0)).confirmed)
+        self.model.detect.side_effect = None
+        self.model.detect.return_value = Detection(False, detail='No')
+        self.assertFalse((await self.verifier.preview('tree', obs, 0)).confirmed)
+
+    async def test_motion_hint_cannot_cross_epoch_or_replace_a_fresh_frame(self):
+        agent = object.__new__(StaticTreeAgent)
+        agent.model = self.model
+        prior = replace(self.scene([230]), time_s=1)
+        box = (440, 50, 511, 710)
+        obs = self.scene([240])
+        for bad in [replace(obs, epoch=2), replace(obs, heading=1), replace(obs, time_s=8), prior]:
+            self.assertIsNone(await agent.track_motion('tree', prior, box, bad))
+        self.model.detect.assert_not_awaited()
+        self.assertTrue((await agent.track_motion('tree', prior, box, obs)).confirmed)
+        self.assertIs(self.model.detect.await_args.args[1], obs)
+
+    def test_lower_support_requires_a_compact_vertical_cluster_in_the_same_surface(self):
+        heights = np.array([0.14, 0.17, 0.21, 0.38, 0.43, 0.51, 0.56])
+        xyz = np.c_[np.ones(7), [0, 0.01, -0.01, 0.2, 0.2, 0.2, 0.2], heights]
+        stats = {}
+        np.testing.assert_array_equal(lower_support(xyz, heights, stats), xyz[:3])
+        self.assertEqual(stats['anchor_points'], 3)
+        for subset in (xyz[1:], xyz[[0, 0, 0, 3, 4, 5, 6]]):
+            self.assertIs(lower_support(subset, subset[:, 2], stats), subset)
+        for lateral in ([0, 0.15, 0], [-0.12, -0.12, -0.12]):
+            xyz[:3, 1] = lateral
+            self.assertIs(lower_support(xyz, heights, stats), xyz)
+            self.assertEqual(stats['anchor_source'], 'surface')

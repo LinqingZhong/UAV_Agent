@@ -11,11 +11,12 @@ from ..mission import Waypoint
 from ..models import Detection
 from ..robot import Observation, SkillError
 from .box_registration import register_box
-from .object_vision import comparable, is_surface_target, same_region, visual_description
+from .object_vision import Go2Vision, comparable, is_surface_target, same_region, visual_description
 from .open_search import OpenSearchMap, endpoint_clearance
 from .planner_approach import STANDOFF_TOLERANCE_M, Go2ApproachAgent
 from .projection_fusion import GroundContradiction, WeakDepth, project_region, projected_fix
 from .return_route import TransitChanged, transit_pair
+from .search_pipeline import ArrivalScan
 from .tree_alignment import (
     CENTER_RAD,
     TreeAlignment,
@@ -31,6 +32,7 @@ class ObjectVerifier:
 
     mode = 'box_depth'
     locate = staticmethod(projected_fix)
+    preview = None
 
     def __init__(self, model):
         self.model = model
@@ -69,6 +71,23 @@ class StaticObjectAgent(Go2ApproachAgent):
 
     def verifier_for(self, target):
         return ObjectVerifier(self.model)
+
+    async def track_motion(self, target, prior, box, obs):
+        """A moving detection may guide a new stationary crop, never vote itself."""
+        verifier = self.verifier_for(target)
+        if (
+            verifier.preview
+            and isinstance(self.model, Go2Vision)
+            and prior.epoch == obs.epoch
+            and prior.jpeg != obs.jpeg
+            and 0 < obs.time_s - prior.time_s <= 5
+            and math.dist(prior.pose, obs.pose) <= 1.5
+            and abs(math.remainder(obs.heading - prior.heading, math.tau)) <= CENTER_RAD
+            and (await asyncio.to_thread(verifier.first, prior, Detection(True, box))).confirmed
+        ):
+            vote = await verifier.preview(target, obs, prior.heading + camera_error(verifier.reference[1]))
+            if vote.confirmed:
+                return vote
 
     confirmation_attempts = 3
     exploration_type = OpenSearchMap
@@ -264,6 +283,8 @@ class StaticObjectAgent(Go2ApproachAgent):
 
         async def monitor(goal, state):
             nonlocal last
+            if scan := getattr(self.skills, 'arrival_scan', None):
+                await scan.progress(goal, state)
             if self._aim_heading is None or not self.skills.robot.approach_epoch:
                 return
             bearing = target_bearing(state, self._aim_xy, self._aim_heading)
@@ -370,10 +391,10 @@ class StaticObjectAgent(Go2ApproachAgent):
             if index + 1 >= budget:
                 break
             stamp = result.stamp
-            await self._change_view(plan, result, index)
+            await self._change_view(plan, result, index, target=target)
         raise SkillError('object observation budget exhausted')
 
-    async def _change_view(self, plan, change, index):
+    async def _change_view(self, plan, change, index, *, target=None):
         robot, frame = self.skills.robot, self.skills.frame
         pos = change.state['position']
         dest = pos
@@ -407,18 +428,35 @@ class StaticObjectAgent(Go2ApproachAgent):
             correction_deg=math.degrees(math.remainder(change.heading - change.state['heading'], math.tau)),
         )
         self._assert_current(plan)
+        waypoint = Waypoint(f'{kind}_{index}', local, yaw)
+        preview = None
+        ready = None
+        if target and not change.turn and self.continuous_search and isinstance(self.model, Go2Vision):
+            verifier = self.verifier_for(target)
+            if verifier.preview:
+
+                async def detect(label, obs):
+                    return await verifier.preview(label, obs, change.heading)
+
+                preview = ArrivalScan(self, plan, waypoint, target, detect, stationary_only=True)
+                self.skills.arrival_scan = preview
         robot.approach_epoch = None if change.turn else 'static:' + change.epoch
         robot.observation_epoch = None if change.turn else change.epoch
         try:
             await self._navigate_waypoint(
                 plan,
-                Waypoint(f'{kind}_{index}', local, yaw),
+                waypoint,
                 turn_only=change.turn,
                 view_pose=not change.turn,
             )
+            if preview:
+                ready = await preview.finish()
         finally:
             robot.observation_epoch = None
             robot.approach_epoch = None
+            if preview:
+                self.skills.arrival_scan = None
+                await preview.close()
         # FAR controls the arrival yaw. Restore the line of sight before reacquiring.
         state = await self._current(self.skills._localized(moving=True), plan)
         error = math.remainder(change.heading - state['heading'], math.tau)
@@ -428,6 +466,9 @@ class StaticObjectAgent(Go2ApproachAgent):
             await self._change_view(
                 plan, ViewChange(change.heading, change.stamp, change.epoch, state, True), index
             )
+        elif ready and ready[1].confirmed:
+            self._target_reference = (ready[0], ready[1].box)
+            self.record('approach_preview', plan.revision, waypoint=waypoint.id, latency_s=ready[2])
 
     async def _first_projection(self, plan, start, previous_stamp, alignment):
         robot = self.skills.robot
@@ -453,6 +494,7 @@ class StaticObjectAgent(Go2ApproachAgent):
         start = await self._current(self.skills._localized(moving=True), plan)
         verifier = self.verifier_for(target)
         verifier.reference = getattr(self, '_target_reference', None)
+        preview_reference = verifier.reference if previous_stamp and alignment.allow_steps else None
         self._target_reference = None
         for i in range(4):
             if i:
@@ -481,15 +523,32 @@ class StaticObjectAgent(Go2ApproachAgent):
             # Keep the original semantic decision while it is possible to
             # register this fresh image. Re-detect only at a new or lost view.
             hint = None
+            from_preview = False
             if verifier.reference:
                 prior, box = verifier.reference
                 hint = register_box(prior, obs, box)
                 if prior.jpeg == obs.jpeg:
                     continue
+                from_preview = bool(hint and verifier.reference is preview_reference)
             if hint:
-                detection = Detection(True, hint, 'registered search box')
+                detection = Detection(
+                    True, hint, 'registered approach preview' if from_preview else 'registered search box'
+                )
             else:
-                detection = verifier.first(obs, await self._current(self.model.detect(target, obs), plan))
+                detection = None
+                if (
+                    not i
+                    and verifier.preview
+                    and isinstance(self.model, Go2Vision)
+                    and alignment.has_visual_bearing
+                    and alignment.bearing is not None
+                ):
+                    detection = await self._current(verifier.preview(target, obs, alignment.bearing), plan)
+                if detection and detection.confirmed:
+                    verifier.reference = (obs, detection.box)
+                    from_preview = True
+                else:
+                    detection = verifier.first(obs, await self._current(self.model.detect(target, obs), plan))
             state = await self._current(self.skills._localized(moving=True), plan)
             if (
                 not 0 <= state['odom_stamp_s'] - ts <= 6
@@ -561,6 +620,10 @@ class StaticObjectAgent(Go2ApproachAgent):
                     skew_ms=packet['skew_ms'],
                     **stats,
                 )
+                if from_preview:
+                    # Check the full scene before using a crop to request a closer view.
+                    verifier.reference = None
+                    continue
                 change = alignment.consider(detection.box, state, ts, sparse=True)
                 if change:
                     self._aim_heading = change.heading

@@ -183,6 +183,29 @@ class ContinuousSearchTests(unittest.IsolatedAsyncioTestCase):
         await self.progress(10.4)
         self.assertTrue((await self.scan.finish())[1].confirmed)
 
+    async def test_motion_hint_guides_only_new_stationary_inference(self):
+        self.agent.track_motion = AsyncMock(return_value=Detection(True, (120, 90, 220, 360)))
+        await self.progress(9.8, position=(0, 0, 0.3), forwarding=True, linear_velocity=[0.2, 0, 0])
+        self.assertIsNone(await self.scan.finish())
+        self.skills.observe.side_effect = lambda: self.photo(jpeg=b'new')
+        await self.held()
+        obs, result, _ = await self.scan.finish()
+        self.assertEqual(result.box, (120, 90, 220, 360))
+        self.assertEqual(obs.jpeg, b'new')
+        self.agent.track_motion.assert_awaited_once_with(
+            'tree', self.scan.hint, self.detect.return_value.box, obs
+        )
+        self.detect.assert_awaited_once()
+
+    async def test_approach_preview_only_runs_during_stationary_dwell(self):
+        self.scan = ArrivalScan(self.agent, self.plan, self.wp, 'tree', self.detect, stationary_only=True)
+        await self.progress(9.8, position=(0, 0, 0.3), forwarding=True, linear_velocity=[0.2, 0, 0])
+        self.detect.assert_not_awaited()
+        await self.held()
+        self.assertTrue((await self.scan.finish())[1].confirmed)
+        await self.progress(10.3, forwarding=True)
+        self.assertIsNone(await self.scan.finish())
+
     async def test_drift_then_recovery_cannot_reuse_old_vote(self):
         await self.held()
         await self.progress(10.35, heading=0.06)
