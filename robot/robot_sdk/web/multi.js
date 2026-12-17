@@ -1391,6 +1391,40 @@ $("#go2-start").onclick = () => {
   liveDialog.close();
   if (liveInput && !liveRunning && task && task.instruction === $("#agent-text").value.trim()) sendTask(task);
 };
+let searchExpiry;
+function renderGo2Search(state) {
+  let panel = $("#go2-search");
+  const search = state.running && state.status !== "cancelling" && state.search;
+  if (!panel && !search) return;
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "go2-search";
+    panel.innerHTML = '<b></b><figure><img alt="识别取样帧"><i></i><figcaption></figcaption></figure>';
+    $("#agent-plan").after(panel);
+  }
+  clearTimeout(searchExpiry);
+  const sample = search?.sample, box = sample?.box;
+  const valid = sample?.jpeg && Array.isArray(box) && box.length === 4 &&
+    box.every(n => Number.isFinite(n) && n >= 0 && n <= 1000) && box[0] < box[2] && box[1] < box[3];
+  panel.hidden = !search?.phase && !valid;
+  $("b", panel).textContent = search?.phase || "";
+  const figure = $("figure", panel);
+  figure.hidden = !valid;
+  if (valid) {
+    const key = [state.id, sample.captured, sample.label].join("/");
+    if (figure.dataset.frame !== key) {
+      figure.dataset.frame = key;
+      $("img", figure).src = "data:image/jpeg;base64," + sample.jpeg;
+      $("figcaption", figure).textContent = sample.label + " · 取样帧";
+      Object.assign($("i", figure).style, {
+        left: box[0] / 10 + "%", top: box[1] / 10 + "%",
+        width: (box[2] - box[0]) / 10 + "%", height: (box[3] - box[1]) / 10 + "%"
+      });
+    }
+  }
+  searchExpiry = setTimeout(() => { panel.hidden = true; }, 2500);
+}
+
 function renderTask(state) {
   if (state?.live_watch && !farView) farView = new FarMap();
   if (!state?.simulation && !state?.live_watch) return;
@@ -1427,6 +1461,7 @@ function renderTask(state) {
     $("#task-map-title").textContent = "雷达融合 · 航点与轨迹";
     go2TaskMap ??= new Go2TaskMap($(".task-lidar"));
     go2TaskMap.set(state);
+    renderGo2Search(state);
   } else drawTaskTrack(state, goals);
   const stamp = [state.id, state.status, state.events.at(-1)?.seq, state.inference].join("-");
   if (lastTaskRender === stamp) return;
@@ -1456,8 +1491,17 @@ function renderTask(state) {
         (s.skill === "move" ? " " + xy(s.offset) : s.skill === "find" ? " " + s.text : "")).join(" → ");
     } else if (event === "view_selected") {
       const source = {edge_model: "模型选择", only_eligible: "唯一可用", nearest_available: "就近回退"};
+      if (state.live_watch) source.frontier_priority = "覆盖优先";
       item(source[d.source] || "视点选择", d.candidate_count + " 个候选 → " + d.id);
     }
+    else if (state.live_watch && event === "view_preplanned") item("预规划", xy(d.offset_m) + " · 待最新地图校验");
+    else if (state.live_watch && event === "preplan_validated") item("预规划通过", d.waypoint);
+    else if (state.live_watch && event === "transit_planned") item("连续通过", xy(d.via) + " → " + xy(d.destination));
+    else if (state.live_watch && event === "transit_fallback") item("分段执行", "地图变化，重新检查单段航点");
+    else if (state.live_watch && event === "moving_hint_recheck") item("保留朝向", "行进预判有候选，继续静止复核");
+    else if (state.live_watch && event === "moving_observation") item("行进预判", d.candidate ? "发现候选，等待静止复核" : "未确认");
+    else if (state.live_watch && event === "settling_reused") item("到点预检", "已复用停稳期间的首帧");
+    else if (state.live_watch && event === "scan_continued") item("连续扫视", "中间方向无候选，继续转向");
     else if (event === "observation") item("视觉检测", (d.confirmed ? "匹配" : d.uncertain ? "不确定" : "未确认") +
       " · " + d.target + " · " + Math.round(d.model_latency_s * 1000) + " ms");
     else if (event === "alternate_view_requested") item("疑似遮挡", "第 " + d.attempt + " 次换位评估 · 目标方位 " + d.bearing_deg + "°");

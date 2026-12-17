@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 
@@ -10,12 +11,13 @@ from ..instruction_agent import InstructionAgent
 from ..instructions import Step
 from ..mission import Waypoint
 from ..models import InternVL
-from ..robot import SkillError
+from ..robot import RobotUnavailable, SkillError
 from .box_registration import register_box
 from .exploration import Go2ExplorationMap
 from .open_search import DISPATCH_MARGIN_M, return_segments
-from .return_route import shortcut_index
+from .return_route import TransitChanged, shortcut_index, transit_pair
 from .robot import Go2Skills
+from .search_pipeline import ArrivalScan, preplan, same_pose
 from .turn_scan import TurnScan, separation
 
 
@@ -29,6 +31,11 @@ def projected_turn_drift(drift, swept, remaining):
 
 
 class Go2InstructionAgent(InstructionAgent):
+    continuous_search = False
+    candidate_snapshot = None
+    _prediction = None
+    _preferred = None
+    _clear_checkpoint = None
     exploration_type = Go2ExplorationMap
     initial_rear_view = False
     observation_attempts = 1
@@ -54,6 +61,7 @@ class Go2InstructionAgent(InstructionAgent):
         index = len(route) - 2
         epoch = None
         while index >= stop_index:
+            scan = None
             start = frame.to_local(self.last_state['position'])
             if math.dist(start[:2], route[stop_index][:2]) < 0.10:
                 break
@@ -76,10 +84,43 @@ class Go2InstructionAgent(InstructionAgent):
                     index = selected
             end = route[index]
             if math.dist(start[:2], end[:2]) >= 0.10:
-                for part, offset in enumerate(return_segments(start, end, limit - DISPATCH_MARGIN_M)):
+                parts = return_segments(start, end, limit - DISPATCH_MARGIN_M)
+                if self.continuous_search and (len(parts) == 2 or (len(parts) == 1 and index > stop_index)):
+                    scan = scan or await self._current(self.skills.read_map(), plan)
+                    if epoch and scan.get('epoch') != epoch:
+                        raise SkillError('map changed during Go2 return')
+                    epoch = scan.get('epoch')
+                    following = parts[1] if len(parts) == 2 else route[index - 1]
+                    pair = transit_pair(self.mission, frame, self.last_state, scan, parts[0], following)
+                    if pair:
+                        destination = index - 1 if len(parts) == 1 else index
+                        self.active = f'home_leg_{destination}_through'
+                        try:
+                            await self._through(plan, pair, Waypoint(self.active, following, 0.0))
+                        except TransitChanged:
+                            self.record('transit_fallback', plan.revision, waypoint=self.active)
+                        else:
+                            index = destination - 1
+                            continue
+                for part, offset in enumerate(parts):
                     self.active = f'home_leg_{index}_{part}'
                     await self._navigate_waypoint(plan, Waypoint(self.active, offset, 0.0))
             index -= 1
+
+    async def _through(self, plan, pair, waypoint):
+        robot = self.skills.robot
+        self.record(
+            'transit_planned',
+            plan.revision,
+            waypoint=waypoint.id,
+            via=self.skills.frame.to_local(pair.via),
+            destination=waypoint.offset,
+        )
+        robot.transit_pair = pair
+        try:
+            await self._navigate_waypoint(plan, waypoint)
+        finally:
+            robot.transit_pair = None
 
     def _failed_search_action(self, plan, step):
         super()._failed_search_action(plan, step)
@@ -108,7 +149,12 @@ class Go2InstructionAgent(InstructionAgent):
     async def _explore(self, plan, step, index):
         self._search_failures = 0
         self._alternate_hint = None
+        self._prediction = self._preferred = self.candidate_snapshot = None
         return await super()._explore(plan, step, index)
+
+    def show_candidate(self, obs, result, stage):
+        if self.continuous_search and result.box:
+            self.candidate_snapshot = obs, result.box, stage
 
     async def _inspect_visual_target(self, plan, view_id, step, detector, *, prechecked=None):
         self._alternate_hint = None
@@ -148,6 +194,8 @@ class Go2InstructionAgent(InstructionAgent):
             if detection.box and (detection.uncertain or detection.reframe or detection.confirmed):
                 self._alternate_hint = evidence
 
+        self._prediction = None
+        pending = asyncio.create_task(preplan(self, plan)) if self.continuous_search else None
         try:
             matched = await self._inspect(
                 plan,
@@ -163,8 +211,20 @@ class Go2InstructionAgent(InstructionAgent):
             if self._alternate_hint is None:
                 raise
             return False
+        finally:
+            if pending:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                if not pending.cancelled():
+                    if isinstance(pending.exception(), RobotUnavailable):
+                        raise pending.exception()
+                    if pending.exception():
+                        self.record('preplan_skipped', plan.revision, reason=str(pending.exception())[:120])
+                    else:
+                        self._prediction = pending.result()
         if matched:
             self._alternate_hint = None
+            self._prediction = None
         return matched
 
     async def _try_reframe(self, plan, step, id_, detector):
@@ -174,6 +234,8 @@ class Go2InstructionAgent(InstructionAgent):
 
     def _candidate_views(self, plan, frame, local_map, trace, bearing, retreat):
         hint, self._alternate_hint = self._alternate_hint, None
+        prediction, self._prediction = self._prediction, None
+        self._preferred = None
         search = self.exploration
         if hint:
             self._view_failures += 1
@@ -195,6 +257,17 @@ class Go2InstructionAgent(InstructionAgent):
                 )
         try:
             views = super()._candidate_views(plan, frame, local_map, trace, bearing, retreat)
+            if prediction and views and not hint and bearing is None and not retreat:
+                view, state, epoch, created = prediction
+                if (
+                    epoch == local_map.get('epoch')
+                    and time.monotonic() - created <= 2.5
+                    and same_pose(self.last_state, state)
+                    and views[0].waypoint == view.waypoint
+                    and views[0].transit == view.transit
+                    and views[0].orientation == view.orientation
+                ):
+                    self._preferred = views[0]
             if search.alternate_bearing_deg is not None:
                 self.record(
                     'alternate_view_options',
@@ -205,17 +278,28 @@ class Go2InstructionAgent(InstructionAgent):
         finally:
             search.alternate_bearing_deg = None
 
+    async def _choose_view(self, plan, views, objective, trace=None, *, ranked_only=False):
+        preferred, self._preferred = self._preferred, None
+        if preferred is not None and views and views[0] is preferred:
+            self.record('preplan_validated', plan.revision, waypoint=preferred.waypoint.id)
+            ranked_only = True
+        return await super()._choose_view(plan, views, objective, trace, ranked_only=ranked_only)
+
     def _note_search_frame(self, obs):
         observe = getattr(self.exploration, 'observe_frame', None)
         if observe:
             observe(self.skills.frame, obs)
 
     async def _scan_turn(self, plan, waypoint, step, detector, start, desired):
+        self._clear_checkpoint = None
         scan = TurnScan(self, plan, waypoint.id, step.text, detector, start, desired)
         self.skills.turn_scan = scan
         try:
             await self._navigate_waypoint(plan, waypoint, turn_only=True)
-            return await scan.finish()
+            hint = await scan.finish()
+            if self.continuous_search and hint is None and scan.clear_at(self.last_state):
+                self._clear_checkpoint = waypoint.id
+            return hint
         finally:
             self.skills.turn_scan = None
             await scan.close()
@@ -231,10 +315,11 @@ class Go2InstructionAgent(InstructionAgent):
     async def _move_to_view(self, plan, view, step, subject_approach):
         await self._navigate_waypoint(plan, view.waypoint)
 
-    async def _stationary_search(self, plan, waypoint, step, detector):
-        first = await self._preview_photo(plan, step, detector)
+    async def _stationary_search(self, plan, waypoint, step, detector, *, ready=None, moving_hint=None):
+        first = ready or await self._preview_photo(plan, step, detector)
         if first:
             obs, result, _ = first
+            self.show_candidate(obs, result, '到点候选')
             self._note_search_frame(obs)
             self.record(
                 'arrival_observation',
@@ -251,6 +336,19 @@ class Go2InstructionAgent(InstructionAgent):
             if result.confirmed:
                 self._recheck_heading(self.last_state)
                 return first  # _inspect still requires a second distinct image.
+            if (
+                moving_hint
+                and result.uncertain
+                and result.box
+                and moving_hint.epoch == obs.epoch
+                and 0 < obs.time_s - moving_hint.time_s <= 6
+                and separation(moving_hint.heading, obs.heading) <= math.radians(12)
+            ):
+                # Keep this direction for independent stationary checks before
+                # rotating away. A moving box never enters the verifier.
+                self.record('moving_hint_recheck', plan.revision, waypoint=waypoint.id)
+                self._recheck_heading(self.last_state)
+                return first
 
     async def _wide_search_turn(self, plan, turn, step, detector, start, desired):
         # A long pivot can drift before reaching the next camera sector.
@@ -284,12 +382,17 @@ class Go2InstructionAgent(InstructionAgent):
             raise SkillError('observation turn position drift')
         if hint is not None:
             return mid, hint, None
-        photo = await self._stationary_search(plan, first, step, detector)
-        if photo:
-            return mid, None, photo
-        # Reserve 2 cm for settling. Use the real camera heading for coverage.
+        # Reserve 2 cm for settling. Preserve the checkpoint inspection when
+        # drift will shorten or stop this turn.
         swept = separation(start, state['heading'])
-        if projected_turn_drift(drift, swept, remaining) >= 0.10:
+        can_continue = projected_turn_drift(drift, swept, remaining) < 0.10
+        if can_continue and self._clear_checkpoint == first.id:
+            self.record('scan_continued', plan.revision, waypoint=first.id)
+        else:
+            photo = await self._stationary_search(plan, first, step, detector)
+            if photo:
+                return mid, None, photo
+        if not can_continue:
             if remaining > math.radians(55):
                 raise SkillError('insufficient drift margin for remaining turn')
             self.record('turn_shortened', plan.revision, waypoint=turn.id, drift_m=drift)
@@ -304,11 +407,28 @@ class Go2InstructionAgent(InstructionAgent):
         frame = self.skills.frame
         desired = frame.heading + math.radians(waypoint.yaw_deg)
         search = step.skill == 'find' and detector is not None and not view.transit
+        ready = moving_hint = anchor = None
         if view.orientation is None:
-            await self._move_to_view(plan, view, step, subject_approach)
+            if search and self.continuous_search and not subject_approach:
+                scan = ArrivalScan(self, plan, waypoint, step.text, detector)
+                self.skills.arrival_scan = scan
+                try:
+                    await self._move_to_view(plan, view, step, subject_approach)
+                    ready = await scan.finish()
+                    moving_hint, anchor = scan.hint, scan.vote_anchor
+                finally:
+                    self.skills.arrival_scan = None
+                    await scan.close()
+            else:
+                await self._move_to_view(plan, view, step, subject_approach)
         if view.transit:
             return
         self.last_state = await self._current(self.skills.get_state(), plan)
+        if ready:
+            if same_pose(self.last_state, anchor) and self.last_state.get('observation_turn'):
+                self.record('settling_reused', plan.revision, waypoint=waypoint.id)
+            else:
+                ready = None
         start = self.last_state['heading']
         error = math.remainder(desired - start, math.tau)
         if not self.last_state.get('observation_turn'):
@@ -323,11 +443,13 @@ class Go2InstructionAgent(InstructionAgent):
                 waypoint=waypoint.id,
                 error_deg=round(math.degrees(error), 1),
             )
-            return
+            return ready
         turn = waypoint
         if view.orientation is None:
             if search:
-                first = await self._stationary_search(plan, waypoint, step, detector)
+                first = await self._stationary_search(
+                    plan, waypoint, step, detector, ready=ready, moving_hint=moving_hint
+                )
                 if first:
                     return first
             local = frame.to_local(tuple(self.last_state['position']))

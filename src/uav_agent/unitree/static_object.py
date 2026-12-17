@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import copy
 import json
 import math
 import time
@@ -14,6 +15,7 @@ from .object_vision import comparable, is_surface_target, same_region, visual_de
 from .open_search import OpenSearchMap, endpoint_clearance
 from .planner_approach import STANDOFF_TOLERANCE_M, Go2ApproachAgent
 from .projection_fusion import GroundContradiction, WeakDepth, project_region, projected_fix
+from .return_route import TransitChanged, transit_pair
 from .tree_alignment import (
     CENTER_RAD,
     TreeAlignment,
@@ -63,6 +65,7 @@ class StaticObjectAgent(Go2ApproachAgent):
     """Reuse one fixed target anchor only within its own find/approach pair."""
 
     waypoint_prefix = 'object'
+    _backtrack = None
 
     def verifier_for(self, target):
         return ObjectVerifier(self.model)
@@ -87,8 +90,56 @@ class StaticObjectAgent(Go2ApproachAgent):
             )
         return result
 
+    async def _after_backtrack(self, plan, view):
+        """Pass only a designated transit cell with a known inbound view."""
+        search, frame = self.exploration, self.skills.frame
+        via = view.waypoint
+        if (
+            view.cell not in search.trail
+            or (view.cell, round(via.yaw_deg / 90) % 4) not in search.looked
+            or self.actions + 2 > self._exploration_limit
+            or search.coverage.moves + 2 > search.coverage.move_limit
+        ):
+            return
+        scan = await self._current(self.skills.read_map(), plan)
+        future = copy.deepcopy(search)
+        future.reached(view)
+        state = dict(
+            self.last_state,
+            position=frame.to_world(via.offset),
+            heading=frame.heading + math.radians(via.yaw_deg),
+        )
+        choices = future.candidates(frame, state, scan, self._search_height)
+        if len(choices) != 1 or choices[0].transit or choices[0].orientation is not None:
+            return
+        next_view = choices[0]
+        pair = transit_pair(self.mission, frame, self.last_state, scan, via.offset, next_view.waypoint.offset)
+        if pair:
+            return pair, next_view
+
     async def _navigate_view(self, plan, view, step, detector, *, subject_approach=False):
-        result = await super()._navigate_view(plan, view, step, detector, subject_approach=subject_approach)
+        if self.continuous_search and view.transit and step.skill == 'find' and not subject_approach:
+            continuation = await self._after_backtrack(plan, view)
+            if continuation:
+                self._backtrack = continuation[0], view
+                view = continuation[1]
+                self.active = view.waypoint.id
+                self.actions += 1
+        try:
+            result = await super()._navigate_view(
+                plan, view, step, detector, subject_approach=subject_approach
+            )
+        except TransitChanged:
+            if not self._backtrack:
+                raise
+            _, view = self._backtrack
+            self._backtrack = None
+            self.actions -= 1
+            self.active = view.waypoint.id
+            self.record('transit_fallback', plan.revision, waypoint=self.active)
+            return await super()._navigate_view(plan, view, step, detector)
+        finally:
+            self._backtrack = None
         if view.orientation is not None and step.skill == 'find':
             self._recheck_heading(self.last_state)
         return result
@@ -96,7 +147,14 @@ class StaticObjectAgent(Go2ApproachAgent):
     async def _move_to_view(self, plan, view, step, subject_approach):
         before = self.skills.waypoints_dispatched
         try:
-            await super()._move_to_view(plan, view, step, subject_approach)
+            if self._backtrack:
+                pair, transit = self._backtrack
+                await self._through(plan, pair, view.waypoint)
+                self.exploration.reached(transit)
+                # Preserve both legs for a later return with a different map.
+                self._return_route.insert(-1, transit.waypoint.offset)
+            else:
+                await super()._move_to_view(plan, view, step, subject_approach)
         except SkillError:
             if (
                 isinstance(self.exploration, OpenSearchMap)
@@ -127,9 +185,12 @@ class StaticObjectAgent(Go2ApproachAgent):
         if prechecked:
             obs, result, latency = prechecked
             prechecked = obs, verifier.first(obs, result), latency
+            self.show_candidate(obs, prechecked[1], '静止复核')
 
         async def check(target, observation):
-            return await verifier.check(target, observation, detector)
+            vote = await verifier.check(target, observation, detector)
+            self.show_candidate(observation, vote, '静止复核')
+            return vote
 
         matched = await super()._inspect_visual_target(plan, view_id, step, check, prechecked=prechecked)
         if (
@@ -148,6 +209,8 @@ class StaticObjectAgent(Go2ApproachAgent):
                 if self.exploration.last_map:
                     self.exploration.update_coverage(self.skills.frame, self.exploration.last_map)
         self._target_reference = verifier.reference if matched else None
+        if matched and verifier.reference and self.continuous_search:
+            self.candidate_snapshot = (*verifier.reference, '已确认')
         return matched
 
     async def _ground_conflict(self, plan, target, reference):

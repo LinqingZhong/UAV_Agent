@@ -1,6 +1,8 @@
 """Isolated worker for one previewed Go2 task. Started by LiveTasks."""
 
 import asyncio
+import base64
+import io
 import json
 import math
 import os
@@ -9,6 +11,8 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+
+from PIL import Image
 
 from uav_agent.instructions import Step
 from uav_agent.memory import MissionMemory
@@ -23,6 +27,7 @@ from uav_agent.unitree.open_search import (
     search_mission,
     track_bounds,
 )
+from uav_agent.unitree.return_route import TransitChanged
 from uav_agent.unitree.robot import Go2Skills, UnitreeRobot
 from uav_agent.unitree.task_map import TaskMap
 
@@ -116,17 +121,26 @@ class Monitored(UnitreeRobot):
         s = await self.state()
         dest = self.origin.to_local(position)
         length = math.dist(position[:2], s['position'][:2])
-        if length > mission.max_leg_m + 1e-6:
+        pair = self.transit_pair
+        if pair is None and length > mission.max_leg_m + 1e-6:
             raise SkillError('waypoint exceeds single-leg limit')
         if length < 0.10 and not turn_only:
             raise SkillError('already at requested position')
         m = await self.local_map()
+        if pair and (
+            turn_only
+            or pair.limit != mission.max_leg_m
+            or not pair.supported(self.origin, s, m)
+            or not all(mission.contains(self.origin.to_local(p)) for p in (pair.via, pair.end))
+        ):
+            raise TransitChanged('Go2 transit corridor changed before dispatch')
         gap = endpoint_clearance(m, position)
         # Distance is telemetry only. FAR and localPlanner own translation.
         log(
             'preview',
             target=position,
             relative=dest,
+            via=pair.via if pair else None,
             body_clearance_m=gap,
             leg_m=length,
             turn_only=turn_only,
@@ -161,6 +175,8 @@ class Skills(Go2Skills):
 
 
 class Search(StaticObjectAgent):
+    continuous_search = True
+    inspecting = False
     exploration_type = OpenSearchMap
     standoff_m = TREE_STANDOFF_M
 
@@ -168,6 +184,13 @@ class Search(StaticObjectAgent):
         if target == GREEN_TREE:
             return TreeVerifier(self.model)
         return super().verifier_for(target)
+
+    async def _inspect_visual_target(self, *args, **kwargs):
+        self.inspecting = True
+        try:
+            return await super()._inspect_visual_target(*args, **kwargs)
+        finally:
+            self.inspecting = False
 
     async def _move(self, plan, index, step):
         if step.skill == 'move':
@@ -178,6 +201,44 @@ class Search(StaticObjectAgent):
         if math.dist(self.skills.frame.position[:2], state['position'][:2]) < 0.10:
             return dict(status='completed', state=state, waypoint='home')
         return await super()._move(plan, index, step)
+
+
+class SearchDisplay:
+    """Keep one small, frame-aligned crop reference separate from live RGB."""
+
+    previous = thumbnail = None
+
+    def snapshot(self, agent, skills):
+        phase = None
+        if agent.inspecting:
+            phase = '静止复核 · 并行评估下一视点'
+        elif skills.turn_scan:
+            phase = '转向扫视 · 跟踪候选'
+        elif skills.arrival_scan:
+            phase = '到点预检' if skills.arrival_scan.vote_anchor else '行进搜索'
+        elif skills.robot.transit_pair:
+            phase = '中间航点连续通过'
+        candidate = agent.candidate_snapshot
+        if not candidate or not 0 <= time.time() - candidate[0].time_s < 4:
+            self.previous = self.thumbnail = None
+        elif candidate is not self.previous:
+            self.previous, self.thumbnail = candidate, None
+            obs, box, label = candidate
+            try:
+                with Image.open(io.BytesIO(obs.jpeg)) as image:
+                    image.draft('RGB', (240, 135))
+                    image.thumbnail((240, 135))
+                    buffer = io.BytesIO()
+                    image.convert('RGB').save(buffer, 'JPEG', quality=65)
+                self.thumbnail = dict(
+                    jpeg=base64.b64encode(buffer.getvalue()).decode('ascii'),
+                    box=box,
+                    label=label,
+                    captured=obs.time_s,
+                )
+            except (OSError, ValueError):
+                pass
+        return dict(phase=phase, sample=self.thumbnail)
 
 
 async def main():
@@ -225,6 +286,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token'), far
     agent.far_snapshot = far_snapshot
     agent.steps = steps
     path = [[0.0, 0.0, 0.0]]
+    display = SearchDisplay()
     heading = 0.0
 
     def publish(status, done=False, error=None):
@@ -257,6 +319,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token'), far
             bounds=track_bounds(path, events),
             obstacles=[],
             task_map=task_map.snapshot(agent.exploration),
+            search=None if done else display.snapshot(agent, skills),
         )
         if done:
             (folder / 'watch.json').write_text(json.dumps(d, ensure_ascii=False), encoding='utf8')

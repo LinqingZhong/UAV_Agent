@@ -76,6 +76,7 @@ class UnitreeRobot:
         self._completed = None
         self._dispatch_generation = 0
         self.turn_anchor = None
+        self.transit_pair = None
 
     def validate_steps(self, steps):
         for step in steps:
@@ -234,6 +235,7 @@ class UnitreeRobot:
             planner={'ready': True},
             observation_turn=self.execution == 'live' and 'observation_turn' in raw.get('capabilities', []),
             linear_velocity=motion.get('velocity_mps'),
+            forwarding=(raw.get('chassis') or {}).get('forwarding'),
             battery_fraction=battery,
             navigation=navigation,
             mode=motion.get('mode'),
@@ -312,6 +314,20 @@ class UnitreeRobot:
         if abs(target[2] - pose['position'][2]) > 0.15:
             raise SkillError('Go2 requires a planar waypoint at body height')
         # MissionFrame has already rotated the offset. The Go2 planner uses map == odom.
+        points = [target]
+        pair = self.transit_pair
+        if pair is not None:
+            if (
+                self.execution != 'live'
+                or observe_yaw is not None
+                or self.approach_epoch
+                or self.approach_target is not None
+                or self.turn_anchor is not None
+                or tuple(target) != tuple(pair.end)
+                or not pair.bounded(pose)
+            ):
+                raise SkillError('invalid Go2 transit dispatch')
+            points.insert(0, pair.via)
         self._check_dispatch()
         self._dispatch_generation += 1
         self._idle = False
@@ -321,7 +337,7 @@ class UnitreeRobot:
         try:
             job = await asyncio.to_thread(
                 self.client.follow_waypoints,
-                [target],
+                points,
                 frame='map',
                 task_id=self._pending_task,
                 execution=self.execution,
@@ -442,6 +458,7 @@ class Go2Skills(RobotSkills):
             raise ValueError('Go2 skills require a Unitree adapter and a ground-only profile')
         super().__init__(robot, profile, mission)
         self.turn_scan = None
+        self.arrival_scan = None
         self.bearing_monitor = None
 
     async def get_state(self) -> dict:
@@ -462,6 +479,8 @@ class Go2Skills(RobotSkills):
             kwargs['reconsider'] = self.turn_scan.progress
         elif self.bearing_monitor is not None:
             kwargs['reconsider'] = self.bearing_monitor
+        elif self.arrival_scan is not None and not kwargs.get('reconsider'):
+            kwargs['reconsider'] = self.arrival_scan.progress
         return await super().wait_waypoint(goal, position, yaw, view_pose=False, **kwargs)
 
     async def _wait_observation(self, goal, position, timeout_s):

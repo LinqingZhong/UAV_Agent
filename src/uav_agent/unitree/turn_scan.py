@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import time
 
 from ..robot import RobotUnavailable, SkillError
 
@@ -19,17 +20,30 @@ class TurnScan:
         self.worker = None
         self.latest = None
         self.best = None
+        self.negative = None
+        self.ambiguous = False
+        self.checkpoint_sampled = False
         self.seen = set()
 
     async def progress(self, goal, state):
         # Called only by wait_waypoint on an executing, owned goal. Never replace it.
         angle = state['heading']
-        if (
-            len(self.seen) >= 7
-            or separation(angle, self.last) < self.interval
-            or separation(angle, self.end) < math.radians(7)
+        near_checkpoint = (
+            getattr(self.agent, 'continuous_search', False)
+            and self.view_id.endswith('_scan')
+            and not self.checkpoint_sampled
+            and not self.ambiguous
+            and separation(angle, self.end) <= math.radians(9)
+            and (self.worker is None or self.worker.done())
+        )
+        if len(self.seen) >= 7 or (
+            not near_checkpoint
+            and (
+                separation(angle, self.last) < self.interval or separation(angle, self.end) < math.radians(7)
+            )
         ):
             return
+        self.checkpoint_sampled |= near_checkpoint
         try:
             # Go2 RGB has no exposure-synchronized pose. observe() checks odometry
             # before and after the request. Never use this pose for metric fusion.
@@ -65,6 +79,12 @@ class TurnScan:
         while self.latest is not None:
             (obs, image), self.latest = self.latest, None
             result = await self.agent._current(self.detector(self.target, obs), self.plan)
+            if result.uncertain or getattr(result, 'reframe', False) or result.box or result.confirmed:
+                self.ambiguous = True
+                if hasattr(self.agent, 'show_candidate'):
+                    self.agent.show_candidate(obs, result, '扫视候选')
+            else:
+                self.negative = obs
             note = getattr(self.agent, '_note_search_frame', None)
             if note:
                 note(obs)
@@ -84,6 +104,20 @@ class TurnScan:
                 rank = (int(result.confirmed), -separation(obs.heading, self.end))
                 if self.best is None or rank > self.best[0]:
                     self.best = rank, obs.heading
+
+    def clear_at(self, state):
+        obs = self.negative
+        received = obs.metadata.get('received_unix_s') if obs else None
+        return bool(
+            obs
+            and not self.ambiguous
+            and obs.epoch == state.get('odom_epoch')
+            and math.dist(obs.pose, state['position']) <= 0.04
+            and separation(obs.heading, state['heading']) <= math.radians(8)
+            and isinstance(received, (float, int))
+            and 0 <= obs.time_s - received <= 0.14
+            and 0 <= time.time() - received <= 1.5
+        )
 
     async def finish(self):
         # An in-flight model call owns the GPU. Only discard unstarted hints;
