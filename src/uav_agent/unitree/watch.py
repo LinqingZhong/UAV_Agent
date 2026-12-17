@@ -108,6 +108,8 @@ def main(argv=None):
                 from .far_monitor import FarMonitor
 
                 server.far = FarMonitor(args.far_ssh, fleet.devices[spec['id']].link, ROOT)
+            if args.jetson:
+                agent.far_snapshot = server.far.snapshot
             server.serve_forever()
     finally:
         fleet.close()

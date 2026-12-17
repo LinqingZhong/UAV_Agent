@@ -12,7 +12,7 @@ from ..robot import Observation, SkillError
 from .box_registration import register_box
 from .object_vision import comparable, is_surface_target, same_region, visual_description
 from .open_search import OpenSearchMap
-from .planner_approach import Go2ApproachAgent
+from .planner_approach import STANDOFF_TOLERANCE_M, Go2ApproachAgent
 from .projection_fusion import GroundContradiction, WeakDepth, project_region, projected_fix
 from .tree_alignment import (
     CENTER_RAD,
@@ -223,15 +223,31 @@ class StaticObjectAgent(Go2ApproachAgent):
             self._aim_xy = self._aim_heading = None
             self._target_reference = None
 
-    async def _after_approach_leg(self, plan, target, stamp, anchor, epoch):
-        # A static object already has a map coordinate. Do not require another
-        # VLM vote or another set of foliage returns for each short leg.
-        state = await self._current(self.skills._localized(moving=True), plan)
+    async def _face_target(self, plan, state, anchor, stamp, epoch):
         bearing = target_bearing(state, anchor, None)
-        if abs(math.remainder(bearing - state['heading'], math.tau)) > CENTER_RAD:
+        error = math.remainder(bearing - state['heading'], math.tau)
+        # Use the measured stopping pose, not the requested waypoint or the direction of travel.
+        if abs(error) > math.radians(5):
             turn = ViewChange(bearing, stamp, epoch.removeprefix('static:'), state, True)
             await self._change_view(plan, turn, 'fixed_' + str(self.skills.waypoints_dispatched))
             state = await self._current(self.skills._localized(moving=True), plan)
+            bearing = target_bearing(state, anchor, None)
+        residual = math.remainder(bearing - state['heading'], math.tau)
+        self.record(
+            'approach_alignment',
+            plan.revision,
+            bearing_rad=bearing,
+            initial_error_deg=math.degrees(error),
+            final_error_deg=math.degrees(residual),
+        )
+        if not math.isfinite(residual) or abs(residual) > CENTER_RAD:
+            raise SkillError('target not centered after approach turn')
+        return state, bearing
+
+    async def _after_approach_leg(self, plan, target, stamp, anchor, epoch):
+        # Keep the fixed anchor through a detour even when the camera briefly looks away.
+        state = await self._current(self.skills._localized(moving=True), plan)
+        state, bearing = await self._face_target(plan, state, anchor, stamp, epoch)
         scan = await self._current(self.skills.robot.local_map(), plan)
         if (
             scan.get('status') != 'ready'
@@ -459,5 +475,12 @@ class StaticObjectAgent(Go2ApproachAgent):
                 skew_ms=packet['skew_ms'],
                 reason='stationary lidar',
             )
-            return xy, 'static:' + packet['epoch'], ts, state
+            epoch = 'static:' + packet['epoch']
+            # Already in range on first sight, without a translation leg.
+            if (
+                alignment.allow_steps
+                and abs(math.dist(state['position'][:2], xy) - self.standoff_m) <= STANDOFF_TOLERANCE_M
+            ):
+                state, _ = await self._face_target(plan, state, xy, ts, epoch)
+            return xy, epoch, ts, state
         raise SkillError('no usable observation or supported approach direction')

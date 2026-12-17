@@ -185,7 +185,7 @@ async def main():
         await run_task(port)
 
 
-async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
+async def run_task(port, model=None, token_file=Path('.venv/unitree.token'), far_snapshot=None):
     robot = Monitored(
         '127.0.0.1',
         port,
@@ -222,6 +222,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
     memory = MissionMemory(folder)
     inbox = PlanInbox(Assignment(1, 'execute'))
     agent = Search(skills, model, inbox, memory, trace_views=True)
+    agent.far_snapshot = far_snapshot
     agent.steps = steps
     path = [[0.0, 0.0, 0.0]]
     heading = 0.0
@@ -323,7 +324,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
         memory.close()
 
 
-def launch(args, *, onboard_model=None, token_file=None):
+def launch(args, *, onboard_model=None, token_file=None, far_snapshot=None):
     global uid, folder, stop, instruction, steps, mission, execute, begin, task_map
     if len(args) != 2 or args[0] not in ('--execute', '--check') or not re.fullmatch('[0-9a-f]{12}', args[1]):
         raise ValueError('expected operation and task id')
@@ -341,7 +342,7 @@ def launch(args, *, onboard_model=None, token_file=None):
         if onboard_model is None:
             asyncio.run(main())
         else:
-            asyncio.run(run_task(8810, onboard_model, token_file))
+            asyncio.run(run_task(8810, onboard_model, token_file, far_snapshot))
     except Exception as exc:
         (folder / 'error.txt').write_text(str(exc)[:300], encoding='utf8')
         raise
