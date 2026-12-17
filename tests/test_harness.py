@@ -185,6 +185,14 @@ class RecordedRoom(RoomRobot):
         await super().hold()
 
 
+class RoomRobotTests(unittest.TestCase):
+    def test_return_segment_ends_at_exact_waypoint(self):
+        start, home = (0.0, 1.3, 0.9), (0.0, 0.0, 0.9)
+        points = list(RoomRobot._segment_points(start, home, sample_m=0.1))
+        self.assertEqual(len(points), 13)
+        self.assertEqual(points[-1], home)
+
+
 class HarnessTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -349,8 +349,9 @@ class RoomRobot:
     @staticmethod
     def _segment_points(start: tuple, end: tuple, sample_m: float = 0.04):
         count = max(1, math.ceil(math.dist(start, end) / sample_m))
-        for index in range(1, count + 1):
+        for index in range(1, count):
             yield tuple(a + (b - a) * index / count for a, b in zip(start, end))
+        yield end
 
     def metrics(self) -> dict:
         segments = list(zip(self.history, self.history[1:]))
