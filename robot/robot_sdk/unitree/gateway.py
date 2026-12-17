@@ -57,6 +57,9 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         data['capabilities'].append('map3d')
                     if routes.drive is not None:
                         data['capabilities'].append('velocity')
+                        via = getattr(routes.backend, 'via_client', None)
+                        if via is not None and via.server_is_ready():
+                            data['capabilities'].append('return_via')
                         if lidar and callable(getattr(routes.drive, 'turn', None)):
                             data['capabilities'].append('observation_turn')
                             data['capabilities'].append('search_sweep')

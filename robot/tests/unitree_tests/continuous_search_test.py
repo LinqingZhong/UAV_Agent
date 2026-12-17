@@ -277,6 +277,30 @@ class ContinuousSearchTests(unittest.IsolatedAsyncioTestCase):
             await agent._through(self.plan, self.pair(), self.wp)
         self.assertIsNone(self.skills.robot.transit_pair)
 
+    async def test_only_intermediate_return_legs_can_request_short_hold(self):
+        agent = Search.__new__(Search)
+        agent.skills, agent.record, agent._current = self.skills, Mock(), current
+        agent.mission, agent.last_state = self.mission, self.state
+        self.skills.robot.execution = 'live'
+        self.skills.profile = NS(capabilities={'map3d'})
+        self.skills.requires_free_space = False
+        home, via = (3.4, 0, 0), (2, 0, 0)
+        agent._return_route = [home, via, (0.94, 0, 0)]
+        self.map['ground'] = []
+        requests = []
+
+        async def visit(plan, wp):
+            requests.append((wp.offset, self.skills.robot.return_via_target))
+            agent.last_state = dict(self.state, position=self.frame.to_world(wp.offset))
+
+        agent._navigate_waypoint = visit
+        await agent._follow_return_route(self.plan)
+        self.assertEqual(requests, [(via, self.frame.to_world(via)), (home, None)])
+        agent._navigate_waypoint = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await agent._return_leg(self.plan, via, True)
+        self.assertIsNone(self.skills.robot.return_via_target)
+
     async def test_return_batches_once_and_only_retries_a_predispatch_change(self):
         agent = Search.__new__(Search)
         agent.skills, agent.record, agent._current = self.skills, Mock(), current

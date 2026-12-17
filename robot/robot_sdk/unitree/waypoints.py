@@ -18,6 +18,7 @@ def route_params(params):
         'sweep_rate_rad_s',
         'approach_epoch',
         'approach_target',
+        'return_via',
     }:
         raise ValueError('unknown waypoint parameter')
     frame = params.get('frame')
@@ -42,6 +43,17 @@ def route_params(params):
     if execution not in ('preview', 'live'):
         raise ValueError('execution must be preview or live')
     result = {'frame': frame, 'points': normalized, 'task_id': task_id, 'execution': execution}
+    if 'return_via' in params:
+        if (
+            params['return_via'] is not True
+            or frame != 'map'
+            or execution != 'live'
+            or not task_id
+            or len(points) > 2
+            or set(params) - {'frame', 'points', 'execution', 'task_id', 'return_via'}
+        ):
+            raise ValueError('expected a live map return via job with one or two points')
+        result['return_via'] = True
     if 'approach_epoch' in params:
         epoch = params['approach_epoch']
         if (
@@ -320,8 +332,11 @@ class WaypointAction(OdometryFeed):
         self.approach_client = ActionClient(
             node, FollowWaypoints, namespace.rstrip('/') + '/follow_static_approach'
         )
+        self.via_client = ActionClient(node, FollowWaypoints, namespace.rstrip('/') + '/follow_return_via')
 
     def route_client(self, params):
+        if params.get('return_via') and self.via_client.server_is_ready():
+            return self.via_client
         # Older executors retain the stricter entry radius. Never resend a dispatched route.
         if 'approach_target' in params and self.approach_client.server_is_ready():
             return self.approach_client

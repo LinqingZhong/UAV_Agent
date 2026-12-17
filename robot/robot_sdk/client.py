@@ -273,8 +273,11 @@ class UnitreeClient(RobotClient):
         sweep_rate_rad_s=None,
         approach_epoch=None,
         approach_target=None,
+        return_via=False,
     ):
         params = {'points': list(points), 'frame': frame}
+        if return_via:
+            params['return_via'] = True
         if approach_epoch is not None:
             params['approach_epoch'] = approach_epoch
         if approach_target is not None:

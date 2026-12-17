@@ -98,7 +98,7 @@ class Go2InstructionAgent(InstructionAgent):
                         destination = index - 1 if len(parts) == 1 else index
                         self.active = f'home_leg_{destination}_through'
                         try:
-                            await self._through(plan, pair, Waypoint(self.active, following, 0.0))
+                            await self._return_leg(plan, following, destination > stop_index, pair)
                         except TransitChanged:
                             self.record('transit_fallback', plan.revision, waypoint=self.active)
                         else:
@@ -106,8 +106,22 @@ class Go2InstructionAgent(InstructionAgent):
                             continue
                 for part, offset in enumerate(parts):
                     self.active = f'home_leg_{index}_{part}'
-                    await self._navigate_waypoint(plan, Waypoint(self.active, offset, 0.0))
+                    via = index > stop_index or part + 1 < len(parts)
+                    await self._return_leg(plan, offset, via)
             index -= 1
+
+    async def _return_leg(self, plan, offset, intermediate, pair=None):
+        robot = self.skills.robot
+        waypoint = Waypoint(self.active, offset, 0.0)
+        if intermediate and self.continuous_search:
+            robot.return_via_target = self.skills.frame.to_world(offset)
+        try:
+            if pair:
+                await self._through(plan, pair, waypoint)
+            else:
+                await self._navigate_waypoint(plan, waypoint)
+        finally:
+            robot.return_via_target = None
 
     async def _through(self, plan, pair, waypoint):
         robot = self.skills.robot

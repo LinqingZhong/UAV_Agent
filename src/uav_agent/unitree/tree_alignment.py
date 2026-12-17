@@ -4,9 +4,11 @@ import math
 from dataclasses import dataclass
 
 from ..robot import SkillError
-from .open_search import DISPATCH_MARGIN_M, OCCUPIED_RADIUS_M
+from .open_search import DISPATCH_MARGIN_M
+from .return_route import supported_stop
 
 CENTER_RAD = math.radians(9)
+OBSERVATION_RESERVE_M = 0.15
 
 
 def camera_error(box):
@@ -29,8 +31,8 @@ class ViewChange:
     remembered: bool = False
 
 
-def observation_step(scan, change, max_leg):
-    """Match the waypoint occupancy test. FAR and localPlanner choose the path."""
+def observation_step(scan, change, max_leg, contains=None):
+    """Prefer forward progress with room to turn. FAR and localPlanner choose the path."""
     pos = change.state['position']
     if (
         scan.get('status') != 'ready'
@@ -40,14 +42,26 @@ def observation_step(scan, change, max_leg):
         or not -0.25 <= scan['stamp_s'] - change.stamp <= 6
     ):
         raise SkillError('observation map is stale or inconsistent')
-    c, s = math.cos(change.heading), math.sin(change.heading)
-    for length in (1.25, 1.0, 0.75, 0.50, 0.35, 0.25, 0.20):
+    choices = []
+    for length in (1.25, 1.0, 0.75, 0.50, 0.35, 0.25):
         if length > max_leg - DISPATCH_MARGIN_M or (change.remembered and length > 0.75):
             continue
-        end = (pos[0] + length * c, pos[1] + length * s, pos[2])
-        if not any(math.dist(end, voxel) < OCCUPIED_RADIUS_M for voxel in scan['occupied']):
-            return end
-    raise SkillError('no unoccupied observation waypoint toward target')
+        # Keep the optical bearing fixed until a fresh depth observation is available.
+        # Limit sideways displacement to avoid losing the target through parallax.
+        for angle in (0, -5, 5, -10, 10, -15, 15, -20, 20):
+            delta = math.radians(angle)
+            lateral = length * abs(math.sin(delta))
+            if lateral > 0.33 or (change.remembered and angle):
+                continue
+            direction = change.heading + delta
+            end = (pos[0] + length * math.cos(direction), pos[1] + length * math.sin(direction), pos[2])
+            if contains and not contains(end):
+                continue
+            if supported_stop(scan, change.state, end, OBSERVATION_RESERVE_M):
+                choices.append((length * math.cos(delta) - lateral, end))
+    if not choices:
+        raise SkillError('no supported observation waypoint with turn clearance')
+    return max(choices, key=lambda choice: choice[0])[1]
 
 
 class TreeAlignment:

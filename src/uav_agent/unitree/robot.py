@@ -78,6 +78,9 @@ class UnitreeRobot:
         self.turn_anchor = None
         self.sweep_rate = None
         self.transit_pair = None
+        self.return_via_target = None
+        self.return_via_checked = False
+        self.observation_epoch = None
 
     def validate_steps(self, steps):
         for step in steps:
@@ -321,6 +324,17 @@ class UnitreeRobot:
             raise SkillError('Go2 requires a planar waypoint at body height')
         # MissionFrame has already rotated the offset. The Go2 planner uses map == odom.
         points = [target]
+        via = self.return_via_checked and 'return_via' in raw.get('capabilities', ())
+        if via and (
+            self.execution != 'live'
+            or self.return_via_target is None
+            or math.dist(target, self.return_via_target) > 1e-5
+            or observe_yaw is not None
+            or self.approach_epoch
+            or self.approach_target is not None
+            or self.turn_anchor is not None
+        ):
+            raise SkillError('invalid Go2 return via dispatch')
         pair = self.transit_pair
         if pair is not None:
             if (
@@ -348,6 +362,7 @@ class UnitreeRobot:
                 task_id=self._pending_task,
                 execution=self.execution,
                 observe_yaw_rad=observe_yaw,
+                **({'return_via': True} if via else {}),
                 **(
                     {'sweep_rate_rad_s': self.sweep_rate}
                     if observe_yaw is not None and self.sweep_rate is not None

@@ -32,7 +32,7 @@ class Recorder(Node):
         self.index = self.last_sample = None
         self.feedback_indices = {}
         self.start_ns = 0
-        for name in ('follow_waypoints', 'follow_static_approach'):
+        for name in ('follow_waypoints', 'follow_static_approach', 'follow_return_via'):
             action = f'{namespace}/{name}/_action/'
             self.create_subscription(
                 GoalStatusArray, action + 'status', self.status, qos_profile_action_status_default

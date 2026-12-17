@@ -27,7 +27,7 @@ from uav_agent.unitree.open_search import (
     search_mission,
     track_bounds,
 )
-from uav_agent.unitree.return_route import TransitChanged
+from uav_agent.unitree.return_route import TransitChanged, supported_stop
 from uav_agent.unitree.robot import Go2Skills, UnitreeRobot
 from uav_agent.unitree.task_map import TaskMap
 
@@ -35,6 +35,7 @@ from .capture_window import CaptureWindow
 from .live_tasks import GREEN_TREE, MODEL_PATH
 from .static_object import StaticObjectAgent
 from .static_tree import TreeVerifier
+from .tree_alignment import OBSERVATION_RESERVE_M
 
 root = Path('outputs/tree-check')
 MIN_BATTERY = 0.15
@@ -147,6 +148,16 @@ class Monitored(UnitreeRobot):
         ):
             raise TransitChanged('Go2 transit corridor changed before dispatch')
         gap = endpoint_clearance(m, position)
+        if self.observation_epoch is not None and (
+            m['epoch'] != self.observation_epoch or not supported_stop(m, s, position, OBSERVATION_RESERVE_M)
+        ):
+            raise SkillError('observation turn clearance changed before dispatch')
+        via = (
+            self.return_via_target is not None
+            and math.dist(position[:2], self.origin.position[:2]) > 0.30
+            and length > 0.25
+            and supported_stop(m, s, position, 0.15)
+        )
         # Distance is telemetry only. FAR and localPlanner own translation.
         log(
             'preview',
@@ -154,6 +165,7 @@ class Monitored(UnitreeRobot):
             relative=dest,
             via=pair.via if pair else None,
             body_clearance_m=gap,
+            return_via=via,
             leg_m=length,
             turn_only=turn_only,
             max_leg_m=mission.max_leg_m,
@@ -161,7 +173,11 @@ class Monitored(UnitreeRobot):
         if stop.exists() or time.monotonic() - begin > mission.timeout_s + 15:
             raise RobotUnavailable('cancelled or expired')
         started = time.monotonic()
-        job = await super().goal(position, yaw, turn_only=turn_only)
+        self.return_via_checked = via
+        try:
+            job = await super().goal(position, yaw, turn_only=turn_only)
+        finally:
+            self.return_via_checked = False
         log('accepted', elapsed=time.monotonic() - started, job=job)
         return job
 
@@ -183,6 +199,10 @@ class Skills(Go2Skills):
         log('arrival', id=goal['id'], error=error, state=state)
         if error > 0.25:
             raise RobotUnavailable('arrival error exceeds 25 cm')
+        if goal.get('params', {}).get('return_via'):
+            if error > 0.20 or not supported_stop(await self.robot.local_map(), state, state['position'], 0):
+                raise SkillError('return via position or clearance not verified')
+            log('return_via_verified', id=goal['id'], error=error)
         return state
 
 

@@ -7,6 +7,27 @@ from ..robot import SkillError
 from .open_search import DISPATCH_MARGIN_M, envelope
 
 
+def supported_stop(scan, state, point, reserve):
+    """Check a stopping site only. FAR and localPlanner still own the path."""
+    voxel = scan.get('voxel_m', 0)
+    if not (
+        scan.get('status') == 'ready'
+        and scan.get('epoch')
+        and scan.get('frame_id') == 'odom'
+        and 0 < voxel <= 0.30
+        and scan.get('ground')
+        and scan.get('occupied')
+        and math.dist(scan['position'], state['position']) <= 0.08
+        and abs(scan['stamp_s'] - state['odom_stamp_s']) <= 0.5
+    ):
+        return False
+    xy = point[:2]
+    radius = envelope(voxel) + reserve
+    return any(math.dist(xy, p[:2]) <= min(0.36, 0.15 + 1.4 * voxel) for p in scan['ground']) and all(
+        math.dist(xy, p[:2]) >= radius for p in scan['occupied']
+    )
+
+
 class TransitChanged(SkillError):
     """The combined corridor failed revalidation before any job was sent."""
 

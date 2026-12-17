@@ -1502,6 +1502,7 @@ function renderTask(state) {
     else if (state.live_watch && event === "moving_observation") item("行进预判", d.candidate ? "发现候选，等待静止复核" : "未确认");
     else if (state.live_watch && event === "settling_reused") item("到点预检", "已复用停稳期间的首帧");
     else if (state.live_watch && event === "capture_dwell_reused") item("接近测距", "已确认停稳，使用新采集的图像和点云");
+    else if (state.live_watch && event === "observation_site") item("换位选点", "距离 " + d.distance_m.toFixed(2) + " m · 转向净空余量 " + d.turn_margin_m.toFixed(2) + " m");
     else if (state.live_watch && event === "scan_continued") item("连续扫视", "中间方向无候选，继续转向");
     else if (state.live_watch && event === "sweep_started") item("连续扫视", "计划转角 " + d.degrees + "°");
     else if (state.live_watch && event === "sweep_stopped") item("扫视停稳", (d.reason === "candidate" ? "出现候选，静止复核" : "保留漂移余量") + " · 已转 " + d.swept_deg + "°");

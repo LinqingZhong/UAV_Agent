@@ -379,7 +379,17 @@ class StaticObjectAgent(Go2ApproachAgent):
         dest = pos
         if not change.turn:
             scan = await self._current(robot.local_map(), plan)
-            dest = observation_step(scan, change, self.mission.max_leg_m)
+            dest = observation_step(
+                scan, change, self.mission.max_leg_m, lambda p: self.mission.contains(frame.to_local(p))
+            )
+            self.record(
+                'observation_site',
+                plan.revision,
+                distance_m=math.dist(pos, dest),
+                turn_margin_m=endpoint_clearance(scan, dest),
+                lateral_m=(dest[1] - pos[1]) * math.cos(change.heading)
+                - (dest[0] - pos[0]) * math.sin(change.heading),
+            )
         local = frame.to_local(dest)
         yaw = math.degrees(math.remainder(change.heading - frame.heading, math.tau))
         if not self.mission.contains(local):
@@ -398,6 +408,7 @@ class StaticObjectAgent(Go2ApproachAgent):
         )
         self._assert_current(plan)
         robot.approach_epoch = None if change.turn else 'static:' + change.epoch
+        robot.observation_epoch = None if change.turn else change.epoch
         try:
             await self._navigate_waypoint(
                 plan,
@@ -406,6 +417,7 @@ class StaticObjectAgent(Go2ApproachAgent):
                 view_pose=not change.turn,
             )
         finally:
+            robot.observation_epoch = None
             robot.approach_epoch = None
         # FAR controls the arrival yaw. Restore the line of sight before reacquiring.
         state = await self._current(self.skills._localized(moving=True), plan)
