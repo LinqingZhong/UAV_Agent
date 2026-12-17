@@ -8,6 +8,8 @@ import numpy as np
 from ..robot import SkillError
 from .open_search import BODY_RADIUS_M, DISPATCH_MARGIN_M, envelope
 
+STOP_ALLOWANCE_M = 0.15
+
 
 def far_obstacles(snapshot, position, now):
     """Optional additional veto from the existing decimated FAR monitor, never a free-space proof."""
@@ -29,8 +31,8 @@ def far_obstacles(snapshot, position, now):
         return None
 
 
-def select_site(scan, state, target, epoch, direct, standoff, max_leg, contains, far=None):
-    """Try the original point, then the near side of the standoff circle, then a shorter leg."""
+def select_site(scan, state, target, epoch, direct, standoff, max_leg, contains, far=None, *, relocate=False):
+    """Rank all supported stops. A single relocation requires the full stopping margin."""
     pos = state['position']
     if not (
         scan.get('status') == 'ready'
@@ -54,16 +56,17 @@ def select_site(scan, state, target, epoch, direct, standoff, max_leg, contains,
     ):
         raise SkillError('missing ground or invalid approach map')
 
-    def clear(point):
+    def margin(point):
         # Check the stopping area only. Sampling the straight corridor here would veto valid detours.
         if not contains(point) or math.dist(point, pos) > max_leg - DISPATCH_MARGIN_M + 1e-9:
-            return False
+            return -math.inf
         xy = point[:2]
         if not np.any(np.hypot(*(ground - xy).T) <= support):
-            return False
-        if np.any(np.hypot(*(obstacles - xy).T) < radius):
-            return False
-        return far is None or not np.any(np.hypot(*(far - xy).T) < BODY_RADIUS_M + 0.01)
+            return -math.inf
+        gap = float(np.min(np.hypot(*(obstacles - xy).T))) - radius
+        if far is not None and len(far):
+            gap = min(gap, float(np.min(np.hypot(*(far - xy).T))) - BODY_RADIUS_M - 0.01)
+        return gap
 
     def open_view(point):
         # Prefer an unobstructed view *from the stop to the object*. Ignore returns
@@ -77,22 +80,35 @@ def select_site(scan, state, target, epoch, direct, standoff, max_leg, contains,
     bearing = math.atan2(target[1] - pos[1], target[0] - pos[0])
     distance = math.dist(pos[:2], target)
     if distance - standoff <= max_leg - DISPATCH_MARGIN_M:
-        fallback = (direct, 'direct') if clear(direct) else None
-        if fallback and open_view(direct):
-            return fallback
-        for angle in range(5, 61, 5):
-            for sign in (-1, 1):
-                yaw = bearing + math.radians(sign * angle)
-                point = (target[0] - standoff * math.cos(yaw), target[1] - standoff * math.sin(yaw), pos[2])
-                if not clear(point):
-                    continue
-                if open_view(point):
-                    return point, 'side'
-                fallback = fallback or (point, 'side')
-        if fallback:
-            return fallback
-    elif clear(direct):
+        choices = []
+        for angle in range(-60, 61, 5):
+            yaw = bearing + math.radians(angle)
+            point = (target[0] - standoff * math.cos(yaw), target[1] - standoff * math.sin(yaw), pos[2])
+            if not angle and not relocate:
+                point = direct
+            spare = margin(point)
+            length = math.dist(point, pos)
+            if spare < 0 or length < 0.10:
+                continue
+            visible = open_view(point)
+            if relocate and not (visible and spare >= STOP_ALLOWANCE_M and 0.35 <= length <= 0.85):
+                continue
+            # The incoming chord estimates the final tangent until FAR has a path.
+            incoming = math.atan2(point[1] - pos[1], point[0] - pos[0])
+            turn = abs(math.remainder(yaw - incoming, math.tau))
+            entry = abs(math.remainder(incoming - state.get('heading', bearing), math.tau))
+            risk = max(0.0, 1 - spare / STOP_ALLOWANCE_M)
+            # A straight, already aligned arrival needs less rotation allowance.
+            weight = 0.8 if turn + entry < math.radians(5) else 1.6
+            cost = weight * risk + turn + 0.25 * entry + 0.35 * length
+            choices.append(((not visible, cost), point, 'side' if angle or relocate else 'direct'))
+        if choices:
+            _, best, kind = min(choices, key=lambda choice: choice[0])
+            return best, kind
+    elif not relocate and margin(direct) >= 0:
         return direct, 'direct'
+    if relocate:
+        raise SkillError('no nearby stop with room to turn')
     # Make measured progress and re-check the original anchor after arriving.
     # Do not spend a leg on a point within the arrival tolerance.
     length = math.dist(pos, direct)
@@ -101,7 +117,7 @@ def select_site(scan, state, target, epoch, direct, standoff, max_leg, contains,
             yaw = bearing + math.radians(angle)
             point = (pos[0] + length * math.cos(yaw), pos[1] + length * math.sin(yaw), pos[2])
             remaining = math.dist(point[:2], target)
-            if standoff <= remaining <= distance - 0.20 and clear(point):
+            if standoff <= remaining <= distance - 0.20 and margin(point) >= 0:
                 return point, 'forward'
         length -= 0.20
     raise SkillError('no supported forward approach waypoint with body clearance')

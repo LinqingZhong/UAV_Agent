@@ -76,3 +76,57 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RobotUnavailable):
             await self.robot.finish_observation('a')
         self.assertEqual(self.robot._job_id, 'a')
+
+    def racing_stop(self):
+        raw = self.robot._snapshot.return_value
+        active = raw['active_job']
+        active['params']['task_id'] = 'ours'
+        active['goal_id'] = 'ros-goal'
+        self.robot._snapshot.side_effect = [
+            raw,
+            dict(raw, active_job=None, chassis=dict(raw['chassis'], forwarding=False)),
+        ]
+        self.robot.client.cancel_job.return_value = dict(
+            active, cancel_requested=True, already_canceling=False
+        )
+        receipt = dict(
+            active, phase='canceled', status='error', result=dict(ros_status=4, missed_waypoints=[])
+        )
+        self.robot.client.wait_job.return_value = receipt
+        return receipt
+
+    async def test_ros_completed_during_owned_stop(self):
+        self.racing_stop()
+        with patch('asyncio.sleep', new=AsyncMock()):
+            held = await self.skills.wait_waypoint(self.goal, (0, 0, 0.3), 0, view_pose=True)
+        self.assertEqual(held['stopped_job'], 'a')
+        self.assertIsNone(self.robot._job_id)
+
+    async def test_racing_stop_rejects_changed_goal(self):
+        self.racing_stop()['goal_id'] = 'another'
+        with self.assertRaises(RobotUnavailable):
+            await self.robot.finish_observation('a')
+
+    async def test_racing_stop_rejects_missed_waypoints(self):
+        self.racing_stop()['result']['missed_waypoints'] = [0]
+        with self.assertRaises(RobotUnavailable):
+            await self.robot.finish_observation('a')
+
+    async def test_external_cancel_is_not_arrival(self):
+        self.racing_stop()
+        self.robot.client.cancel_job.return_value['already_canceling'] = True
+        with self.assertRaises(RobotUnavailable):
+            await self.robot.finish_observation('a')
+
+    async def test_racing_stop_rejects_displacement(self):
+        self.racing_stop()
+        self.skills._localized.side_effect = [
+            pose(1),
+            pose(1.5),
+            pose(2),
+            dict(pose(2.1, 0.22), navigation={}),
+        ]
+        from uav_agent.robot import SkillError
+
+        with patch('asyncio.sleep', new=AsyncMock()), self.assertRaises(SkillError):
+            await self.skills.wait_waypoint(self.goal, (0, 0, 0.3), 0, view_pose=True)

@@ -11,7 +11,7 @@ from ..models import Detection
 from ..robot import Observation, SkillError
 from .box_registration import register_box
 from .object_vision import comparable, is_surface_target, same_region, visual_description
-from .open_search import OpenSearchMap
+from .open_search import OpenSearchMap, endpoint_clearance
 from .planner_approach import STANDOFF_TOLERANCE_M, Go2ApproachAgent
 from .projection_fusion import GroundContradiction, WeakDepth, project_region, projected_fix
 from .tree_alignment import (
@@ -196,6 +196,7 @@ class StaticObjectAgent(Go2ApproachAgent):
         if step.skill != 'approach_target':
             return await super()._execute_step(plan, index, step)
         self._aim_xy = self._aim_heading = None
+        self._relocated = False
         last = None
 
         async def monitor(goal, state):
@@ -247,7 +248,6 @@ class StaticObjectAgent(Go2ApproachAgent):
     async def _after_approach_leg(self, plan, target, stamp, anchor, epoch):
         # Keep the fixed anchor through a detour even when the camera briefly looks away.
         state = await self._current(self.skills._localized(moving=True), plan)
-        state, bearing = await self._face_target(plan, state, anchor, stamp, epoch)
         scan = await self._current(self.skills.robot.local_map(), plan)
         if (
             scan.get('status') != 'ready'
@@ -255,6 +255,29 @@ class StaticObjectAgent(Go2ApproachAgent):
             or 'static:' + scan['epoch'] != epoch
         ):
             raise SkillError('fixed target map changed')
+        gap = endpoint_clearance(scan, state['position'])
+        correction = math.remainder(target_bearing(state, anchor, None) - state['heading'], math.tau)
+        if (
+            not getattr(self, '_relocated', False)
+            and gap is not None
+            # After parking the remaining uncertainty is the turn drift limit.
+            and 0 <= gap < 0.12
+            and abs(correction) > math.radians(25)
+            and abs(math.dist(state['position'][:2], anchor) - self.standoff_m) <= STANDOFF_TOLERANCE_M
+            and any(math.dist(p[:2], anchor) < 0.20 for p in scan['occupied'])
+        ):
+            # Only before the turn, never restart motion after a protection stop.
+            self._relocated = True
+            return anchor, epoch, stamp, dict(state, relocation_scan=scan)
+        state, bearing = await self._face_target(plan, state, anchor, stamp, epoch)
+        if abs(correction) > math.radians(5):
+            scan = await self._current(self.skills.robot.local_map(), plan)
+            if (
+                scan.get('status') != 'ready'
+                or scan.get('frame_id') != 'odom'
+                or 'static:' + scan['epoch'] != epoch
+            ):
+                raise SkillError('fixed target map changed during alignment')
         if not any(math.dist(p[:2], anchor) < 0.20 for p in scan['occupied']):
             # Recover in place only. The caller still checks the original anchor.
             return await self._locate(plan, target, stamp, bearing=bearing, epoch=scan['epoch'])

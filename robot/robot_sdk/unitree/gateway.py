@@ -86,7 +86,10 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                 if method == 'GET' and path == '/map3d' and lidar is not None:
                     return self._json(lidar.read())
                 if method == 'GET' and path == '/camera' and monitor is not None:
-                    stamp, jpeg = monitor.capture()
+                    if parse_qs(url.query).get('preview') == ['1']:
+                        stamp, jpeg = monitor.capture(max_age=0.14)
+                    else:
+                        stamp, jpeg = monitor.capture()
                     self.send_response(200)
                     self.send_header('Content-Type', 'image/jpeg')
                     self.send_header('Cache-Control', 'no-store')

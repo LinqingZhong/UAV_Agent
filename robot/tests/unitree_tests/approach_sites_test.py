@@ -44,6 +44,25 @@ def scene():
 
 
 class ApproachSites(unittest.TestCase):
+    def test_recorded_turn_prefers_larger_margin(self):
+        args = scene()
+        args['scan']['occupied'].append(args['direct'])
+        # The first reachable side on one side has almost no spare FAR margin.
+        far = np.array([[1.5, 1.15]])
+        point, _ = select_site(**args, far=far)
+        self.assertLess(point[1], 0)
+        self.assertGreater(math.dist(point[:2], args['direct'][:2]), 0.736)
+
+    def test_relocation_is_short_and_clear(self):
+        args = scene()
+        args['scan']['position'] = args['state']['position'] = args['direct']
+        goal, _ = select_site(**args, relocate=True)
+        self.assertTrue(0.35 <= math.dist(goal, args['direct']) <= 0.85)
+        self.assertAlmostEqual(math.dist(goal[:2], args['target']), 1.25)
+        args['contains'] = lambda p: False
+        with self.assertRaises(SkillError):
+            select_site(**args, relocate=True)
+
     def test_clear_endpoint_across_obstacle_is_a_planner_decision(self):
         args = scene()
         args['scan']['occupied'].append((0.60, 0.0, 0.3))

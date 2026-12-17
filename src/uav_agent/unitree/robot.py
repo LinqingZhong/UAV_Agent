@@ -65,6 +65,7 @@ class UnitreeRobot:
         self.execution = execution
         self.min_battery = min_battery
         self.approach_epoch = None
+        self.approach_target = None
         self._dispatch_lock = asyncio.Lock()
         self._reads = PendingReads()
         self._job_id = None
@@ -326,6 +327,7 @@ class UnitreeRobot:
                 execution=self.execution,
                 observe_yaw_rad=observe_yaw,
                 **({'approach_epoch': self.approach_epoch} if self.approach_epoch else {}),
+                **({'approach_target': self.approach_target} if self.approach_target is not None else {}),
             )
         except RobotClientError as exc:
             if exc.status in (400, 401, 403, 404, 409, 503):
@@ -358,15 +360,34 @@ class UnitreeRobot:
                 raise RobotUnavailable('Go2 observation stop rejected')
             if not ack.get('cancel_requested'):
                 return False
+            if ack.get('already_canceling'):
+                raise RobotUnavailable('Go2 observation was already canceled')
             receipt = await asyncio.to_thread(self.client.wait_job, job_id, 2.0)
+            result = receipt.get('result') or {}
+            # A ROS success may land between our stop and its acknowledgement.
+            # Only reconcile our own cancellation of this exact tracked leg.
+            completed = (
+                result.get('ros_status') == 4
+                and result.get('missed_waypoints') == []
+                and ack.get('already_canceling') is False
+                and active['params'].get('task_id')
+                and active['params'] == ack.get('params') == receipt.get('params')
+                and active.get('goal_id')
+                and active['goal_id'] == ack.get('goal_id') == receipt.get('goal_id')
+            )
             if (
                 receipt.get('id') != job_id
                 or receipt.get('phase') != 'canceled'
                 or receipt.get('status') != 'error'
                 or receipt.get('drive_stop_reason')
-                or (receipt.get('result') or {}).get('ros_status') != 5
+                or not (result.get('ros_status') == 5 or completed)
             ):
                 raise RobotUnavailable('Go2 observation stop unconfirmed')
+            if completed:
+                stopped = await self._snapshot()
+                self._ready(stopped)
+                if stopped.get('active_job') or stopped['chassis'].get('forwarding') is not False:
+                    raise RobotUnavailable('Go2 observation still active')
             self._job_id = None
             return True
 
@@ -457,6 +478,8 @@ class Go2Skills(RobotSkills):
                 held = await self._localized(moving=True)
                 if (
                     held.get('navigation')
+                    or held.get('odom_epoch') != state.get('odom_epoch')
+                    or held['odom_stamp_s'] < state['odom_stamp_s']
                     or math.dist(position[:2], held['position'][:2]) > arrival.radius_m
                     or abs(position[2] - held['position'][2]) > 0.15
                     or math.dist(state['position'][:2], held['position'][:2]) > 0.02

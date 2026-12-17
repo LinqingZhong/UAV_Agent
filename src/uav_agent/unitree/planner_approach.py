@@ -140,8 +140,10 @@ class Go2ApproachAgent(Go2InstructionAgent):
                     anchor, epoch = xy, current
                 position = state['position']
                 distance = math.dist(position[:2], xy)
+                relocation = state.get('relocation_scan')
                 if (
-                    self.standoff_m - STANDOFF_TOLERANCE_M
+                    relocation is None
+                    and self.standoff_m - STANDOFF_TOLERANCE_M
                     <= distance
                     <= self.standoff_m + STANDOFF_TOLERANCE_M
                 ):
@@ -156,13 +158,15 @@ class Go2ApproachAgent(Go2InstructionAgent):
                     )
                     return dict(status='completed', distance_m=distance, legs=leg)
                 dest = approach_offset(position, xy, self.mission.max_leg_m, standoff=self.standoff_m)
+                if relocation is not None:
+                    dest = tuple(position)
                 if dest is None or leg == 3:
                     raise SkillError('standoff not verified within approach budget')
                 direct = dest
                 selection = 'direct'
                 far = None
                 if epoch.startswith('static:'):
-                    scan = await self._current(self.skills.robot.local_map(), plan)
+                    scan = relocation or await self._current(self.skills.robot.local_map(), plan)
                     if self.far_snapshot:
                         far = far_obstacles(self.far_snapshot(), position, time.time())
                     dest, selection = select_site(
@@ -175,7 +179,10 @@ class Go2ApproachAgent(Go2InstructionAgent):
                         self.mission.max_leg_m,
                         lambda point: self.mission.contains(self.skills.frame.to_local(point)),
                         far,
+                        relocate=relocation is not None,
                     )
+                    if relocation is not None:
+                        selection = 'relocate'
                 if previous_final is not None:
                     last_pos, last_dest = previous_final
                     if (
@@ -192,8 +199,7 @@ class Go2ApproachAgent(Go2InstructionAgent):
                 self.record('approach_unverified', plan.revision, reason=str(exc))
                 return dict(status='inconclusive', reason=str(exc))
             self._assert_current(plan)
-            # A side approach changes the final line of sight. Translation is position-only
-            # on Go2, so the actual yaw is also checked after the planner stops.
+            # The follower can bias yaw during the last leg. Always verify the measured pose.
             heading = math.atan2(xy[1] - dest[1], xy[0] - dest[0])
             yaw = math.degrees(math.remainder(heading - self.skills.frame.heading, math.tau))
             waypoint = Waypoint(self.waypoint_prefix + '_standoff_' + str(leg + 1), local, yaw)
@@ -216,7 +222,10 @@ class Go2ApproachAgent(Go2InstructionAgent):
                 far_obstacles_used=far is not None,
             )
             self.skills.robot.approach_epoch = epoch
+            if final and epoch.startswith('static:') and 0.6 <= math.dist(dest[:2], xy) <= 3.0:
+                self.skills.robot.approach_target = tuple(xy)
             try:
                 await self._navigate_waypoint(plan, waypoint)
             finally:
+                self.skills.robot.approach_target = None
                 self.skills.robot.approach_epoch = None

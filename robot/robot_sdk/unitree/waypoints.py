@@ -8,7 +8,15 @@ from collections import deque
 
 
 def route_params(params):
-    if set(params) - {'frame', 'points', 'task_id', 'execution', 'observe_yaw_rad', 'approach_epoch'}:
+    if set(params) - {
+        'frame',
+        'points',
+        'task_id',
+        'execution',
+        'observe_yaw_rad',
+        'approach_epoch',
+        'approach_target',
+    }:
         raise ValueError('unknown waypoint parameter')
     frame = params.get('frame')
     if frame not in ('base_link', 'map'):
@@ -45,6 +53,17 @@ def route_params(params):
         ):
             raise ValueError('expected one live fusion waypoint with epoch and task_id')
         result['approach_epoch'] = epoch
+    if 'approach_target' in params:
+        target = params['approach_target']
+        if (
+            not result.get('approach_epoch', '').startswith('static:')
+            or not isinstance(target, list)
+            or len(target) != 2
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in target)
+            or not 0.6 <= math.dist(normalized[0][:2], target) <= 3.0
+        ):
+            raise ValueError('expected a static object near the final waypoint')
+        result['approach_target'] = list(target)
     if 'observe_yaw_rad' in params:
         angle = params['observe_yaw_rad']
         if (
@@ -73,6 +92,7 @@ class RouteJob:
         self.drive_stop_reason = None
         self.drive_epoch = None
         self.odom_motion = False
+        self.heading_hints = 0
         self.plan = None
         self.plan_stamp = 0.0
 
@@ -99,6 +119,7 @@ class RouteJob:
             goal_id=self.goal_id,
             drive_stop_reason=self.drive_stop_reason,
             odom_motion=self.odom_motion,
+            heading_hints=self.heading_hints,
             current_waypoint=self.current_waypoint,
             total_waypoints=len(self.params['points']),
         )
@@ -171,6 +192,8 @@ class Routes:
 
                 status, missed = align(self, job)
             else:
+                if 'approach_target' in job.params:
+                    threading.Thread(target=self.drive.track_target, args=(job,), daemon=True).start()
                 status, missed = self.backend.follow(job.params, job.cancel, update)
             phase = {4: 'succeeded', 5: 'canceled', 6: 'aborted'}.get(status, 'unknown')
             result = {'ros_status': status, 'missed_waypoints': missed}
@@ -197,11 +220,12 @@ class Routes:
     def cancel(self, job_id):
         with self.changed:
             job = self.jobs[job_id]
+            already = job.cancel.is_set()
             if job.status == 'running':
                 job.cancel.set()
                 if self.drive and job.params['execution'] == 'live':
                     self.drive.stop()
-            return dict(job.to_dict(), cancel_requested=job.cancel.is_set())
+            return dict(job.to_dict(), cancel_requested=job.cancel.is_set(), already_canceling=already)
 
 
 def future_event(future):

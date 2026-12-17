@@ -7,7 +7,7 @@ from pathlib import Path
 
 from robot_sdk.fleet import ConsoleServer
 
-from .watch_link import WatchFleet, WatchLink
+from .watch_link import WatchFleet, WatchHandler, WatchLink
 
 ROOT = Path('outputs/tree-check')
 STATE = ROOT / 'watch.json'
@@ -110,6 +110,15 @@ def main(argv=None):
                 server.far = FarMonitor(args.far_ssh, fleet.devices[spec['id']].link, ROOT)
             if args.jetson:
                 agent.far_snapshot = server.far.snapshot
+                fleet.devices[spec['id']].link.preview = True
+                server.RequestHandlerClass = WatchHandler
+                version = Path.cwd().parent / 'REVISION'
+                revision = version.read_text(encoding='ascii').strip()[:7] if version.is_file() else ''
+                short = revision if revision and all(c in '0123456789abcdef' for c in revision) else 'Jetson'
+                for page in ('/', '/multi.html'):
+                    html, mime = server.assets[page]
+                    body = f'<body data-go2-preview="{short}">'.encode()
+                    server.assets[page] = html.replace(b'<body>', body), mime
             server.serve_forever()
     finally:
         fleet.close()

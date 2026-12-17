@@ -16,8 +16,8 @@ class TurnScan:
         self.target, self.detector = target, detector
         self.last, self.end = start, end
         self.interval = min(math.radians(25), max(math.radians(10), separation(start, end) / 3))
-        self.pending = []
-        self.lock = asyncio.Lock()
+        self.worker = None
+        self.latest = None
         self.best = None
         self.seen = set()
 
@@ -25,7 +25,7 @@ class TurnScan:
         # Called only by wait_waypoint on an executing, owned goal. Never replace it.
         angle = state['heading']
         if (
-            len(self.pending) >= 7
+            len(self.seen) >= 7
             or separation(angle, self.last) < self.interval
             or separation(angle, self.end) < math.radians(7)
         ):
@@ -44,10 +44,26 @@ class TurnScan:
         if image in self.seen:
             return
         self.seen.add(image)
-        self.pending.append(asyncio.create_task(self._recognize(obs, image)))
+        if self.worker is not None and self.worker.done():
+            self.worker.result()
+        if self.latest is not None:
+            self._drop_latest()
+        self.latest = obs, image
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._recognize())
 
-    async def _recognize(self, obs, image):
-        async with self.lock:
+    def _drop_latest(self):
+        self.agent.record(
+            'turn_frame_superseded',
+            self.plan.revision,
+            waypoint=self.view_id,
+            heading_rad=self.latest[0].heading,
+        )
+        self.latest = None
+
+    async def _recognize(self):
+        while self.latest is not None:
+            (obs, image), self.latest = self.latest, None
             result = await self.agent._current(self.detector(self.target, obs), self.plan)
             note = getattr(self.agent, '_note_search_frame', None)
             if note:
@@ -70,10 +86,16 @@ class TurnScan:
                     self.best = rank, obs.heading
 
     async def finish(self):
-        await asyncio.gather(*self.pending)
+        # An in-flight model call owns the GPU. Only discard unstarted hints;
+        # the stationary verifier still takes fresh images after this turn.
+        if self.worker is not None:
+            if self.latest is not None and len(self.seen) > 1:
+                self._drop_latest()
+            await self.worker
         return self.best[1] if self.best else None
 
     async def close(self):
-        for task in self.pending:
-            task.cancel()
-        await asyncio.gather(*self.pending, return_exceptions=True)
+        self.latest = None
+        if self.worker is not None:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)

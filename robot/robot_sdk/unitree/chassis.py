@@ -53,6 +53,7 @@ class WaypointDrive:
         self.node, self.routes = node, routes
         self.namespace = namespace.rstrip('/')
         self.input = self.namespace + '/cmd_vel'
+        self.target_pub = node.create_publisher(PointStamped, self.namespace + '/approach_target', 1)
         self.bridge_ns = cfg['bridge_namespace'].rstrip('/')
         self.output = self.bridge_ns + '/manual_cmd_vel'
         self.sport_topic = cfg['sport_topic']
@@ -192,6 +193,56 @@ class WaypointDrive:
     def live_job(self):
         job = self.routes.active
         return job if job and job.params['execution'] == 'live' else None
+
+    def track_target(self, job):
+        """Send short-lived bearing hints to the planner, never chassis commands."""
+        from .observation_turn import check_sweep, pose
+
+        routes = self.routes
+        epoch = job.params['approach_epoch']
+        goal = job.params['points'][0]
+        while not job.cancel.wait(0.12):
+            with routes.changed:
+                if routes.active is not job or job.drive_epoch != self.lease_epoch:
+                    return
+                if job.phase != 'tracking' or job.current_waypoint != 0 or not self.moving:
+                    continue
+            try:
+                odom = routes.backend.odometry()
+                p, _ = pose(odom)
+                distance = math.dist(p[:2], goal[:2])
+                if not 0.15 < distance < 0.85:
+                    continue
+                # Dense scans are read outside the command and cancellation lock.
+                scan = routes.lidar.read_turn()
+                check_sweep(scan, p)
+                check_sweep(scan, goal)
+                if (
+                    'static:' + scan['epoch'] != epoch
+                    or abs(scan['stamp_s'] - odom['stamp_s']) > 0.25
+                    or sensor_guard(routes.approach_source(epoch), epoch)
+                ):
+                    continue
+                msg = PointStamped()
+                msg.header.frame_id = 'odom'
+                sec, ns = divmod(round(odom['stamp_s'] * 1e9), 10**9)
+                msg.header.stamp.sec, msg.header.stamp.nanosec = sec, ns
+                msg.point.x, msg.point.y = map(float, job.params['approach_target'])
+                # The private topic carries remaining path endpoint distance in z.
+                msg.point.z = distance
+                with routes.changed:
+                    if (
+                        self.live_job() is job
+                        and not job.cancel.is_set()
+                        and job.phase == 'tracking'
+                        and self.moving
+                        and not self.reason()
+                        and job.drive_epoch == self.lease_epoch
+                    ):
+                        self.target_pub.publish(msg)
+                        job.heading_hints += 1
+            except (RuntimeError, ConnectionError, ValueError, KeyError, TypeError):
+                continue  # A missing hint always falls back to normal tracking.
 
     def front_scan(self, msg):
         with self.routes.changed:

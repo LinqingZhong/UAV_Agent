@@ -270,10 +270,13 @@ class UnitreeClient(RobotClient):
         execution='preview',
         observe_yaw_rad=None,
         approach_epoch=None,
+        approach_target=None,
     ):
         params = {'points': list(points), 'frame': frame}
         if approach_epoch is not None:
             params['approach_epoch'] = approach_epoch
+        if approach_target is not None:
+            params['approach_target'] = list(approach_target)
         if observe_yaw_rad is not None:
             params['observe_yaw_rad'] = observe_yaw_rad
         if execution != 'preview':
