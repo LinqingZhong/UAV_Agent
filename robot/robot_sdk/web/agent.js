@@ -26,6 +26,8 @@ const eventNames = {
   frontier_waypoints_blocked: '前沿航点筛选详情',
   observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
   photo_distance_checked: '拍照距离核验', target_distance_checked: '目标距离核验',
+  photo_range_recheck: '距离区间跨越拍摄限制，原地补测',
+  candidate_verification_failed: '候选目标复核未通过',
   fixed_camera_reframing: '固定相机调整构图',
   initial_search_scan_started: '开始原地环视', initial_search_scan_view: '环视方向检测',
   initial_search_scan_completed: '完成360°环视', initial_scan_observation_unresolved: '环视目标待确认',
@@ -283,6 +285,12 @@ function appendEvent(run, turn, event) {
     name += ' · ' + (reasons[event.data.reason] || event.data.reason);
   }
   if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
+  if (event.event === 'approach_target_reacquire' && event.data.turn === false) name += ' · 保持朝向';
+  if (event.event === 'candidate_verification_failed') {
+    const detail = event.data.detail || '';
+    if (detail.startsWith('required text unverified:')) name += ' · 文字不匹配';
+    else if (event.data.reframe) name += ' · 需要调整构图';
+  }
   if (event.event === 'fixed_camera_reframing') {
     const { height_m: height, selected_offset_m: goal } = event.data;
     if (!goal) name += ' · 暂无可用路径';
@@ -291,10 +299,13 @@ function appendEvent(run, turn, event) {
   }
   if (event.event === 'photo_distance_checked' || event.event === 'target_distance_checked') {
     const { estimate, accepted, depth_fallback: fallback } = event.data;
-    const source = { stereo: '双目', aligned_depth: '对齐深度', visual_estimate: '多帧视觉' };
+    const source = { stereo: '双目', aligned_depth: '对齐深度', visual_estimate: '多帧视觉', visual_features: '特征点跟踪' };
     if (fallback) name += ' · 双目不可用';
     if (Number.isFinite(estimate?.estimate_m)) {
       name += ` · ${source[estimate.source] || '测距'} ${estimate.estimate_m.toFixed(2)} 米`;
+      if (Number.isFinite(estimate.lower_m) && Number.isFinite(estimate.upper_m) && estimate.upper_m > estimate.lower_m) {
+        name += `（${estimate.lower_m.toFixed(2)}～${estimate.upper_m.toFixed(2)} 米）`;
+      }
       name += accepted ? ' · 通过' : ' · 未通过';
     } else name += ' · 暂无有效距离';
   }

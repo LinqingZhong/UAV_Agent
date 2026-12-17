@@ -30,7 +30,7 @@ SURVEY = (
     'kinds do not count. For each one report, for each of these parts: {parts}, whether the part itself is '
     'clearly visible and its value exactly as seen. A part that is hidden, cut off or too small is not visible; '
     'do not guess it. Reply with one JSON object: {{"objects": [{{"bbox_2d": [x1, y1, x2, y2], "parts": '
-    '{{<part>: {{"visible": <true|false>, "value": <one word or "unknown">}}}}}}]}}. bbox_2d uses coordinates '
+    '{{<part>: {{"visible": <true|false>, "value": <observed value or "unknown">}}}}}}]}}. bbox_2d uses coordinates '
     'normalised to 0-1000 on both axes. Reply {{"objects": []}} if there is none.'
 )
 NORMALIZE = (
@@ -169,21 +169,23 @@ class CloudVisionDetector:
             self.specs[target] = TargetSpec(label(str(raw.get('category') or target), 'category'), parts[:4])
         return self.specs[target]
 
-    async def survey(self, target: str, jpeg: bytes) -> list[dict]:
+    async def survey(self, target: str, jpeg: bytes, *, read_text: bool = False) -> list[dict]:
         """Every object of the target's category: box (0-1000), reported parts and the attribute match."""
         spec = await self.spec(target)
-        key = hashlib.sha256(jpeg).digest(), spec
+        key = hashlib.sha256(jpeg).digest(), spec, read_text
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
-        parts = ', '.join(part for part, _ in spec.attributes) or 'none (report an empty parts object)'
+        names = [part for part, _ in spec.attributes]
+        if read_text and 'text' not in names:
+            names.append('text')
+        parts = ', '.join(names) or 'none (report an empty parts object)'
         self.calls += 1
-        if self.compact:
+        if self.compact and not read_text:
             raw = await self.cloud.complete(
                 SURVEY_COMPACT.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=200
             )
-            names = [part for part, _ in spec.attributes]
             items = []
             for row in raw.get('o') or []:
                 if isinstance(row, list) and len(row) >= 4:
@@ -199,9 +201,14 @@ class CloudVisionDetector:
                     )
             raw = {'objects': items}
         else:
-            raw = await self.cloud.complete(
-                SURVEY.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=500
-            )
+            prompt = SURVEY.format(category=spec.category, parts=parts)
+            if read_text:
+                prompt += (
+                    ' In parts.text transcribe the complete inscription on that object in its original'
+                    ' language, without translating. Ignore writing outside its box. If unreadable or'
+                    ' incomplete use visible=false and value="unknown".'
+                )
+            raw = await self.cloud.complete(prompt, jpeg if read_text else _shrink(jpeg), tokens=500)
         objects = []
         for item in raw.get('objects') or []:
             box = item.get('bbox_2d') if isinstance(item, dict) else None
@@ -253,7 +260,10 @@ class CloudVisionDetector:
         return {'is_item': is_item, 'parts': reported, 'match': spec.match(reported) if is_item else False}
 
     async def detect(self, target: str, observation: Observation) -> tuple[ObjectCandidate, ...]:
-        objects = await self.survey(target, observation.jpeg)
+        return self.candidates(target, await self.survey(target, observation.jpeg))
+
+    @staticmethod
+    def candidates(target: str, objects: list[dict]) -> tuple[ObjectCandidate, ...]:
         found = [
             ObjectCandidate(target, 0.9 if item['match'] else 0.3, item['box_1000'])
             for item in objects

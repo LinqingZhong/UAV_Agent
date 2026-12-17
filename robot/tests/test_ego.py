@@ -770,6 +770,82 @@ class EgoTest(unittest.TestCase):
             c._tick()
             self.assertIn('horizontal drift limit', c.navigation_status()['error'])
 
+    def test_turn_pauses_and_recovers_on_vision_before_px4_drifts(self):
+        c = self.ctrl
+        c.flight_height_reference = 'vision'
+        c._horizontal_compensation.enabled = True
+        c.turn_settle_action = 'warn'
+        state = self.robot.tele.snapshot()
+        frame, epoch = state['odom_frame'], state['odom_epoch']
+        c._vision_ground = (frame, epoch, 0.0)
+        c._z_lock = 1.0
+        ref = c._hold = dict(x=0.0, y=0.0, z=1.0, yaw=0.0)
+        c._settled_hold = (ref, epoch, frame)
+        state.update(
+            vision_fresh=True,
+            vision_height=dict(
+                z=1.0,
+                frame=frame,
+                epoch=epoch,
+                stamp_s=state['odom_stamp_s'],
+                vz_mps=0.0,
+                position=(2.0, 0.0, 1.0),
+            ),
+        )
+        c._horizontal_compensation.begin(dict(state, armed=False, grounded=True), ref)
+        state['position'] = (0.03, 0.0, 1.0)
+        with patch.object(self.robot.tele, 'snapshot', return_value=state):
+            self.robot.set_goal(0.03, 0, 1, yaw=math.pi / 4, turn_only=True)
+            for offset, paused in ((0.093, True), (0.064, True), (0.045, False)):
+                state['vision_height']['position'] = (2.0 + offset, 0.0, 1.0)
+                c._last_out = time.monotonic() - 0.05
+                c._tick()
+                self.assertEqual(c._request.turn_paused, paused)
+                self.assertEqual(c._hold['yaw'] == 0.0, paused)
+                self.assertIs(c._hold, ref)
+            state['vision_height']['position'] = (2.121, 0.0, 1.0)
+            c._tick()
+            self.assertIn('horizontal drift limit', c.navigation_status()['error'])
+
+    def test_demo_turn_warns_for_biased_speed_only_with_fresh_bounded_poses(self):
+        c = self.ctrl
+        c.flight_height_reference = 'vision'
+        s = self.robot.tele.snapshot()
+        frame, epoch = s['odom_frame'], s['odom_epoch']
+        c._vision_ground = (frame, epoch, 0.0)
+        c._z_lock = 1.0
+        c._hold = dict(x=0.0, y=0.0, z=1.0, yaw=0.0)
+        s.update(
+            vision_fresh=True,
+            velocity=(0.18, 0.0, -0.22),
+            vision_height=dict(
+                z=1.0,
+                frame=frame,
+                epoch=epoch,
+                stamp_s=s['odom_stamp_s'],
+                vz_mps=0.0,
+                position=(0, 0, 1),
+            ),
+        )
+        with patch.object(self.robot.tele, 'snapshot', return_value=s):
+            with self.assertRaisesRegex(SafetyError, 'settled aircraft'):
+                self.robot.set_goal(0, 0, 1, yaw=math.pi / 4, turn_only=True)
+            c.turn_settle_action = 'warn'
+            for i in range(8):
+                dt = (7 - i) * 0.1
+                c._turn_stability.observe(
+                    dict(
+                        s,
+                        t=s['t'] - dt,
+                        odom_stamp_s=s['odom_stamp_s'] - dt,
+                        vision_height=dict(s['vision_height'], stamp_s=s['odom_stamp_s'] - dt),
+                    ),
+                    time.monotonic() - dt,
+                )
+            self.robot.set_goal(0, 0, 1, yaw=math.pi / 4, turn_only=True)
+            self.assertTrue(c._request.turn_only)
+            self.assertFalse(c._request.plan_required)
+
     def test_in_place_turn_stops_when_the_airframe_drifts(self):
         self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
         self.ctrl._tick()

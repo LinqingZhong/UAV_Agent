@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,9 @@ def photo_approach_distance(
     if retreat:
         return min(1.5, max(0.30, midpoint - measured.upper_m))
     extent = max(box[2] - box[0], box[3] - box[1])
+    if measured.source == 'visual_features':
+        # A more precise fit must not turn a short visual probe into a long flight leg.
+        cap_m = min(cap_m, 0.30 if measured.lower_m <= limits[1] else 0.65)
     # Project the box conservatively with the closest plausible distance and keep an 18% margin.
     framing_limit = measured.lower_m * (1 - extent / 820)
     return min(cap_m, max(0.30, min(measured.lower_m - midpoint, framing_limit)))
@@ -45,7 +51,75 @@ def matching_camera_pitch(reference: dict, current: dict) -> bool:
     return abs(first - second) <= math.radians(3)
 
 
-def estimate_photo_range(reference: dict, current: dict, field_of_view_deg: float) -> PhotoRange | None:
+def _tracked_scale(
+    reference: dict, current: dict, load_image: Callable[[str], bytes]
+) -> tuple[float, float] | None:
+    """Measure expansion inside a verified target, independent of detector edge jitter."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    try:
+        images = [
+            cv2.imdecode(np.frombuffer(load_image(view['image']), np.uint8), cv2.IMREAD_GRAYSCALE)
+            for view in (reference, current)
+        ]
+        if any(image is None for image in images) or images[0].shape != images[1].shape:
+            return None
+        return _match_scale(cv2, *images, reference['box_1000'], current['box_1000'])
+    except (OSError, cv2.error):
+        return None
+
+
+def _match_scale(cv2, before, after, old_box, box) -> tuple[float, float] | None:
+    size = np.array(before.shape[::-1]) / 1000
+    old, new = (np.asarray(b).reshape(2, 2) * size for b in (old_box, box))
+    old_size, new_size = old[1] - old[0], new[1] - new[0]
+    if min(*old_size, *new_size) < 24:
+        return None
+    mask = np.zeros_like(before)
+    (left, top), (right, bottom) = old.round().astype(int)
+    mask[top:bottom, left:right] = 255
+    points = cv2.goodFeaturesToTrack(before, 100, 0.02, 6, mask=mask)
+    if points is None or len(points) < 12:
+        return None
+    # Use the detection only to initialise optical flow. Track back to the first image
+    # to discard ambiguous characters, occlusions and features leaving the subject.
+    axis = int(old_size.argmax())
+    seed_scale = new_size[axis] / old_size[axis]
+    guess = ((points - old.mean(0)) * seed_scale + new.mean(0)).astype(np.float32)
+    options = dict(winSize=(15, 15), maxLevel=2, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
+    found, ok, _ = cv2.calcOpticalFlowPyrLK(before, after, points, guess, **options)
+    back, reverse_ok, _ = cv2.calcOpticalFlowPyrLK(after, before, found, points.copy(), **options)
+    keep = (
+        (ok & reverse_ok).ravel().astype(bool)
+        & (np.linalg.norm(points - back, axis=2).ravel() < 1)
+        & np.all((found >= new[0]) & (found <= new[1]), axis=(1, 2))
+    )
+    p, q = points[keep, 0], found[keep, 0]
+    if len(p) < 12:
+        return None
+    transform, inliers = cv2.estimateAffinePartial2D(p, q, ransacReprojThreshold=2)
+    if transform is None or inliers.sum() < max(12, 0.6 * len(p)):
+        return None
+    p, q = p[inliers.ravel() > 0], q[inliers.ravel() > 0]
+    # One corner, a background stripe or a single row of matches cannot establish scale.
+    if np.any(np.ptp(p, axis=0) < 0.45 * old_size) or np.any(np.ptp(q, axis=0) < 0.45 * new_size):
+        return None
+    scale = math.hypot(*transform[0, :2])
+    residual = np.linalg.norm(p @ transform[:, :2].T + transform[:, 2] - q, axis=1)
+    # Allow at least one pixel of error at each end, plus model/pose uncertainty.
+    error = max(0.02 * scale, 2 * max(1.0, float(np.percentile(residual, 90))) / np.ptp(p[:, axis]))
+    return scale, float(error)
+
+
+def estimate_photo_range(
+    reference: dict,
+    current: dict,
+    field_of_view_deg: float,
+    *,
+    load_image: Callable[[str], bytes] | None = None,
+) -> PhotoRange | None:
     """Estimate range from a measured approach and the change in apparent subject size."""
     if reference.get('odom_epoch') != current.get('odom_epoch') or not matching_camera_pitch(
         reference, current
@@ -74,13 +148,23 @@ def estimate_photo_range(reference: dict, current: dict, field_of_view_deg: floa
         return None
     correction = math.cos(angle) / math.cos(old_angle)
     # Include uncertainty from bounding-box edges and the measured flight baseline.
+    scale = correction * extent / old_extent
     scale_low = correction * (extent - 8) / (old_extent + 8)
     scale_high = correction * (extent + 8) / (old_extent - 8)
+    source = 'visual_estimate'
+    if load_image is not None:
+        tracked = _tracked_scale(reference, current, load_image)
+        if tracked is not None:
+            scale, error = (value * correction for value in tracked)
+            if scale + error < scale_low or scale - error > scale_high:
+                return None  # contradictory scale evidence
+            scale_low, scale_high = scale - error, scale + error
+            source = 'visual_features'
     if scale_low <= 1.04:
         return None
     return PhotoRange(
-        forward / (correction * extent / old_extent - 1),
+        forward / (scale - 1),
         (forward - 0.03) / (scale_high - 1),
         (forward + 0.03) / (scale_low - 1),
-        'visual_estimate',
+        source,
     )

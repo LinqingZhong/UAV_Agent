@@ -3,8 +3,9 @@
     "instruction": "查看当前无人机状态。",
     "takeoff_height_m": 0.9,
     "photo_range_source": "auto",
-    "timeout_s": 150,
-    "bounds": {"min_m": [-0.4, -0.6, 0.0], "max_m": [2.0, 1.3, 1.4]},
+    "photo_distance_m": [1.5, 2.0],
+    "timeout_s": 240,
+    "bounds": {"min_m": [-0.4, -0.6, 0.0], "max_m": [2.0, 3.0, 1.4]},
     "exploration": {"strategy": "frontier", "spacing_m": 0.65, "max_leg_m": 1.5, "max_actions": 24}
   },
   "saved_maps": {

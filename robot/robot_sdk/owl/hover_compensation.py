@@ -111,7 +111,35 @@ class HoverCompensation:
             point = tuple(goal_xy)
             self._reference = (reference, s['odom_frame'], s['odom_epoch'], (point, point))
 
-    def _return_velocity(self, anchors, positions):
+    def turn_radius(self, s, reference):
+        """Check the same two fixed origins as the compensator, before changing yaw."""
+        with self._lock:
+            if not self.enabled:
+                return 0.0
+            if self._trip_radius is not None:
+                return self._trip_radius
+            if self._reference is None or self._reference[0] is not reference:
+                return 0.0
+            _, frame, epoch, points = self._reference
+            try:
+                vision = s['vision_height']
+                if (
+                    (s['odom_frame'], s['odom_epoch']) != (frame, epoch)
+                    or (vision['frame'], vision['epoch']) != (frame, epoch)
+                    or not s['vision_fresh']
+                    or not s['odom_fresh']
+                    or s['jump_recent']
+                ):
+                    return None
+                radii = (
+                    math.dist(s['position'][:2], points[0]),
+                    math.dist(vision['position'][:2], points[1]),
+                )
+                return max(radii) if all(map(math.isfinite, radii)) else None
+            except (KeyError, TypeError, ValueError):
+                return None
+
+    def _return_velocity(self, anchors, positions, *, recovering=False):
         """Only correct displacement corroborated by both sources, in world XY."""
         errors = [tuple(a - b for a, b in zip(origin, end)) for origin, (_, end) in zip(anchors, positions)]
         norms = [math.hypot(*error) for error in errors]
@@ -134,6 +162,9 @@ class HoverCompensation:
             for start, end in positions
         )
         speed = self.POSITION_GAIN * distance
+        if recovering and closing < 0:
+            # Both tracks are receding. Brake only their common outward speed.
+            speed -= closing
         speed = max(0.0, min(self.MAX_RETURN_MPS, speed) - max(0.0, closing))
         return tuple(speed * u for u in unit)
 
@@ -182,7 +213,7 @@ class HoverCompensation:
                 self._decay_at = now + self.HANDOVER_GRACE_S
             return self._trip_radius
 
-    def update(self, s, now, reference, *, allowed, handing_over=False):
+    def update(self, s, now, reference, *, allowed, handing_over=False, turn_recovery=False):
         with self._lock:
             if not self.enabled:
                 return self._clear('disabled', forget=True)
@@ -269,7 +300,9 @@ class HoverCompensation:
                 )
                 self._aligned_gap = tuple(b - a for a, b in zip(px, lio))
                 self._return_target = (
-                    self._return_velocity(points, result['positions']) if takeoff_hold else (0.0, 0.0)
+                    self._return_velocity(points, result['positions'], recovering=turn_recovery)
+                    if takeoff_hold or turn_recovery
+                    else (0.0, 0.0)
                 )
                 self._return_allocated = self._allocate_return(
                     self._bias, self._return_target, self._limit_mps

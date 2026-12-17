@@ -42,7 +42,11 @@ class SurveyPlanRejected(SkillError):
 
 
 class TurnNotSettled(SkillError):
-    """The robot accepted the flight but rejected a turn while it was moving."""
+    """The host or the aircraft could not confirm a stationary turn start."""
+
+    def __init__(self, message: str, *, diagnostics: dict | None = None):
+        self.diagnostics = diagnostics or {}
+        super().__init__(message)
 
 
 class SurveyNotSettled(SkillError):
@@ -95,16 +99,31 @@ class Observation:
         width, height = x2 - x1, y2 - y1
         x = (np.arange(depth.shape[1]) + 0.5) * 1000 / depth.shape[1]
         y = (np.arange(depth.shape[0]) + 0.5) * 1000 / depth.shape[0]
-        crop = depth[
-            np.ix_(
-                (y >= y1 + 0.2 * height) & (y <= y2 - 0.2 * height),
-                (x >= x1 + 0.2 * width) & (x <= x2 - 0.2 * width),
-            )
-        ]
+
+        def interior(inset):
+            return depth[
+                np.ix_(
+                    (y >= y1 + inset * height) & (y <= y2 - inset * height),
+                    (x >= x1 + inset * width) & (x <= x2 - inset * width),
+                )
+            ]
+
+        crop = interior(0.2)
         valid = crop[np.isfinite(crop) & (crop > 0) & (crop < 60000)]
         if self.metadata.get('depth_source') == 'stereo':
             # The SDK has already rejected unsupported and mixed cells. Require a coherent
             # surface with spatial support, not an isolated pixel or a background sliver.
+            if min(crop.shape) <= 3 and valid.size >= 2:
+                # A narrow panel can span only one or two rows of the 36x64 grid.
+                # Expand inside the box only when the centre is coherent and sparse.
+                anchor = float(np.median(valid))
+                tolerance = max(80, 0.05 * anchor)
+                rows, cols = np.nonzero((crop > 0) & (crop < 60000))
+                if np.ptp(valid) <= tolerance and (valid.size < 4 or min(np.ptp(rows), np.ptp(cols)) == 0):
+                    crop = interior(0.1)
+                    valid = crop[np.isfinite(crop) & (crop > 0) & (crop < 60000)]
+                    if np.any(np.abs(valid - anchor) > tolerance):
+                        return None
             if valid.size < max(4, 0.15 * crop.size):
                 return None
             median = float(np.median(valid))
@@ -776,15 +795,21 @@ class RobotSkills:
 
     async def wait_until_settled(self, *, survey: bool = False) -> dict | None:
         observer = None
-        if survey and (self.height_reference or {}).get('source') == 'vision':
+        demo_observer = None
+        if (self.height_reference or {}).get('source') == 'vision':
             from robot_sdk.hover_velocity import HoverVelocity
+            from robot_sdk.turn_stability import TurnStability
 
             observer = HoverVelocity()
+            demo_observer = TurnStability()
         started = time.monotonic()
         deadline = started + 2.8
         anchor = None
         since = started
         diagnostics = {}
+        state = {}
+        dual_turn = False
+        demo_motion = {}
         while time.monotonic() < deadline:
             state = await self._localized(moving=True)
             position = self.navigation_position(state)
@@ -792,28 +817,45 @@ class RobotSkills:
             vx, vy, vz = point3(velocity, 'velocity') if isinstance(velocity, (list, tuple)) else (0, 0, 0)
             navigation = state.get('navigation') or {}
             stamp = time.monotonic()
+            if demo_observer is not None:
+                demo_motion = demo_observer.observe(state, stamp)
             if stamp >= deadline:
                 break
-            moving = math.hypot(vx, vy) > 0.11
+            speed = math.hypot(vx, vy)
+            moving = speed > 0.11 or abs(vz) > 0.15
+            dual_turn = False
             if observer is not None and state.get('backend') == 'ego_planner':
-                diagnostics = observer.survey_motion(state, stamp - started)
+                dual_turn = not survey
+                diagnostics = observer.survey_motion(state, stamp - started, for_turn=dual_turn)
                 moving = diagnostics['status'] != 'stable'
                 # Repeated reads of a frozen pose must never count as a stable interval.
                 stamp = diagnostics.get('stamp_s')
+            diagnostics.update(raw_speed_mps=speed, vz_mps=vz)
             if survey:
-                diagnostics.update(raw_speed_mps=math.hypot(vx, vy), vz_mps=vz)
                 odom_stamp = state.get('odom_stamp_s')
                 if isinstance(odom_stamp, (int, float)) and math.isfinite(odom_stamp):
                     diagnostics['odom_stamp_s'] = odom_stamp
-            if moving or abs(vz) > 0.15 or navigation.get('state') in ('planning', 'executing'):
+            if moving or navigation.get('state') in ('planning', 'executing'):
                 anchor = None
             elif anchor is None or math.dist(anchor, position) > 0.06:
                 anchor, since = position, stamp
-            elif stamp - since >= 0.36:
+            # EGO checks instantaneous horizontal speed again at dispatch. A biased
+            # sample can delay submission without invalidating a stationary track.
+            elif stamp - since >= 0.36 and (not dual_turn or speed <= 0.12):
                 return diagnostics if survey else None
             await asyncio.sleep(0.12)
+        diagnostics['demo_motion'] = demo_motion
+        if (
+            observer is not None
+            and state.get('backend') == 'ego_planner'
+            and state.get('turn_settle_action') == 'warn'
+            and demo_motion.get('status') == 'holding'
+        ):
+            return dict(diagnostics, action='warn', reason='precision_settle_timeout')
         if survey:
             raise SurveyNotSettled(diagnostics)
+        if dual_turn:
+            raise TurnNotSettled('robot did not settle before the in-place turn', diagnostics=diagnostics)
         raise SkillError('robot did not settle before the in-place turn')
 
     async def preview(

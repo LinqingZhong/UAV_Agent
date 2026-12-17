@@ -51,6 +51,29 @@ class VisualColorTest(unittest.TestCase):
         self.model._generate.assert_called_once()
         self.assertEqual(color_names('redwood tree in a greenhouse'), set())
 
+    def test_sign_rereads_a_tighter_panel_without_prompting_with_the_answer(self):
+        self.model._generate = Mock(side_effect=['Yes', '我在中国新院很想你', '北 我在国新院很想你 南'])
+        result = self.model._frame_object(
+            '路牌', self.observation, '我在国新院很想你', True, (425, 66, 587, 190)
+        )
+        self.assertTrue(result.confirmed)
+        outline, first, second = self.model._generate.call_args_list
+        self.assertEqual(outline.args[2].height, 240)
+        self.assertGreater(second.args[2].width, first.args[2].width)
+        for call in (first, second):
+            self.assertNotIn('我在国新院很想你', call.args[0])
+
+    def test_sign_requires_both_an_intact_outline_and_the_exact_text(self):
+        for box, answers in (
+            (self.box, ['Yes', '我在中国新院很想你', '我在国新院很想他']),
+            (self.box, ['No']),
+            ((425, 0, 587, 190), ['Yes', '我在国新院很想你']),
+        ):
+            with self.subTest(box=box, answers=answers):
+                self.model._generate = Mock(side_effect=answers)
+                result = self.model._frame_object('路牌', self.observation, '我在国新院很想你', True, box)
+                self.assertFalse(result.confirmed)
+
     def test_detection_uses_the_same_color_requirement(self):
         self.model._generate = Mock(side_effect=['Yes', 'red'])
         result = self.model._detect('green tree', self.observation, self.box)

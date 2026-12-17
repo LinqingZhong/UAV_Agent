@@ -193,6 +193,7 @@ class OwlRobot:
         if self.backend == 'ego_planner':
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
+            snap['turn_settle_action'] = self.ctrl.turn_settle_action
         if self.backend in ('ego_planner', 'native'):
             snap['gimbal'] = self._gimbal_status()
             snap['gimbal_pitch'] = snap['gimbal']['usable_pitch']

@@ -48,6 +48,23 @@ def frame(i, velocity=(-0.10, -0.06), motion=(0.0, 0.0), delay=0.0):
 
 
 class VelocityCheck(unittest.TestCase):
+    def test_turn_vertical_bias_requires_both_height_tracks_to_hold(self):
+        for drift_source in (None, 'odom', 'vision'):
+            observer = HoverVelocity()
+            for i in range(20):
+                sample = frame(i, velocity=(0.116, 0.0), delay=0.07)
+                sample['linear_velocity'][2] = -0.16
+                sample['odom_age_s'] = 0.01
+                if drift_source:
+                    source = sample if drift_source == 'odom' else sample['vision_height']
+                    source['position'][2] += 0.009 * i
+                result = observer.survey_motion(sample, i * 0.1, for_turn=True)
+            self.assertEqual(result['status'], 'drifting' if drift_source else 'stable')
+            sample['linear_velocity'][2] = -0.19
+            self.assertEqual(
+                observer.survey_motion(sample, 2.0, for_turn=True)['status'], 'moving_or_invalid'
+            )
+
     def test_survey_bias_needs_two_fresh_stationary_tracks(self):
         for drift, status in ((0.0, 'stable'), (0.09, 'drifting')):
             observer = HoverVelocity()

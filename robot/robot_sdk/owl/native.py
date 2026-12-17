@@ -913,6 +913,7 @@ class NativeControl:
         *,
         acceleration: Optional[tuple] = None,
         height_correction_mps: Optional[float] = None,
+        turn_recovery: bool = False,
     ) -> None:
         m = self._PositionTarget()
         m.header.stamp = self._ros.Time.now()
@@ -955,6 +956,7 @@ class NativeControl:
                 and self.flight_height_reference == 'vision'
             ),
             handing_over=self._landing or self._landing_hold is not None,
+            turn_recovery=turn_recovery,
         )
         hx, hy, _ = world_to_map(*horizontal, 0.0)
         m.velocity.x += hx

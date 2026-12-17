@@ -13,7 +13,7 @@ from functools import partial
 
 import numpy as np
 
-from .cloud_vision import bearing_ray, triangulate
+from .cloud_vision import CloudVisionDetector, bearing_ray, triangulate
 from .edge import EdgeAgent, PlanChanged
 from .exploration import CandidateView, ExplorationMap
 from .instructions import (
@@ -27,7 +27,7 @@ from .instructions import (
 )
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox, Waypoint, parse_bounds, point3
-from .models import Detection
+from .models import Detection, ocr_text
 from .open_vocabulary import OpenVocabularyDetector
 from .photo_range import PhotoRange, estimate_photo_range, horizontal_angle, photo_approach_distance
 from .robot import (
@@ -43,6 +43,19 @@ from .robot import (
 
 # Match the precise EGO waypoint radius when carrying a target into the next leg.
 PRECISE_ARRIVAL_M = 0.06
+
+
+def _inscription_match(required: str, parts: dict) -> bool | None:
+    """Compare a blind transcription from this box only, preserving unreadable hints."""
+    text = parts.get('text')
+    if not isinstance(text, dict) or text.get('visible') is not True:
+        return None
+    value = text.get('value')
+    read = ocr_text(value) if isinstance(value, str) else ''
+    wanted = ocr_text(required)
+    if not wanted or read in ('', 'unknown', 'unreadable', '未知', '看不清'):
+        return None
+    return wanted in read
 
 
 def approach_bearing(
@@ -392,6 +405,10 @@ class InstructionAgent(EdgeAgent):
         return False
 
     def _sighting_fresh(self, step: Step, item: dict, fov: float) -> bool:
+        if step.required_text and item.get('source') == 'cloud_survey':
+            # Old category-only sightings cannot establish the identity of a written sign.
+            if item.get('confirmed') and not item.get('inscription_verified'):
+                return False
         key = (step.text, step.required_text)
         if not self._candidates[key].rejected:
             return True
@@ -558,11 +575,17 @@ class InstructionAgent(EdgeAgent):
             references = self._range_references.setdefault(index, [])
             if measured is None:
                 for view in references:
-                    measured = estimate_photo_range(
-                        view, current, self.skills.profile.camera_horizontal_fov_deg
+                    estimate = estimate_photo_range(
+                        view,
+                        current,
+                        self.skills.profile.camera_horizontal_fov_deg,
+                        load_image=self.memory.load_image if mode == 'auto' else None,
                     )
-                    if measured is not None:
-                        range_reference = view
+                    if estimate is None:
+                        continue
+                    if measured is None or estimate.source == 'visual_features':
+                        measured, range_reference = estimate, view
+                    if mode != 'auto' or measured.source == 'visual_features':
                         break
             left, top, right, bottom = current['box_1000']
             if min(left, top, 1000 - right, 1000 - bottom) >= 25 and all(
@@ -958,11 +981,19 @@ class InstructionAgent(EdgeAgent):
         key = (target, subject[1] or '')
         unresolved = Detection(False, detail='no verified open-vocabulary candidate', uncertain=True)
         try:
-            candidates = await self.open_detector.detect(target, observation)
-            if getattr(self.open_detector, 'authoritative', False) and hasattr(self.open_detector, 'survey'):
-                self._reject_contradictions(
-                    key, None, observation, await self.open_detector.survey(target, observation.jpeg)
-                )
+            if key[1] and isinstance(self.open_detector, CloudVisionDetector):
+                objects = await self._survey_objects(target, key[1], observation.jpeg)
+                self._reject_contradictions(key, None, observation, objects)
+                # An unreadable wide view can still be verified by the local crop OCR.
+                candidates = self.open_detector.candidates(target, objects)
+            else:
+                candidates = await self.open_detector.detect(target, observation)
+                if getattr(self.open_detector, 'authoritative', False) and hasattr(
+                    self.open_detector, 'survey'
+                ):
+                    self._reject_contradictions(
+                        key, None, observation, await self.open_detector.survey(target, observation.jpeg)
+                    )
         except (OSError, RuntimeError, ValueError) as exc:
             self.record('open_detection_unavailable', target=target, error=str(exc)[:160])
             return unresolved if index_only else await verify()
@@ -1032,6 +1063,14 @@ class InstructionAgent(EdgeAgent):
                 )
                 continue
             result = await verify(suggested_box=candidate.box)
+            if not result.confirmed:
+                self.record(
+                    'candidate_verification_failed',
+                    target=target,
+                    box=candidate.box,
+                    detail=result.detail[:120],
+                    reframe=result.reframe,
+                )
             box_ = result.box or candidate.box
             if (
                 result.confirmed
@@ -1837,6 +1876,8 @@ class InstructionAgent(EdgeAgent):
             self._recall_attempted.add(index)
         prechecked = None
         approach_source = None
+        range_rechecked = False
+        final_misses = 0
         # A recalled view is inspected even when the mapping prerequisite already looked from that cell.
         approach_view_id = f'recall_{index + 1}' if revisited else None
         while self.actions < self._exploration_limit:
@@ -1915,7 +1956,38 @@ class InstructionAgent(EdgeAgent):
                             ready = (step.skill == 'find' and not step.approach) or self._subject_is_ready(
                                 plan, step, index
                             )
-                            if ready and await self._final_check(plan, step):
+                            distance = self._photo_ranges.get(index)
+                            if (
+                                not ready
+                                and not range_rechecked
+                                and step.skill == 'photograph_object'
+                                and self.mission.photo_range_source == 'auto'
+                                and distance
+                                and self.mission.photo_range_m[0]
+                                <= distance.estimate_m
+                                <= self.mission.photo_range_m[1]
+                            ):
+                                # Near a distance boundary, get another depth sample before moving.
+                                range_rechecked = True
+                                self.record('photo_range_recheck', plan.revision, estimate=asdict(distance))
+                                approach_view_id = f'range_recheck_{self.actions}'
+                                prechecked = None
+                                await self._current(asyncio.sleep(0.35), plan)
+                                continue
+                            if ready and not await self._final_check(plan, step):
+                                if step.approach:
+                                    # A negative final vote must never request a closer flight leg.
+                                    final_misses += 1
+                                    if final_misses >= 2:
+                                        return self._locked_target_unavailable(
+                                            plan, step, 'final_verification_failed', captures_before
+                                        )
+                                    approach_view_id = f'final_recheck_{self.actions}'
+                                    prechecked = None
+                                    await self._current(asyncio.sleep(0.35), plan)
+                                    continue
+                                ready = False
+                            if ready:
                                 if step.skill == 'photograph_object':
                                     result = self._save_photo(plan, step, index)
                                     if self.overview:
@@ -2004,12 +2076,25 @@ class InstructionAgent(EdgeAgent):
                     return self._locked_target_unavailable(
                         plan, step, 'confirmed_target_not_reacquired', captures_before
                     )
-                self.record('approach_target_reacquire', plan.revision, target=step.text, attempt=attempts)
                 yaw = frame.local_yaw_deg(math.radians(locked['bearing_deg']))
-                self.actions += 1
-                await self._navigate_waypoint(
-                    plan, Waypoint(f'target_recheck_{self.actions}', local_position, yaw), turn_only=True
+                yaw_error = math.remainder(yaw - local_heading, 360)
+                # A missed read is often transient. Never request a turn for an already aligned view.
+                turn = attempts > 1 and abs(yaw_error) > 5
+                self.record(
+                    'approach_target_reacquire',
+                    plan.revision,
+                    target=step.text,
+                    attempt=attempts,
+                    yaw_error_deg=round(yaw_error, 2),
+                    turn=turn,
                 )
+                if turn:
+                    self.actions += 1
+                    await self._navigate_waypoint(
+                        plan, Waypoint(f'target_recheck_{self.actions}', local_position, yaw), turn_only=True
+                    )
+                else:
+                    await self._current(asyncio.sleep(0.35), plan)
                 approach_view_id = f'target_recheck_{self.actions}'
                 prechecked = None
                 continue
@@ -2231,6 +2316,7 @@ class InstructionAgent(EdgeAgent):
                     plan, view, step, detector, subject_approach=view is approach
                 )
                 if view is approach:
+                    range_rechecked = False
                     approach_view_id = view.waypoint.id
                     if fixed_reframe:
                         # Inspect the new composition before revisiting a previous sighting.
@@ -2319,39 +2405,60 @@ class InstructionAgent(EdgeAgent):
             self._survey_tasks.add(task)
             task.add_done_callback(self._survey_tasks.discard)
 
+    async def _survey_objects(self, target: str, required: str, jpeg: bytes) -> list[dict]:
+        options = (
+            {'read_text': True} if required and isinstance(self.open_detector, CloudVisionDetector) else {}
+        )
+        objects = await self.open_detector.survey(target, jpeg, **options)
+        if not required:
+            return objects
+        checked = []
+        for item in objects:
+            # Survey results are cached across different inscriptions on the same category.
+            match = _inscription_match(required, item['parts'])
+            checked.append(
+                {**item, 'inscription_match': match, 'match': False if match is False else item['match']}
+            )
+        return checked
+
     async def _survey_keyframe(
         self, plan: Assignment, step: Step, frame: dict, observation: Observation
     ) -> None:
         async with self._survey_slots:
             try:
-                objects = await self.open_detector.survey(step.text, observation.jpeg)
+                objects = await self._survey_objects(step.text, step.required_text, observation.jpeg)
             except (OSError, RuntimeError, ValueError) as exc:
                 self.record('survey_unavailable', plan.revision, image=frame['image'], error=str(exc)[:200])
                 return
         self._reject_contradictions((step.text, step.required_text), plan, observation, objects)
         for item in objects:
             box = tuple(item['box_1000'])
+            match = item['match']
+            if step.required_text and match is True:
+                match = item['inscription_match']
             self.record(
                 'survey_detection',
                 plan.revision,
                 image=frame['image'],
                 target=step.text,
+                required_text=step.required_text,
                 box_1000=box,
                 parts=item['parts'],
-                match=item['match'],
+                match=match,
             )
-            if item['match'] is False or self.skills.frame.epoch is None:
+            if match is False or self.skills.frame.epoch is None:
                 continue
             extent = max(box[2] - box[0], box[3] - box[1])
             sighting = self._remember_sighting(
                 step,
                 {**frame, 'box_1000': box, 'subject_depth_m': observation.subject_depth_m(box)},
-                confirmed=bool(item['match']),
+                confirmed=bool(match),
+                inscription_verified=item.get('inscription_match') is True,
                 score=round(extent / 1000, 3),
                 source='cloud_survey',
             )
             self.record(
-                'semantic_sighting_indexed' if item['match'] else 'semantic_hint_indexed',
+                'semantic_sighting_indexed' if match else 'semantic_hint_indexed',
                 plan.revision,
                 **sighting,
             )
@@ -2522,6 +2629,8 @@ class InstructionAgent(EdgeAgent):
             for sighting in self.memory.semantic_sightings(
                 self.device, epoch, target, limit=200, confirmed_only=False
             ):
+                if not self._sighting_fresh(step, sighting, fov):
+                    continue
                 ray = bearing_ray(sighting, fov)
                 for group in groups:
                     if group['confirmed'] == sighting['confirmed'] and _rays_agree(group['rays'][0], ray):

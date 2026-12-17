@@ -146,8 +146,23 @@ class EdgeAgent:
         lookahead=None,
         on_handover=None,
     ) -> None:
+        async def settle_turn():
+            result = await self._current(self.skills.wait_until_settled(), plan)
+            if result and result.get('action') == 'warn':
+                self.record('turn_settle_warning', plan.revision, waypoint=waypoint.id, **result)
+
         if turn_only:
-            await self._current(self.skills.wait_until_settled(), plan)
+            try:
+                await settle_turn()
+            except TurnNotSettled as exc:
+                self.record(
+                    'turn_wait_retry',
+                    plan.revision,
+                    waypoint=waypoint.id,
+                    stage='before_preview',
+                    diagnostics=exc.diagnostics,
+                )
+                await settle_turn()
         preview = await self._current(
             self.skills.preview(
                 waypoint, turn_only=turn_only, returning=returning, recent_reverse=recent_reverse
@@ -319,7 +334,7 @@ class EdgeAgent:
                 goal = await self._finish_dispatch(submit_initial())
             except TurnNotSettled:
                 self.record('turn_wait_retry', plan.revision, waypoint=waypoint.id)
-                await self._current(self.skills.wait_until_settled(), plan)
+                await settle_turn()
                 self._assert_current(plan)
                 goal = await self._finish_dispatch(submit_initial())
             log_submission(goal)

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 from uav_agent.cli import _visual_skills
 from uav_agent.cloud_vision import CloudVisionDetector, TargetSpec
 from uav_agent.instruction_agent import InstructionAgent
+from uav_agent.instructions import Step
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, InstructionMission, PlanInbox
 from uav_agent.models import Detection
@@ -72,6 +73,35 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.agent._is_rejected((RED, ''), xy=(2, 0, 1)))
         self.assertFalse(self.agent._is_rejected((BLUE, ''), xy=(2, 0, 1)))
         self.model.detect.assert_awaited_once()
+
+    async def test_sign_survey_needs_the_requested_inscription_on_the_same_box(self):
+        sign = Step('photograph_object', '路牌', required_text='我在国新院很想你')
+        self.detector.specs[sign.text] = TargetSpec('sign', ())
+        self.detector.compact = True
+        self.cloud.complete.return_value = {
+            'objects': [
+                {'bbox_2d': [650, 251, 678, 283], 'parts': {'text': {'visible': True, 'value': 'EXIT'}}},
+                {'bbox_2d': [100, 100, 200, 200], 'parts': {}},
+                {
+                    'bbox_2d': list(BOX),
+                    'parts': {'text': {'visible': True, 'value': '北 我在国新院 很想你 南'}},
+                },
+            ]
+        }
+        frame = dict(
+            image=self.memory.store_image(self.obs),
+            observer_pose_m=self.obs.pose,
+            heading_rad=0,
+            observed_at_s=self.obs.time_s,
+        )
+        with patch.object(self.agent, 'record') as record:
+            await self.agent._survey_keyframe(self.plan, sign, frame, self.obs)
+        matches = [c.kwargs['match'] for c in record.call_args_list if c.args[0] == 'survey_detection']
+        self.assertEqual(matches, [False, None, True])
+        rows = self.memory.semantic_sightings('SIM', self.obs.epoch, sign.required_text, confirmed_only=False)
+        self.assertEqual([(tuple(r['box_1000']), r['confirmed']) for r in rows], [(BOX, True)])
+        self.assertNotIn(sign.required_text, self.cloud.complete.call_args.args[0])
+        self.assertFalse(self.agent._sighting_fresh(sign, dict(source='cloud_survey', confirmed=True), 90))
 
     async def test_parallel_surveys_isolate_sighting_recall_and_rejection(self):
         _, red, blue = await self.agent.compile()

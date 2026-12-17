@@ -1019,11 +1019,62 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         events = self.memory.context('SIM', 1000)['recent']
         self.assertEqual(sum(e['event'] == 'approach_target_reacquire' for e in events), 2)
         submitted = [e['data']['waypoint'] for e in events if e['event'] == 'waypoint_submitted']
-        self.assertTrue(
-            all(p.startswith(('photo_approach_', 'target_recheck_', 'home_')) for p in submitted), submitted
-        )
+        self.assertTrue(all(p.startswith(('photo_approach_', 'home_')) for p in submitted), submitted)
         self.assertEqual(robot.position, robot.home)
         self.assertFalse(robot.armed)
+
+    async def test_uncertain_range_rechecks_stereo_before_sending_another_leg(self):
+        agent, robot = self.agent(
+            [{'skill': 'photograph_object', 'object': 'sign', 'approach': True}],
+            spec=replace(mission(), photo_range_source='auto'),
+        )
+        camera = robot.camera
+
+        async def stereo():
+            image, meta = await camera()
+            depth = 2900 if agent.model.frame_object.await_count == 0 else 2500
+            return image, dict(
+                meta,
+                depth_source='stereo',
+                depth_status='ready',
+                depth_rgb_intrinsics=[700, 700, 640, 360],
+                width=1280,
+                height=720,
+                aligned_depth_mm=[[depth] * 64 for _ in range(36)],
+            )
+
+        robot.camera = stereo
+        agent.model.frame_object = AsyncMock(return_value=Detection(True, (400, 420, 600, 580)))
+        with patch.object(agent, '_navigate_waypoint', side_effect=AssertionError('unexpected movement')):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(result['captures'][0]['subject_depth_m'], 2.5)
+        events = self.memory.context('SIM', 100)['recent']
+        checks = [e['data']['accepted'] for e in events if e['event'] == 'photo_distance_checked']
+        self.assertEqual(checks, [False, True])
+        self.assertEqual(sum(e['event'] == 'photo_range_recheck' for e in events), 1)
+
+    async def test_final_rejection_does_not_authorize_another_approach_or_a_photo(self):
+        agent, _ = self.agent(
+            [{'skill': 'photograph_object', 'object': 'sign', 'approach': True}],
+            spec=replace(mission(), photo_range_source='aligned_depth'),
+        )
+        camera = agent.skills.robot.camera
+
+        async def depth():
+            image, meta = await camera()
+            return image, dict(meta, aligned_depth_mm=[[2000] * 64 for _ in range(36)])
+
+        agent.skills.robot.camera = depth
+        agent.model.frame_object = AsyncMock(return_value=Detection(True, (400, 420, 600, 580)))
+        with (
+            patch.object(agent, '_final_check', AsyncMock(return_value=False)) as verify,
+            patch.object(agent, '_navigate_waypoint', side_effect=AssertionError('unexpected movement')),
+        ):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(verify.await_count, 2)
+        self.assertEqual(result['results'][0]['reason'], 'final_verification_failed')
+        self.assertEqual(result['captures'], [])
 
     def test_subject_approach_reports_clearance_rejection_without_reducing_margin(self):
         spec = replace(mission(), clearance_m=0.70, require_observed_free=False)

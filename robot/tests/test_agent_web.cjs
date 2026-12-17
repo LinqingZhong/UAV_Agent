@@ -47,6 +47,22 @@ function boot() {
   return { context, elements };
 }
 
+test('approach events show the range interval, verification failures and stationary retries', () => {
+  const { context } = boot();
+  const turn = { events: new Element() };
+  function title(event, data) {
+    context.appendEvent({ id: 'run' }, turn, { event, data, timestamp: 0 });
+    return turn.events.children.at(-1).children[0].children[0].textContent;
+  }
+  assert.match(title('photo_distance_checked', {
+    estimate: { source: 'visual_features', estimate_m: 2.86, lower_m: 2.57, upper_m: 3.20 },
+    accepted: false,
+  }), /特征点跟踪 2.86 米.*2.57～3.20 米.*未通过/);
+  assert.match(title('candidate_verification_failed', { detail: 'required text unverified: ABC' }), /文字不匹配/);
+  assert.match(title('photo_range_recheck', {}), /原地补测/);
+  assert.match(title('approach_target_reacquire', { turn: false }), /保持朝向/);
+});
+
 test('cloud image disclosure follows the configured device and refreshes on configuration changes', () => {
   const { context, elements } = boot();
   vm.runInContext("state.visionModes = {a: 'cloud_vision', b: 'open_vocabulary'}; renderDevices();", context);

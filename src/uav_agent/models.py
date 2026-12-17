@@ -234,6 +234,38 @@ class InternVL:
     ) -> Detection:
         return await asyncio.to_thread(self._detect, target, observation, suggested_box)
 
+    def _read_inscription(self, original, box, required_text: str) -> tuple[bool, str]:
+        """Read the current target without giving the model the expected answer."""
+        from PIL import Image
+
+        x1, y1, x2, y2 = box
+        w, h = original.size
+        wanted = ocr_text(required_text)
+        # A second, tighter view can resolve small characters confused with nearby text.
+        for pad in (30, 10):
+            crop = original.crop(
+                (
+                    max(0, x1 - pad) * w // 1000,
+                    max(0, y1 - pad) * h // 1000,
+                    min(1000, x2 + pad) * w // 1000,
+                    min(1000, y2 + pad) * h // 1000,
+                )
+            )
+            if pad == 10 and max(crop.size) < 448:
+                scale = 448 / max(crop.size)
+                crop = crop.resize(
+                    (round(crop.width * scale), round(crop.height * scale)), Image.Resampling.LANCZOS
+                )
+            read = self._generate(
+                'Transcribe all the visible words on the object exactly. '
+                'Reply only with the original text. Leave unreadable parts blank.',
+                48,
+                crop,
+            )
+            if wanted and wanted in ocr_text(read):
+                return True, read
+        return False, read
+
     def _frame_object(
         self,
         target: str,
@@ -251,12 +283,15 @@ class InternVL:
         if suggested_box:
             x1, y1, x2, y2 = suggested_box
             w, h = original.size
+            # A sign detector often boxes only the lettering. Include the post and base
+            # when judging the outline, but keep OCR restricted to the detected panel.
+            full_height = bool(required_text and require_full_outline)
             image = original.crop(
                 (
                     max(0, x1 - 60) * w // 1000,
-                    max(0, y1 - 60) * h // 1000,
+                    0 if full_height else max(0, y1 - 60) * h // 1000,
                     min(1000, x2 + 60) * w // 1000,
-                    min(1000, y2 + 60) * h // 1000,
+                    h if full_height else min(1000, y2 + 60) * h // 1000,
                 )
             )
         image.thumbnail((960, 720))
@@ -290,23 +325,9 @@ class InternVL:
                 return Detection(False, box, issue, uncertain=True)
             detail = 'full outline confirmed' if require_full_outline else 'subject confirmed'
             if required_text:
-                width, height = original.size
-                crop = original.crop(
-                    (
-                        max(0, x1 - 30) * width // 1000,
-                        max(0, y1 - 30) * height // 1000,
-                        min(1000, x2 + 30) * width // 1000,
-                        min(1000, y2 + 30) * height // 1000,
-                    )
-                )
-                read = self._generate(
-                    'Transcribe all the visible words on the object exactly. '
-                    'Reply only with the original text. Leave unreadable parts blank.',
-                    48,
-                    crop,
-                )
-                if ocr_text(required_text) not in ocr_text(read):
-                    return Detection(False, box, 'required text unverified: ' + read[:80])
+                verified, read = self._read_inscription(original, box, required_text)
+                if not verified:
+                    return Detection(False, box, 'required text unverified: ' + read[:80], uncertain=True)
                 detail = read[:120]
         minimum_size = 0 if approach or required_text else 260
         clipped = min(x1, y1, 1000 - x2, 1000 - y2) < self.frame_margin

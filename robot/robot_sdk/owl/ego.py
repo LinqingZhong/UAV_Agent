@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..turn_stability import TurnStability
 from . import topics
 from .control import ControlError, SafetyError
 from .map_feed import cloud_xyz
@@ -297,6 +298,10 @@ class EgoControl(NativeControl):
         super().__init__(telemetry, **native)
         self._lock = threading.RLock()
         ego = ego or {}
+        self.turn_settle_action = ego.get('turn_settle_action', 'abort')
+        if self.turn_settle_action not in ('abort', 'warn'):
+            raise ValueError('turn_settle_action must be abort or warn')
+        self._turn_stability = TurnStability()
         self._global_height_difference_action = ego.get('global_height_difference_action', 'abort')
         if self._global_height_difference_action not in ('abort', 'record'):
             raise ValueError('global_height_difference_action must be abort or record')
@@ -554,12 +559,16 @@ class EgoControl(NativeControl):
                         return f'{motion} clearance blocked by {source} at ({hit[0]:.2f}, {hit[1]:.2f}, {hit[2]:.2f})'
         return None
 
-    def _turn_issue(self, position, snapshot, stamp, start_xy=None):
+    def _turn_issue(self, position, snapshot, stamp, start_xy=None, hold_radius=0.0):
         if not self._cloud_ready(snapshot, stamp):
             return 'in-place turn requires fresh world-aligned LiDAR'
+        if hold_radius is None:
+            return 'in-place turn lost its horizontal hold reference'
         xy = snapshot['position'][:2]
-        if math.dist(position[:2], xy) > TURN_DRIFT_LIMIT_M or (
-            start_xy is not None and math.dist(start_xy, xy) > TURN_DRIFT_LIMIT_M
+        if (
+            hold_radius >= TURN_DRIFT_LIMIT_M
+            or math.dist(position[:2], xy) > TURN_DRIFT_LIMIT_M
+            or (start_xy is not None and math.dist(start_xy, xy) > TURN_DRIFT_LIMIT_M)
         ):
             return 'in-place turn exceeded the horizontal drift limit'
         measured = snapshot['position']
@@ -730,15 +739,21 @@ class EgoControl(NativeControl):
             keep_hold = False
             turn_start_xy = None
             if turn_only:
+                motion = self._turn_stability.observe(s, now)
+                speed_warning = math.hypot(*s['velocity'][:2]) > 0.12 or abs(s['velocity'][2]) > 0.20
                 if (
                     observation is not None
                     or self._active is not None
-                    or math.hypot(*s['velocity'][:2]) > 0.12
-                    or abs(s['velocity'][2]) > 0.20
+                    or (
+                        speed_warning
+                        and not (self.turn_settle_action == 'warn' and motion['status'] == 'holding')
+                    )
                 ):
                     raise SafetyError(
                         'in-place turns require a settled aircraft without an active translation'
                     )
+                if speed_warning:
+                    LOGGER.warning('turn_settle warning: continuing from bounded fresh poses %s', motion)
                 xyz = tuple(s['position'])
                 turn_start_xy = xyz[:2]
                 keep_hold = self._horizontal_compensation.enabled and self._settled_hold_valid(s)
@@ -846,10 +861,11 @@ class EgoControl(NativeControl):
             turn_guard = not plan_required and (
                 turn_only or abs(math.remainder(yaw - s['heading'], 2 * math.pi)) > self.YAW_TOL
             )
-            if turn_guard and (
-                issue := self._turn_issue(xyz if turn_only else measured, s, ros_now, turn_start_xy)
-            ):
-                raise SafetyError(issue)
+            if turn_guard:
+                radius = self._horizontal_compensation.turn_radius(s, self._hold) if turn_only else 0.0
+                issue = self._turn_issue(xyz if turn_only else measured, s, ros_now, turn_start_xy, radius)
+                if issue:
+                    raise SafetyError(issue)
             request = Goal(
                 uuid.uuid4().hex,
                 xyz,
@@ -1132,6 +1148,12 @@ class EgoControl(NativeControl):
     def _navigation_tick(self, s, now):
         with self._lock:
             request = self._request
+            self._turn_stability.observe(
+                dict(s, navigation={'state': 'executing'})
+                if self._active is not None or (request is not None and request.plan_required)
+                else s,
+                now,
+            )
             if request is None:
                 # Keep the inter-leg hover from learning the same bad bias.
                 if self._height_correction_suspended:
@@ -1434,21 +1456,30 @@ class EgoControl(NativeControl):
                 LOGGER.warning('EGO goal %s at ROS time %.6f: %s', request.id, stamp, error)
                 return True
             issue = None
+            yaw_rate = self.yaw_rate
             if request.turn_guard:
-                issue = self._turn_issue(map_command, s, stamp, request.turn_start_xy)
-                if request.turn_only:
-                    drift = math.dist(map_command[:2], s['position'][:2])
+                radius = (
+                    self._horizontal_compensation.turn_radius(s, self._hold) if request.turn_only else 0.0
+                )
+                issue = self._turn_issue(map_command, s, stamp, request.turn_start_xy, radius)
+                if request.turn_only and radius is not None:
+                    px4_drift = math.dist(map_command[:2], s['position'][:2])
+                    drift = max(px4_drift, radius)
                     request.turn_peak_m = max(request.turn_peak_m, drift)
                     if self._horizontal_compensation.enabled and vision is not None:
                         paused = drift > TURN_RESUME_M if request.turn_paused else drift >= TURN_PAUSE_M
+                        if not paused and drift > TURN_RESUME_M:
+                            # Slow down before pausing, without stalling just below the threshold.
+                            yaw_rate *= max(0.25, (TURN_PAUSE_M - drift) / (TURN_PAUSE_M - TURN_RESUME_M))
                         if paused and not request.turn_paused and not issue:
                             self._hold['yaw'] = s['heading']
                         if paused != request.turn_paused or issue:
                             LOGGER.info(
-                                'turn_hold goal=%s paused=%s drift_m=%.3f peak_m=%.3f issue=%s',
+                                'turn_hold goal=%s paused=%s drift_m=%.3f px4_m=%.3f peak_m=%.3f issue=%s',
                                 request.id,
                                 paused,
                                 drift,
+                                px4_drift,
                                 request.turn_peak_m,
                                 issue,
                             )
@@ -1468,7 +1499,7 @@ class EgoControl(NativeControl):
                 # Keep publishing the fixed position and current yaw setpoint.
                 # The deadline, live obstacle sweep and drift limit still apply.
                 turn = 0.0
-            yaw = math.remainder(yaw + max(-self.yaw_rate * dt, min(self.yaw_rate * dt, turn)), 2 * math.pi)
+            yaw = math.remainder(yaw + max(-yaw_rate * dt, min(yaw_rate * dt, turn)), 2 * math.pi)
             stopped = active is None or stamp >= active.end
             terminal = (
                 vision is not None
@@ -1536,7 +1567,9 @@ class EgoControl(NativeControl):
             if terminal or waiting:
                 # At a fixed endpoint both derivatives are zero. Use the same
                 # position-control publisher as hover, never a moving polynomial.
-                self._publish(reference, s=s, height_correction_mps=correction)
+                self._publish(
+                    reference, s=s, height_correction_mps=correction, turn_recovery=request.turn_paused
+                )
             else:
                 self._publish(
                     reference,

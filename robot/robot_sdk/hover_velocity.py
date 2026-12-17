@@ -71,11 +71,15 @@ class HoverVelocity:
                 raise ValueError('source gap or jump')
         rows.append(row)
 
+    def _track(self, s, velocity):
+        v = s['vision_height']
+        # Keep Z last so the horizontal integrator uses the same columns as before.
+        self._append(self._odom, (s['odom_stamp_s'], *_xy(s['position']), *velocity, s['position'][2]))
+        self._append(self._vision, (v['stamp_s'], *_xy(v['position']), v['position'][2]))
+
     def track_handover(self, s):
         """Retain source continuity checks while the bias filter is frozen."""
-        v = s['vision_height']
-        self._append(self._odom, (s['odom_stamp_s'], *_xy(s['position']), *_xy(s['velocity'])))
-        self._append(self._vision, (v['stamp_s'], *_xy(v['position'])))
+        self._track(s, _xy(s['velocity']))
 
     def observe(self, state, elapsed, phase, *, takeoff_hold=False):
         """Return a separate estimate. Ground observations never carry over into flight."""
@@ -84,7 +88,7 @@ class HoverVelocity:
         except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
             return self._reset('invalid_sample')
 
-    def survey_motion(self, state, elapsed):
+    def survey_motion(self, state, elapsed, *, for_turn=False):
         """Host-only estimate for a stationary rescan. Never feed it to a motion command."""
         velocity = state.get('linear_velocity')
         age = state.get('odom_age_s')
@@ -96,7 +100,7 @@ class HoverVelocity:
             or len(velocity) != 3
             or not all(map(_finite, velocity))
             or (state.get('navigation') or {}).get('state') in ('planning', 'executing')
-            or abs(velocity[2]) > 0.15
+            or abs(velocity[2]) > (0.18 if for_turn else 0.15)
             or math.hypot(*velocity[:2]) > 0.18
         ):
             return self._reset('moving_or_invalid')
@@ -111,14 +115,27 @@ class HoverVelocity:
             for start, finish in sample['positions']
         ]
         # Reject excursions (including out-and-back motion) hidden by a small net displacement.
+        z_rates = []
         for stream in (self._odom, self._vision):
-            points = [row[1:3] for row in stream if row[0] >= end - self.WINDOW_S]
+            window = [row for row in stream if row[0] >= end - self.WINDOW_S]
+            points = [row[1:3] for row in window]
             if math.hypot(*(max(col) - min(col) for col in zip(*points))) > 0.06:
                 return {'status': 'drifting'}
             # A late acceleration can be invisible in the full window average.
             recent = _at(stream, end - 0.36)
             if math.dist(recent[1:3], stream[-1][1:3]) > 0.11 * (stream[-1][0] - recent[0]):
                 return {'status': 'drifting'}
+            if for_turn:
+                # The two sources can have different Z origins. Compare changes at matched times.
+                start_z = _at(stream, end - self.WINDOW_S)[-1]
+                heights = [start_z, *(row[-1] for row in window)]
+                z_rates.append((_at(stream, end)[-1] - start_z) / self.WINDOW_S)
+                if max(heights) - min(heights) > 0.06 or abs(stream[-1][-1] - recent[-1]) > 0.11 * (
+                    stream[-1][0] - recent[0]
+                ):
+                    return {'status': 'drifting'}
+        if for_turn and abs(z_rates[0] - z_rates[1]) > self.MAX_RATE_DISAGREEMENT:
+            return {'status': 'drifting'}
         bias = sample['window_bias_xy_mps']
         mean = tuple(v + b for v, b in zip(sample['window_velocity_xy_mps'], bias))
         correction = _limit(bias, self.MAX_CONFIRMED_BIAS)
@@ -211,8 +228,7 @@ class HoverVelocity:
                 return self._reset('frozen')
             progress.append(changed)
         self._progress = tuple(progress)
-        self._append(self._odom, (ot, *_xy(s['position']), *velocity))
-        self._append(self._vision, (vt, *_xy(v['position'])))
+        self._track(s, velocity)
         self._elapsed, self._context = elapsed, context
         end = min(ot, vt)
         begin = end - self.WINDOW_S
