@@ -22,7 +22,7 @@ from uav_agent.unitree.communication import TimedClient, agent_channel
 from uav_agent.unitree.object_vision import Go2Vision
 from uav_agent.unitree.open_search import (
     TREE_STANDOFF_M,
-    OpenSearchMap,
+    FlowSearchMap,
     endpoint_clearance,
     search_mission,
     track_bounds,
@@ -177,7 +177,7 @@ class Skills(Go2Skills):
 class Search(StaticObjectAgent):
     continuous_search = True
     inspecting = False
-    exploration_type = OpenSearchMap
+    exploration_type = FlowSearchMap
     standoff_m = TREE_STANDOFF_M
 
     def verifier_for(self, target):

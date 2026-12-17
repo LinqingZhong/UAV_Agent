@@ -17,7 +17,7 @@ from .exploration import Go2ExplorationMap
 from .open_search import DISPATCH_MARGIN_M, return_segments
 from .return_route import TransitChanged, shortcut_index, transit_pair
 from .robot import Go2Skills
-from .search_pipeline import ArrivalScan, preplan, same_pose
+from .search_pipeline import ArrivalScan, ClearView, clear_negative, preplan, same_pose
 from .turn_scan import TurnScan, separation
 
 
@@ -36,6 +36,8 @@ class Go2InstructionAgent(InstructionAgent):
     _prediction = None
     _preferred = None
     _clear_checkpoint = None
+    _verify_hint = False
+    scan_latency = 0.6
     exploration_type = Go2ExplorationMap
     initial_rear_view = False
     observation_attempts = 1
@@ -150,6 +152,7 @@ class Go2InstructionAgent(InstructionAgent):
         self._search_failures = 0
         self._alternate_hint = None
         self._prediction = self._preferred = self.candidate_snapshot = None
+        self._verify_hint = False
         return await super()._explore(plan, step, index)
 
     def show_candidate(self, obs, result, stage):
@@ -190,7 +193,22 @@ class Go2InstructionAgent(InstructionAgent):
                     reference = (observation, result.box)
                 return result
 
+        first_sample = True
+        verify_hint, self._verify_hint = self._verify_hint, False
+
         def remember(detection, evidence):
+            nonlocal first_sample
+            first, first_sample = first_sample, False
+            if (
+                self.continuous_search
+                and first
+                and not verify_hint
+                and clear_negative(detection)
+                and evidence['odom_epoch'] == self.skills.frame.epoch
+                and 0 <= time.time() - evidence['observed_at_s'] <= 2.5
+            ):
+                self.record('clear_negative', plan.revision, waypoint=view_id, image=evidence['image'])
+                raise ClearView
             if detection.box and (detection.uncertain or detection.reframe or detection.confirmed):
                 self._alternate_hint = evidence
 
@@ -207,6 +225,8 @@ class Go2InstructionAgent(InstructionAgent):
                 max_frames=self.confirmation_attempts,
                 on_sample=remember,
             )
+        except ClearView:
+            matched = False
         except InconclusiveObservation:
             if self._alternate_hint is None:
                 raise
@@ -297,6 +317,7 @@ class Go2InstructionAgent(InstructionAgent):
         try:
             await self._navigate_waypoint(plan, waypoint, turn_only=True)
             hint = await scan.finish()
+            self._verify_hint |= scan.ambiguous
             if self.continuous_search and hint is None and scan.clear_at(self.last_state):
                 self._clear_checkpoint = waypoint.id
             return hint
@@ -407,6 +428,7 @@ class Go2InstructionAgent(InstructionAgent):
         frame = self.skills.frame
         desired = frame.heading + math.radians(waypoint.yaw_deg)
         search = step.skill == 'find' and detector is not None and not view.transit
+        self._verify_hint = False
         ready = moving_hint = anchor = None
         if view.orientation is None:
             if search and self.continuous_search and not subject_approach:
@@ -416,6 +438,7 @@ class Go2InstructionAgent(InstructionAgent):
                     await self._move_to_view(plan, view, step, subject_approach)
                     ready = await scan.finish()
                     moving_hint, anchor = scan.hint, scan.vote_anchor
+                    self._verify_hint = moving_hint is not None
                 finally:
                     self.skills.arrival_scan = None
                     await scan.close()
@@ -464,6 +487,20 @@ class Go2InstructionAgent(InstructionAgent):
         robot = getattr(self.skills, 'robot', None)
         if search and robot is not None:
             robot.turn_anchor = tuple(self.last_state['position'])
+            if (
+                self.continuous_search
+                and self.last_state.get('search_sweep')
+                and math.radians(25) <= abs(error) <= math.radians(120)
+            ):
+                robot.sweep_rate = max(0.28, min(0.45, math.radians(22) / max(self.scan_latency, 0.1)))
+                wide = False
+                self.record(
+                    'sweep_started',
+                    plan.revision,
+                    waypoint=turn.id,
+                    degrees=round(math.degrees(error), 1),
+                    rate_rad_s=robot.sweep_rate,
+                )
         try:
             return await self._finish_observation(
                 plan, turn, waypoint, step, detector, start, desired, search, wide
@@ -471,6 +508,7 @@ class Go2InstructionAgent(InstructionAgent):
         finally:
             if search and robot is not None:
                 robot.turn_anchor = None
+                robot.sweep_rate = None
 
     async def _finish_observation(self, plan, turn, waypoint, step, detector, start, desired, search, wide):
         frame = self.skills.frame
@@ -482,6 +520,28 @@ class Go2InstructionAgent(InstructionAgent):
                 return photo
         elif search:
             hint = await self._scan_turn(plan, turn, step, detector, start, desired)
+            robot = self.skills.robot
+            if getattr(robot, 'sweep_rate', None) is not None:
+                receipt = robot._completed
+                if not receipt or receipt['id'] != robot._job_id or receipt['phase'] != 'succeeded':
+                    raise RobotUnavailable('missing search sweep receipt')
+                if not receipt.get('sweep_stop') and separation(start, desired) > math.radians(90):
+                    self._recheck_heading(self.last_state)
+                    cell = self.exploration.cell(frame.to_local(self.last_state['position']))
+                    self.exploration.scanned_sectors.add(self.exploration.sector(cell))
+                if receipt.get('sweep_stop'):
+                    desired = receipt['sweep_yaw']
+                    if desired is None or not math.isfinite(desired):
+                        raise RobotUnavailable('missing search sweep stop heading')
+                    self.record(
+                        'sweep_stopped',
+                        plan.revision,
+                        waypoint=turn.id,
+                        reason=receipt['sweep_stop'],
+                        swept_deg=round(math.degrees(separation(start, desired)), 1),
+                    )
+                    self._recheck_heading(self.last_state)
+                robot.sweep_rate = None
         else:
             await self._navigate_waypoint(plan, turn, turn_only=True)
             hint = None

@@ -9,6 +9,16 @@ from ..robot import RobotUnavailable, SkillError
 from .turn_scan import separation
 
 
+class ClearView(Exception):
+    """End only the current Go2 inspection after logging its first negative."""
+
+
+def clear_negative(detection):
+    return not (
+        detection.confirmed or detection.uncertain or detection.reframe or detection.box
+    ) and detection.detail.strip().lower() in ('no', 'no.')
+
+
 def same_pose(state, anchor):
     return (
         anchor is not None
@@ -95,7 +105,7 @@ class ArrivalScan:
         )
         agent.show_candidate(obs, result, '到点预检' if anchor else '行进预判')
         if not anchor:
-            if result.confirmed and result.box:
+            if result.box and (result.confirmed or result.reframe or result.uncertain):
                 self.hint = obs
             return
         return obs, result, elapsed

@@ -1502,6 +1502,9 @@ function renderTask(state) {
     else if (state.live_watch && event === "moving_observation") item("行进预判", d.candidate ? "发现候选，等待静止复核" : "未确认");
     else if (state.live_watch && event === "settling_reused") item("到点预检", "已复用停稳期间的首帧");
     else if (state.live_watch && event === "scan_continued") item("连续扫视", "中间方向无候选，继续转向");
+    else if (state.live_watch && event === "sweep_started") item("连续扫视", "计划转角 " + d.degrees + "°");
+    else if (state.live_watch && event === "sweep_stopped") item("扫视停稳", (d.reason === "candidate" ? "出现候选，静止复核" : "保留漂移余量") + " · 已转 " + d.swept_deg + "°");
+    else if (state.live_watch && event === "clear_negative") item("快速搜索", "首帧明确未检出，继续搜索");
     else if (event === "observation") item("视觉检测", (d.confirmed ? "匹配" : d.uncertain ? "不确定" : "未确认") +
       " · " + d.target + " · " + Math.round(d.model_latency_s * 1000) + " ms");
     else if (event === "alternate_view_requested") item("疑似遮挡", "第 " + d.attempt + " 次换位评估 · 目标方位 " + d.bearing_deg + "°");

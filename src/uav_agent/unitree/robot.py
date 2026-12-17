@@ -76,6 +76,7 @@ class UnitreeRobot:
         self._completed = None
         self._dispatch_generation = 0
         self.turn_anchor = None
+        self.sweep_rate = None
         self.transit_pair = None
 
     def validate_steps(self, steps):
@@ -234,6 +235,7 @@ class UnitreeRobot:
             backend='unitree',
             planner={'ready': True},
             observation_turn=self.execution == 'live' and 'observation_turn' in raw.get('capabilities', []),
+            search_sweep=self.execution == 'live' and 'search_sweep' in raw.get('capabilities', []),
             linear_velocity=motion.get('velocity_mps'),
             forwarding=(raw.get('chassis') or {}).get('forwarding'),
             battery_fraction=battery,
@@ -306,6 +308,10 @@ class UnitreeRobot:
             raise RobotUnavailable('Go2 odometry changed before dispatch')
         target = point3(position, 'Go2 target')
         if observe_yaw is not None:
+            if self.sweep_rate is not None and (
+                self.turn_anchor is None or 'search_sweep' not in raw.get('capabilities', [])
+            ):
+                raise SkillError('search sweep unavailable')
             if self.execution != 'live' or 'observation_turn' not in raw.get('capabilities', []):
                 raise SkillError('Go2 gateway does not support observation turns')
             if math.dist(target, pose['position']) > 0.08:
@@ -342,6 +348,11 @@ class UnitreeRobot:
                 task_id=self._pending_task,
                 execution=self.execution,
                 observe_yaw_rad=observe_yaw,
+                **(
+                    {'sweep_rate_rad_s': self.sweep_rate}
+                    if observe_yaw is not None and self.sweep_rate is not None
+                    else {}
+                ),
                 **(
                     {'search_anchor': self.turn_anchor}
                     if observe_yaw is not None and self.turn_anchor is not None
@@ -463,7 +474,11 @@ class Go2Skills(RobotSkills):
 
     async def get_state(self) -> dict:
         state = await self.robot.state()
-        return {**compact_state(state), 'observation_turn': state.get('observation_turn', False)}
+        return {
+            **compact_state(state),
+            'observation_turn': state.get('observation_turn', False),
+            'search_sweep': state.get('search_sweep', False),
+        }
 
     async def wait_waypoint(self, goal, position, yaw, *, view_pose=False, **kwargs) -> dict:
         if (

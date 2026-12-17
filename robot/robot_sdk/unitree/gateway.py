@@ -59,6 +59,7 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         data['capabilities'].append('velocity')
                         if lidar and callable(getattr(routes.drive, 'turn', None)):
                             data['capabilities'].append('observation_turn')
+                            data['capabilities'].append('search_sweep')
                         data['chassis'] = routes.drive.state()
                     if path == '/health':
                         return self._json(dict(data, ok=ready))
@@ -128,6 +129,8 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         return self._json(routes.snapshot(job_id, wait))
                     if method == 'POST' and parts[3:] == ['cancel']:
                         return self._json(routes.cancel(job_id))
+                    if method == 'POST' and parts[3:] == ['finish-sweep']:
+                        return self._json(routes.finish_sweep(job_id, body.get('task_id')))
                 return self._json({'ok': False, 'error': 'unknown SDK endpoint'}, 404)
             except KeyError:
                 self._json({'ok': False, 'error': 'unknown job'}, 404)

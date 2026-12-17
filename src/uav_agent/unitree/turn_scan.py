@@ -17,6 +17,8 @@ class TurnScan:
         self.target, self.detector = target, detector
         self.last, self.end = start, end
         self.interval = min(math.radians(25), max(math.radians(10), separation(start, end) / 3))
+        if getattr(agent, 'continuous_search', False) and separation(start, end) > math.radians(90):
+            self.interval = math.radians(18)
         self.worker = None
         self.latest = None
         self.best = None
@@ -24,9 +26,15 @@ class TurnScan:
         self.ambiguous = False
         self.checkpoint_sampled = False
         self.seen = set()
+        self.sweep = None
+        self.braking = False
 
     async def progress(self, goal, state):
         # Called only by wait_waypoint on an executing, owned goal. Never replace it.
+        if self.braking:
+            return
+        if goal and 'sweep_rate_rad_s' in goal.get('params', {}):
+            self.sweep = goal['id'], goal['params']['task_id']
         angle = state['heading']
         near_checkpoint = (
             getattr(self.agent, 'continuous_search', False)
@@ -53,6 +61,8 @@ class TurnScan:
         except SkillError as exc:
             self.agent.record('turn_frame_skipped', self.plan.revision, reason=str(exc))
             return
+        if self.braking:
+            return
         self.last = obs.heading
         image = self.agent.memory.store_image(obs)
         if image in self.seen:
@@ -78,7 +88,10 @@ class TurnScan:
     async def _recognize(self):
         while self.latest is not None:
             (obs, image), self.latest = self.latest, None
+            started = time.monotonic()
             result = await self.agent._current(self.detector(self.target, obs), self.plan)
+            if self.sweep:
+                self.agent.scan_latency = time.monotonic() - started
             if result.uncertain or getattr(result, 'reframe', False) or result.box or result.confirmed:
                 self.ambiguous = True
                 if hasattr(self.agent, 'show_candidate'):
@@ -104,6 +117,16 @@ class TurnScan:
                 rank = (int(result.confirmed), -separation(obs.heading, self.end))
                 if self.best is None or rank > self.best[0]:
                     self.best = rank, obs.heading
+                if self.sweep and not self.braking:
+                    # Only stop our scan. Never turn cancel or lost ownership into arrival.
+                    self.braking = True
+                    robot = self.agent.skills.robot
+                    if self.latest is not None:
+                        self._drop_latest()
+                    if robot._job_id == self.sweep[0] and robot._completed is None:
+                        await self.agent._current(
+                            asyncio.to_thread(robot.client.finish_sweep, *self.sweep), self.plan
+                        )
 
     def clear_at(self, state):
         obs = self.negative

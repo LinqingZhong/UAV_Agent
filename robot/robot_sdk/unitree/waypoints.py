@@ -15,6 +15,7 @@ def route_params(params):
         'execution',
         'observe_yaw_rad',
         'search_anchor',
+        'sweep_rate_rad_s',
         'approach_epoch',
         'approach_target',
     }:
@@ -88,6 +89,11 @@ def route_params(params):
         ):
             raise ValueError('expected a nearby original search turn anchor')
         result['search_anchor'] = list(anchor)
+    if 'sweep_rate_rad_s' in params:
+        rate = params['sweep_rate_rad_s']
+        if 'search_anchor' not in result or type(rate) not in (int, float) or not 0.28 <= rate <= 0.45:
+            raise ValueError('expected a bounded search sweep rate')
+        result['sweep_rate_rad_s'] = rate
     return result
 
 
@@ -105,6 +111,8 @@ class RouteJob:
         self.drive_epoch = None
         self.odom_motion = False
         self.heading_hints = 0
+        self.sweep_stop = None
+        self.sweep_yaw = None
         self.plan = None
         self.plan_stamp = 0.0
 
@@ -132,6 +140,8 @@ class RouteJob:
             drive_stop_reason=self.drive_stop_reason,
             odom_motion=self.odom_motion,
             heading_hints=self.heading_hints,
+            sweep_stop=self.sweep_stop,
+            sweep_yaw=self.sweep_yaw,
             current_waypoint=self.current_waypoint,
             total_waypoints=len(self.params['points']),
         )
@@ -227,6 +237,16 @@ class Routes:
         with self.changed:
             job = self.jobs[job_id]
             self.changed.wait_for(lambda: job.status != 'running', timeout=wait)
+            return job.to_dict()
+
+    def finish_sweep(self, job_id, task_id):
+        """Request braking only. The turn loop still owns settling and the terminal receipt."""
+        with self.changed:
+            job = self.jobs[job_id]
+            if 'sweep_rate_rad_s' not in job.params or job.params['task_id'] != task_id:
+                raise ValueError('not the requested search sweep')
+            if job is self.active and not job.cancel.is_set() and job.phase == 'aligning':
+                job.sweep_stop = job.sweep_stop or 'candidate'
             return job.to_dict()
 
     def cancel(self, job_id):

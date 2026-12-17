@@ -134,6 +134,8 @@ def align(routes, job):
     settled = epoch = last_stamp = None
     checked = 0.0
     original = job.params.get('search_anchor')
+    sweep_rate = job.params.get('sweep_rate_rad_s')
+    initial_yaw = None
     controller = TurnRate(search=original is not None)
     with routes.changed:
         job.phase, job.current_waypoint = 'aligning', 0
@@ -163,12 +165,35 @@ def align(routes, job):
             if abs(odom['stamp_s'] - scan['stamp_s']) > 0.5:
                 raise RuntimeError('turn map and odometry out of sync')
             error = math.remainder(target - yaw, 2 * math.pi)
-            rate = controller.command(error, odom['stamp_s'])
+            if sweep_rate is not None:
+                if initial_yaw is None:
+                    initial_yaw = yaw
+                    if abs(error) > math.radians(125):
+                        raise RuntimeError('search sweep exceeds angle limit')
+                # A rolling checkpoint replaces the stationary split. Keep 2 cm
+                # in reserve and never resume a sweep once braking is requested.
+                swept = abs(math.remainder(yaw - initial_yaw, math.tau))
+                drift = math.dist(p, original)
+                if drift >= 0.10 or (swept >= math.radians(55) and drift * (1 + abs(error) / swept) >= 0.10):
+                    job.sweep_stop = job.sweep_stop or 'drift_margin'
+                if job.sweep_stop:
+                    if job.sweep_yaw is None or abs(
+                        math.remainder(yaw - job.sweep_yaw, math.tau)
+                    ) > math.radians(2):
+                        job.sweep_yaw, settled = yaw, None
+                    rate = 0.0
+                else:
+                    rate = max(-sweep_rate, min(sweep_rate, controller.command(error, odom['stamp_s'])))
+            else:
+                rate = controller.command(error, odom['stamp_s'])
             if not rate:
                 drive.stop()
                 if settled is None:
                     settled = odom['stamp_s']
                 elif odom['stamp_s'] - settled >= 0.35:
+                    if sweep_rate is not None:
+                        # Close the brake-request window before releasing the job lock.
+                        job.phase = 'settled'
                     return 4, []
             else:
                 settled = None
