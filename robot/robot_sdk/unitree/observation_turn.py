@@ -78,7 +78,12 @@ class TurnRate:
     ACCEPT = math.radians(5)
     AIM = math.radians(3.5)
 
-    def __init__(self):
+    def __init__(self, *, search=False):
+        # Search verifies the actual view within 8 degrees. Keep a small
+        # reserve for settling. Precision turns retain their original bands.
+        self.search = search
+        self.accept = math.radians(7.5) if search else self.ACCEPT
+        self.aim = math.radians(7) if search else self.AIM
         self.anchor = None
         self.best = None
         self.boost_until = 0.0
@@ -87,8 +92,8 @@ class TurnRate:
         # Already aligned? Don't move. Once correcting, brake further inside
         # the band. A sign change in tolerance also brakes without reversing.
         magnitude = abs(error)
-        if magnitude <= self.ACCEPT and (
-            self.anchor is None or magnitude <= self.AIM or error * self.anchor[0] <= 0
+        if magnitude <= self.accept and (
+            self.anchor is None or magnitude <= self.aim or error * self.anchor[0] <= 0
         ):
             self.anchor = None
             return 0.0
@@ -99,7 +104,7 @@ class TurnRate:
         elif self.best is None or magnitude <= self.best[0] - math.radians(0.5):
             self.best = (magnitude, stamp)
         elif stamp - self.best[1] >= 3.0:
-            if magnitude <= self.ACCEPT:
+            if magnitude <= self.accept:
                 self.anchor = None
                 return 0.0
             raise RuntimeError('observation turn stalled near target')
@@ -115,7 +120,8 @@ class TurnRate:
                 # the stop condition, direction and safety inputs every tick.
                 self.boost_until = stamp + 0.35
                 self.anchor = (error, stamp)
-        rate = min(0.45, max(0.12, magnitude * 1.3))
+        # Stay above the low-rate dead zone until the search brake point.
+        rate = min(0.45, max(0.22 if self.search else 0.12, magnitude * 1.3))
         if stamp < self.boost_until:
             rate = max(rate, 0.24)
         return math.copysign(rate, error)
@@ -127,7 +133,8 @@ def align(routes, job):
     deadline = time.monotonic() + 13.0
     settled = epoch = last_stamp = None
     checked = 0.0
-    controller = TurnRate()
+    original = job.params.get('search_anchor')
+    controller = TurnRate(search=original is not None)
     with routes.changed:
         job.phase, job.current_waypoint = 'aligning', 0
     while not job.cancel.is_set():
@@ -151,6 +158,8 @@ def align(routes, job):
             p, yaw = pose(odom)
             if math.dist(p, anchor) > 0.12 or (last_stamp is not None and odom['stamp_s'] < last_stamp):
                 raise RuntimeError('turn position drift or odometry reset')
+            if original is not None and math.dist(p, original) > 0.12:
+                raise RuntimeError('cumulative observation turn drift exceeds 12 cm')
             if abs(odom['stamp_s'] - scan['stamp_s']) > 0.5:
                 raise RuntimeError('turn map and odometry out of sync')
             error = math.remainder(target - yaw, 2 * math.pi)

@@ -14,6 +14,7 @@ def route_params(params):
         'task_id',
         'execution',
         'observe_yaw_rad',
+        'search_anchor',
         'approach_epoch',
         'approach_target',
     }:
@@ -76,6 +77,17 @@ def route_params(params):
         ):
             raise ValueError('expected one live odom anchor, task_id and absolute yaw in radians')
         result['observe_yaw_rad'] = angle
+    if 'search_anchor' in params:
+        anchor = params['search_anchor']
+        if (
+            'observe_yaw_rad' not in result
+            or not isinstance(anchor, (list, tuple))
+            or len(anchor) != 3
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in anchor)
+            or math.dist(normalized[0], anchor) > 0.12
+        ):
+            raise ValueError('expected a nearby original search turn anchor')
+        result['search_anchor'] = list(anchor)
     return result
 
 

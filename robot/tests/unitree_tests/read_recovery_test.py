@@ -97,6 +97,62 @@ class ReadRecovery(unittest.IsolatedAsyncioTestCase):
 
 
 class WideTurns(unittest.IsolatedAsyncioTestCase):
+    async def revisit(self, drift, start=-16.63, desired=-115.06, hint=-45.60, epoch=0):
+        agent = object.__new__(Go2InstructionAgent)
+        robot = NS(turn_anchor=None)
+        original = dict(
+            position=(0, 0, 0.3), heading=math.radians(start), odom_epoch=0, observation_turn=True
+        )
+        end = dict(original, position=(drift, 0, 0.3), heading=math.radians(-87.77), odom_epoch=epoch)
+        agent.skills = NS(
+            frame=MissionFrame((0, 0, 0.3), 0.0, 0),
+            robot=robot,
+            get_state=AsyncMock(side_effect=[original, end]),
+        )
+        agent.record = Mock()
+        agent._recheck_heading = Mock()
+        plan = NS(revision=1)
+        view = NS(orientation=True, transit=False, waypoint=Waypoint('scan', (0.0, 0.0, 0.0), desired))
+
+        async def current(task, plan):
+            return await task
+
+        async def scan(*args):
+            agent.last_state = dict(end, odom_epoch=0)
+            return math.radians(hint)
+
+        async def turn(*args, **kwargs):
+            self.assertEqual(robot.turn_anchor, original['position'])
+            agent.last_state = dict(end, heading=math.radians(hint))
+
+        agent._current = current
+        agent._scan_turn = scan
+        agent._navigate_waypoint = AsyncMock(side_effect=turn)
+        await agent._navigate_view(plan, view, NS(skill='find'), object())
+        self.assertIsNone(robot.turn_anchor)
+        agent._recheck_heading.assert_called_once()
+        return agent
+
+    async def test_recorded_red_cube_recheck_keeps_actual_heading(self):
+        agent = await self.revisit(0.088)
+        agent._navigate_waypoint.assert_not_awaited()
+        event = agent.record.call_args
+        self.assertEqual(event.args[0], 'turn_recheck_skipped')
+        self.assertAlmostEqual(event.kwargs['projected_m'], 0.1402, places=3)
+        self.assertAlmostEqual(math.degrees(agent.last_state['heading']), -87.77)
+
+    async def test_small_drift_keeps_recheck(self):
+        agent = await self.revisit(0.025)
+        agent._navigate_waypoint.assert_awaited_once()
+
+    async def test_short_sweep_recheck_has_same_limit(self):
+        agent = await self.revisit(0.075, desired=-90)
+        agent._navigate_waypoint.assert_not_awaited()
+
+    async def test_recheck_rejects_epoch_change(self):
+        with self.assertRaisesRegex(SkillError, 'odometry changed'):
+            await self.revisit(0.02, epoch=1)
+
     async def run_turn(self, drift, detected=None, yaw=99.0):
         agent = object.__new__(Go2InstructionAgent)
         agent.skills = NS(frame=MissionFrame((0.0, 0.0, 0.3), 0.0, 0))

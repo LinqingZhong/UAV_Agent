@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from robot_sdk.unitree.gateway import serve
+from robot_sdk.unitree.observation_turn import TurnRate
 from robot_sdk.unitree.waypoints import Routes, route_params
 
 from uav_agent.memory import MissionMemory
@@ -51,6 +52,51 @@ class ObservationTests(unittest.TestCase):
         return self.routes.submit(
             dict(points=[[0, 0, 0.3]], frame='map', task_id='turn', execution='live', observe_yaw_rad=yaw)
         )
+
+    def test_search_brakes_earlier_without_changing_final_turns(self):
+        for sign in (-1, 1):
+            search = TurnRate(search=True)
+            normal = TurnRate()
+            for c in (search, normal):
+                self.assertEqual(c.command(sign * math.radians(74), 1), sign * 0.45)
+            self.assertAlmostEqual(search.command(sign * math.radians(8.4), 2), sign * 0.22)
+            self.assertEqual(search.command(sign * math.radians(6.9), 2.2), 0)
+            self.assertEqual(search.command(sign * math.radians(7.4), 2.3), 0)
+            self.assertGreater(abs(normal.command(sign * math.radians(6.9), 2.2)), 0)
+
+    def test_original_anchor_only_for_live_observation_turns(self):
+        params = dict(
+            points=[[0, 0, 0.3]],
+            frame='map',
+            task_id='yaw',
+            execution='live',
+            observe_yaw_rad=0.4,
+            search_anchor=[0, 0, 0.3],
+        )
+        self.assertEqual(route_params(params)['search_anchor'], params['search_anchor'])
+        for anchor in ([0.121, 0, 0.3], [True, 0, 0.3], [math.nan, 0, 0.3], [], None):
+            with self.assertRaises(ValueError):
+                route_params(dict(params, search_anchor=anchor))
+        del params['observe_yaw_rad']
+        with self.assertRaises(ValueError):
+            route_params(params)
+
+    def test_search_gateway_stops_on_cumulative_drift(self):
+        # Relative to this waypoint the displacement is 4 cm. Relative to the
+        # start of the search it is 13 cm. The gateway must not start a pivot.
+        job = self.routes.submit(
+            dict(
+                points=[[-0.04, 0, 0.3]],
+                frame='map',
+                task_id='search',
+                execution='live',
+                observe_yaw_rad=0.5,
+                search_anchor=[-0.13, 0, 0.3],
+            )
+        )
+        receipt = self.routes.snapshot(job.id, 1)
+        self.assertIn('cumulative', receipt['error']['message'])
+        self.assertEqual(self.sim.room.heading, 0)
 
     def test_shortest_arc_and_settling(self):
         self.sim.room.heading = math.radians(172)
@@ -202,6 +248,7 @@ class ObservationTests(unittest.TestCase):
                         self.assertEqual(len(turns), 0)
                     else:
                         self.assertEqual(len(turns), 2)
+                        self.assertEqual(turns[0].params['search_anchor'], turns[1].params['search_anchor'])
                         self.assertGreaterEqual(len(set(round(h) for h in samples[3:-2])), 2)
                         self.assertTrue(36 < samples[-1] < 72)
                     self.assertLess(math.dist(sim.room.position, sim.room.home), 0.01)

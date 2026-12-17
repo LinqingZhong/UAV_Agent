@@ -269,6 +269,7 @@ class UnitreeClient(RobotClient):
         wait=0.0,
         execution='preview',
         observe_yaw_rad=None,
+        search_anchor=None,
         approach_epoch=None,
         approach_target=None,
     ):
@@ -279,6 +280,8 @@ class UnitreeClient(RobotClient):
             params['approach_target'] = list(approach_target)
         if observe_yaw_rad is not None:
             params['observe_yaw_rad'] = observe_yaw_rad
+        if search_anchor is not None:
+            params['search_anchor'] = list(search_anchor)
         if execution != 'preview':
             params['execution'] = execution
         if task_id is not None:

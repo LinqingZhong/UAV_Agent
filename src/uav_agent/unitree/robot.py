@@ -326,6 +326,11 @@ class UnitreeRobot:
                 task_id=self._pending_task,
                 execution=self.execution,
                 observe_yaw_rad=observe_yaw,
+                **(
+                    {'search_anchor': self.turn_anchor}
+                    if observe_yaw is not None and self.turn_anchor is not None
+                    else {}
+                ),
                 **({'approach_epoch': self.approach_epoch} if self.approach_epoch else {}),
                 **({'approach_target': self.approach_target} if self.approach_target is not None else {}),
             )

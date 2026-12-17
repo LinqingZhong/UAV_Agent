@@ -19,6 +19,15 @@ from .robot import Go2Skills
 from .turn_scan import TurnScan, separation
 
 
+def projected_turn_drift(drift, swept, remaining):
+    """Estimate displacement from the original search pose, including a reverse arc."""
+    if not all(math.isfinite(v) and v >= 0 for v in (drift, swept, remaining)) or swept <= 0:
+        raise SkillError('invalid search turn measurements')
+    if drift > 0.12:
+        raise SkillError('observation turn position drift')
+    return drift * (1 + remaining / swept)
+
+
 class Go2InstructionAgent(InstructionAgent):
     exploration_type = Go2ExplorationMap
     initial_rear_view = False
@@ -280,7 +289,7 @@ class Go2InstructionAgent(InstructionAgent):
             return mid, None, photo
         # Reserve 2 cm for settling. Use the real camera heading for coverage.
         swept = separation(start, state['heading'])
-        if drift * (1 + remaining / swept) >= 0.10:
+        if projected_turn_drift(drift, swept, remaining) >= 0.10:
             if remaining > math.radians(55):
                 raise SkillError('insufficient drift margin for remaining turn')
             self.record('turn_shortened', plan.revision, waypoint=turn.id, drift_m=drift)
@@ -331,18 +340,20 @@ class Go2InstructionAgent(InstructionAgent):
             turn = Waypoint(waypoint.id + '_yaw', local, waypoint.yaw_deg)
         wide = search and abs(error) > math.radians(90)
         robot = getattr(self.skills, 'robot', None)
-        if wide and robot is not None:
+        if search and robot is not None:
             robot.turn_anchor = tuple(self.last_state['position'])
         try:
             return await self._finish_observation(
                 plan, turn, waypoint, step, detector, start, desired, search, wide
             )
         finally:
-            if wide and robot is not None:
+            if search and robot is not None:
                 robot.turn_anchor = None
 
     async def _finish_observation(self, plan, turn, waypoint, step, detector, start, desired, search, wide):
         frame = self.skills.frame
+        origin = tuple(self.last_state['position'])
+        epoch = self.last_state.get('odom_epoch')
         if wide:
             desired, hint, photo = await self._wide_search_turn(plan, turn, step, detector, start, desired)
             if photo:
@@ -355,9 +366,31 @@ class Go2InstructionAgent(InstructionAgent):
         if separation(desired, self.last_state['heading']) > math.radians(8):
             raise SkillError('observation heading not reached')
         if hint is not None:
-            # One bounded revisit, never chain turns or approach from a moving frame.
-            if separation(hint, self.last_state['heading']) > math.radians(8):
-                local = frame.to_local(tuple(self.last_state['position']))
+            # Let the camera and inference finish, then use the latest settled pose.
+            # Never reset the original anchor at a checkpoint or before a revisit.
+            state = self.last_state = await self._current(self.skills.get_state(), plan)
+            if state.get('odom_epoch') != epoch:
+                raise SkillError('odometry changed during observation turn')
+            remaining = separation(hint, state['heading'])
+            if remaining > math.radians(8):
+                drift = math.dist(origin, state['position'])
+                predicted = projected_turn_drift(drift, separation(start, state['heading']), remaining)
+                # Keep the same 2 cm settling reserve as the forward scan. When
+                # exhausted, let the normal inspector verify the actual sector.
+                if predicted >= 0.10:
+                    self.record(
+                        'turn_recheck_skipped',
+                        plan.revision,
+                        waypoint=waypoint.id,
+                        reason='drift_margin',
+                        drift_m=round(drift, 4),
+                        projected_m=round(predicted, 4),
+                        remaining_deg=round(math.degrees(remaining), 1),
+                        heading_rad=state['heading'],
+                    )
+                    self._recheck_heading(state)
+                    return None
+                local = frame.to_local(tuple(state['position']))
                 bearing = math.degrees(math.remainder(hint - frame.heading, math.tau))
                 revisit = Waypoint(waypoint.id + '_verify', local, bearing)
                 self.record('turn_recheck', plan.revision, waypoint=waypoint.id, yaw_deg=bearing)
