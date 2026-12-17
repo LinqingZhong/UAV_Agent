@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Protocol
 
 from .mission import label, number, point3
@@ -303,6 +303,13 @@ class Step:
     bounds: int | dict | None = None
     transit: bool = False
 
+    def as_record(self) -> dict:
+        """Use the same move fields in the plan, console and report. Keep legacy offset."""
+        data = asdict(self)
+        if self.skill == 'move':
+            data.update(frame='body', offset_m=self.offset)
+        return data
+
     @classmethod
     def parse(cls, raw: dict) -> Step:
         skill = raw.get('skill')
@@ -343,6 +350,8 @@ class Step:
         if skill == 'continuous_survey':
             return cls(skill)
         if skill == 'move':
+            if raw.get('frame', 'body') != 'body':
+                raise ValueError('move requires a body-relative offset_m and yaw_deg')
             offset = point3(raw.get('offset_m', [0, 0, 0]), 'offset_m')
             yaw = number(raw.get('yaw_deg', 0), 'yaw_deg')
             if abs(yaw) > 180 or (not any(offset) and not yaw):

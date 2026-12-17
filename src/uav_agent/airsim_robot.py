@@ -52,7 +52,7 @@ def _grid(depth: np.ndarray, grid: tuple[int, int]) -> np.ndarray:
     h, w = depth.shape
     if h % gy == 0 and w % gx == 0:                          # 540x960 into 90x160: whole 6x6 blocks
         out = np.median(depth.reshape(gy, h // gy, gx, w // gx), axis=(1, 3)).astype(np.float32)
-        out[(out <= 0.05) | (out > 40)] = 0
+        out[~np.isfinite(out) | (out <= 0.05) | (out > 40)] = 0
         return out
     rows = np.minimum(np.arange(h) * gy // h, gy - 1)
     cols = np.minimum(np.arange(w) * gx // w, gx - 1)
@@ -62,8 +62,13 @@ def _grid(depth: np.ndarray, grid: tuple[int, int]) -> np.ndarray:
         for c in range(gx):
             cell = band[:, cols == c]
             out[r, c] = np.median(cell) if cell.size else 0
-    out[(out <= 0.05) | (out > 40)] = 0
+    out[~np.isfinite(out) | (out <= 0.05) | (out > 40)] = 0
     return out
+
+
+def _aligned_depth_mm(depth_m, grid=(160, 90)) -> list:
+    """Convert simulator metres to the same integer millimetre grid as the OWL SDK."""
+    return np.rint(_grid(np.asarray(depth_m), grid) * 1000).astype(int).tolist()
 
 
 class VoxelMap:
@@ -211,7 +216,10 @@ class GridPlanner:
                                                                              max(0, g[1]-k):g[1]+k+1]
         if not passable[g]:
             return None
-        h = lambda c: math.hypot(c[0] - g[0], c[1] - g[1])
+
+        def h(c):
+            return math.hypot(c[0] - g[0], c[1] - g[1])
+
         openq, came, cost = [(h(s), 0.0, s)], {}, {s: 0.0}
         steps = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
         while openq:
@@ -383,16 +391,34 @@ class AirSimWorld:
         pose = {'position': list(self.to_harness(st['position'])), 'heading': self.heading(st['orientation_xyzw']),
                 'epoch': 0, 'frame': 'world'}
         meta = {'stamp_s': now, 'stamp': now, 'capture_pose': pose, 'sim_time_s': self.obs.time_s}
-        depth = self._aligned_depth(v)
+        if 'depth_m' in raw:
+            depth = _aligned_depth_mm(raw['depth_m'])
+        else:
+            depth = self._aligned_depth(v)
         if depth is not None:
             meta['aligned_depth_mm'] = depth
         self.images[v] = (buf.getvalue(), meta)
 
     def rgbd(self, v, grid=(160, 90)) -> tuple[bytes, dict]:
-        import airsim
         st = self.state_of(v)
-        pose = {'position': list(self.to_harness(st['position'])), 'heading': self.heading(st['orientation_xyzw']),
-                'epoch': 0, 'frame': 'world'}
+        pose = {
+            'position': list(self.to_harness(st['position'])),
+            'heading': self.heading(st['orientation_xyzw']),
+            'epoch': 0,
+            'frame': 'world',
+        }
+        if read_rgbd := getattr(self.env, 'read_rgbd', None):
+            frame = read_rgbd(v)
+            now = time.time()
+            return frame['data'], {
+                'stamp_s': now,
+                'stamp': now,
+                'capture_pose': pose,
+                'sim_time_s': self.obs.time_s,
+                'aligned_depth_mm': _aligned_depth_mm(frame['depth_m'], grid),
+                'depth_full': frame['depth_m'],
+            }
+        import airsim
         with self.client_lock:
             scene, depth = self._client.simGetImages([airsim.ImageRequest('FrontCamera', airsim.ImageType.Scene, False, True),
                                                       airsim.ImageRequest('FrontCamera', airsim.ImageType.DepthPerspective,
@@ -402,9 +428,8 @@ class AirSimWorld:
         buf = io.BytesIO()
         pil.save(buf, 'JPEG', quality=90)
         d = np.asarray(depth.image_data_float, np.float32).reshape(depth.height, depth.width)
-        coarse = _grid(d, grid)
         return buf.getvalue(), {'stamp_s': now, 'stamp': now, 'capture_pose': pose, 'sim_time_s': self.obs.time_s,
-                                'aligned_depth_mm': np.round(coarse * 1000).astype(int).tolist(), 'depth_full': d}
+                                'aligned_depth_mm': _aligned_depth_mm(d, grid), 'depth_full': d}
 
     def _aligned_depth(self, v, grid=(160, 90)) -> list | None:
         """Depth from the same camera (the OWL gimbal camera's aligned range), as a coarse grid in millimetres."""
@@ -418,8 +443,7 @@ class AirSimWorld:
         if not response.width:
             return None
         depth = np.asarray(response.image_data_float, np.float32).reshape(response.height, response.width)
-        coarse = _grid(depth, grid)
-        return np.round(coarse * 1000).astype(int).tolist()
+        return _aligned_depth_mm(depth, grid)
 
     def _scan_all(self) -> None:
         for v in self.vehicles:

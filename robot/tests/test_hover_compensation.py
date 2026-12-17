@@ -5,12 +5,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from robot_sdk.owl.native import NativeControl
 from robot_sdk.owl.ego import EgoControl, Goal
-from robot_sdk.owl.telemetry import Telemetry
 from robot_sdk.owl.hover_compensation import HoverCompensation
-from test_hover_velocity import frame, state
+from robot_sdk.owl.native import NativeControl
+from robot_sdk.owl.telemetry import Telemetry
 from test_hold_handover import Message
+from test_hover_velocity import frame, state
 
 
 def sample(index):
@@ -21,24 +21,115 @@ def sample(index):
 
 
 class CompensationTest(unittest.TestCase):
-    def test_sustained_saturation_requires_two_displaced_anchors_and_releases(self):
+    def test_measured_bias_and_bounded_drift_handover(self):
+        # Flight 610: the EKF reports negative vx as both positions move +X.
         c = HoverCompensation(True)
-        ref = dict(x=0., y=1., z=.75, yaw=0.)
+        ref = dict(x=0., y=1., z=.9, yaw=0.)
         c.begin(state(0., ground=True, z=0.), ref)
-        before = (0., 0.)
-        for i in range(80):
+        previous = (0., 0.)
+        for i in range(62):
             s = sample(i)
-            s['velocity'] = [-.11, 0., 0.]
-            s['position'][0] = .02 if i < 40 or i >= 65 else .04
-            s['vision_height']['position'][0] = 2.08
-            output = c.update(s, .1*i, ref, allowed=True)
-            self.assertLessEqual(math.dist(before, output), .0040001)
-            self.assertLessEqual(math.hypot(*output), .0800001)
-            if i < 45 or i >= 70:
-                self.assertLessEqual(math.hypot(*output), .0600001)
-            if i == 64:
-                self.assertAlmostEqual(output[0], -.08)
-            before = output
+            s['velocity'] = [-.123, 0., 0.]
+            s['position'][0] = .03 + .0003 * i
+            s['vision_height']['position'][0] = 2.065 + .0009 * i
+            out = c.update(s, i * .1, ref, allowed=True)
+            self.assertLessEqual(math.dist(out, previous), .0040001)
+            self.assertLessEqual(math.hypot(*out), .1200001)
+            previous = out
+        self.assertAlmostEqual(c.status()['window_bias_xy_mps'][0], -.126)
+        self.assertAlmostEqual(c.status()['window_velocity_xy_mps'][0], .003)
+        self.assertLess(out[0], -.10)
+        for i in range(62, 71):
+            s = sample(i)
+            s['position'][0] = .048
+            s['vision_height']['position'][0] = 2.121 if i == 62 else 2.118
+            current = c.update(s, .1*i, ref, allowed=True, handing_over=i > 62)
+            self.assertAlmostEqual(c.check_drift(.118, .1*i), .121)
+            self.assertLessEqual(math.dist(current, previous), .0040001)
+            if i <= 64:
+                self.assertEqual(current, out)
+            else:
+                self.assertLess(abs(current[0]), abs(previous[0]))
+            previous = current
+        self.assertEqual(c.status()['status'], 'drift_limit')
+        s['mode'] = 'AUTO.LAND'
+        self.assertEqual(c.update(s, 7.1, ref, allowed=True, handing_over=True), (0., 0.))
+        c.begin(state(0., ground=True, z=0.), ref)
+        self.assertIsNone(c.check_drift(0., 7.2))
+
+    def test_aligned_return_uses_stage_headroom_and_keeps_both_anchors(self):
+        c = HoverCompensation(True)
+        ref = dict(x=0., y=1., z=.9, yaw=0.)
+        c.begin(state(0., ground=True, z=0.), ref)
+        previous = (0., 0.)
+        for i in range(55):
+            s = frame(i, velocity=(-.057, 0.), delay=.06)
+            s['velocity'] = s.pop('linear_velocity')
+            s['position'][0] = .043
+            s['vision_height']['position'][0] = 2.111
+            out = c.update(s, i * .1, ref, allowed=True)
+            self.assertLessEqual(math.dist(out, previous), .0040001)
+            self.assertLessEqual(math.hypot(*out), .0800001)
+            previous = out
+        status = c.status()
+        self.assertAlmostEqual(status['aligned_lio_minus_px4_m'][0], .068)
+        self.assertAlmostEqual(status['aligned_stamp_s'], s['vision_height']['stamp_s'])
+        self.assertAlmostEqual(status['bias_xy_mps'][0], -.045, delta=.001)
+        self.assertLess(status['return_target_xy_mps'][0], -.03)
+        self.assertLess(out[0], -.07)
+        self.assertEqual(ref['x'], 0.)
+
+    def test_fixed_hold_corrects_shared_position_error_even_without_velocity_bias(self):
+        def run(lio, motion=0.):
+            c = HoverCompensation(True)
+            ref = dict(x=0., y=1., z=.75, yaw=0.)
+            c.begin(state(0., ground=True, z=0.), ref)
+            previous = (0., 0.)
+            for i in range(36):
+                s = sample(i)
+                s['velocity'] = [motion, 0., 0.]
+                s['position'][0] = .087 + motion * i * .1
+                s['vision_height']['position'][0] = 2. + lio + motion * i * .1
+                out = c.update(s, i * .1, ref, allowed=True)
+                self.assertLessEqual(math.dist(previous, out), .0040001)
+                self.assertLessEqual(math.hypot(*out), .0400001)
+                previous = out
+            self.assertEqual(ref['x'], 0.)
+            return out
+
+        self.assertAlmostEqual(run(.087)[0], -.04)
+        self.assertEqual(run(0.), (0., 0.))
+        self.assertEqual(run(-.087), (0., 0.))
+        self.assertAlmostEqual(run(.087, motion=-.02)[0], 0.)
+
+    def test_position_and_combined_output_do_not_change_bias_or_qualification(self):
+        # Identical motion and velocity residuals. Only the distance to the
+        # original anchors differs, so exactly one hold needs position return.
+        def run(x, lio):
+            c, ref = HoverCompensation(True), object()
+            c.begin(state(0., ground=True, z=0.), ref)
+            before = (0., 0.)
+            history = []
+            for i in range(65):
+                s = sample(i)
+                s['position'][0] = x
+                s['vision_height']['position'][0] = 2. + lio
+                s['velocity'] = [-.075, 0., 0.]
+                out = c.update(s, .1*i, ref, allowed=True)
+                self.assertLessEqual(math.dist(before, out), .0040001)
+                self.assertLessEqual(math.hypot(*out), .0800001)
+                before = out
+                history.append(c.status())
+            return history
+
+        near, far = run(0., 0.), run(.04, .08)
+        for a, b in zip(near, far):
+            self.assertEqual(a['bias_xy_mps'], b['bias_xy_mps'])
+            self.assertEqual(a['stage_limit_mps'], b['stage_limit_mps'])
+        self.assertEqual(near[-1]['return_allocated_xy_mps'], [0., 0.])
+        self.assertAlmostEqual(near[-1]['feedforward_xy_mps'][0], -.063, delta=.0001)
+        self.assertAlmostEqual(far[-1]['return_allocated_xy_mps'][0], -.017, delta=.0001)
+        self.assertAlmostEqual(far[-1]['feedforward_xy_mps'][0], -.08)
 
     def test_aligned_vertical_response_only_follows_an_outward_hold_error(self):
         def response(z, vz, *, moving=False, landing=False):
@@ -62,29 +153,44 @@ class CompensationTest(unittest.TestCase):
         self.assertAlmostEqual(response(.77, .03, moving=True), baseline)
         self.assertAlmostEqual(response(.77, .03, landing=True), baseline)
 
-    def test_extra_bias_requires_persistent_dual_drift_and_original_hold(self):
+    def test_bias_survives_approach_and_yaw_but_releases_when_residual_disappears(self):
         c = HoverCompensation(True)
         ref = dict(x=0., y=1., z=.75, yaw=0.)
         c.begin(state(0., ground=True, z=0.), ref)
         last = (0., 0.)
-        for i in range(85):
+        for i in range(130):
             s = sample(i)
-            s['velocity'] = [-.10, 0., 0.]
-            s['position'][0] = .04
-            # One source alone must not increase the bound, nor a brief
-            # excursion followed by disagreement.
-            s['vision_height']['position'][0] = 2.04 if 32 <= i <= 34 or i >= 40 else 2.
+            # Flight 611: PX4 comes close to its anchor, FAST-LIO is still
+            # displaced, and the two window velocities confirm the bias.
+            s['position'][0] = .04 - .0025 * min(12, max(0, i - 40))
+            s['vision_height']['position'][0] = 2.08
+            vx = -.025 if 40 < i <= 52 else 0.
+            s['velocity'] = [vx - (.09 if i < 70 else 0.), 0., 0.]
             if i == 65:
                 prev, ref = ref, dict(ref)
                 c.terminal(s, prev, ref, (0., 1.), translated=False)
             out = c.update(s, i * .1, ref, allowed=True)
             self.assertLessEqual(math.dist(last, out), .00400001)
-            self.assertLessEqual(math.hypot(*out), .06000001)
-            if i < 44 or i >= 71:
+            if i < 16:
                 self.assertLessEqual(math.hypot(*out), .04000001)
-            if i == 64:
-                self.assertAlmostEqual(out[0], -.06)
+            if 45 <= i < 70:
+                self.assertLess(out[0], -.075)
+            if 52 <= i < 70:
+                self.assertAlmostEqual(math.hypot(*c.status()['return_target_xy_mps']), 0.)
             last = out
+        self.assertAlmostEqual(out[0], 0., delta=.0001)
+
+    def test_speed_disagreement_cannot_qualify_extra_bias(self):
+        c, ref = HoverCompensation(True), object()
+        c.begin(state(0., ground=True, z=0.), ref)
+        for i in range(48):
+            s = sample(i)
+            s['position'][0] = -.047 + .002 * i
+            s['vision_height']['position'][0] = 2.047 - .002 * i
+            s['velocity'] = [-.11, 0., 0.]
+            out = c.update(s, i * .1, ref, allowed=True)
+            self.assertLessEqual(math.hypot(*out), .04000001)
+            self.assertEqual(c.status()['stage_limit_mps'], .04)
 
     def test_vertical_comparison_clips_both_sources_when_vision_leads(self):
         tele = Telemetry(track_observations=True)
@@ -181,7 +287,8 @@ class CompensationTest(unittest.TestCase):
             ctrl._navigation_tick(s, 4.)
         self.assertIs(ctrl._hold, ref)
         self.assertLess(last[0], 0.)
-        self.assertAlmostEqual(sent[-1].velocity.y, last[0])
+        self.assertLessEqual(abs(sent[-1].velocity.y - last[0]), .0040001)
+        self.assertAlmostEqual(sent[-1].velocity.y, ctrl._horizontal_compensation.status()['bias_xy_mps'][0])
 
     def test_newer_vision_receipt_and_dual_anchor_latch(self):
         c, ref, _ = self.warm()
@@ -295,7 +402,11 @@ class CompensationTest(unittest.TestCase):
         self.assertEqual(off.velocity.z, on.velocity.z)
         self.assertLess(on.velocity.y, 0.)  # world x maps to mavros y
         self.assertGreater(on.velocity.x, 0.)  # world y maps to minus mavros x
-        self.assertAlmostEqual(math.hypot(on.velocity.x, on.velocity.y), .04)
+        status = controls[1]._horizontal_compensation.status()
+        self.assertEqual(status['return_allocated_xy_mps'], [0., 0.])
+        self.assertAlmostEqual(on.velocity.y, status['bias_xy_mps'][0])
+        self.assertAlmostEqual(on.velocity.x, -status['bias_xy_mps'][1])
+        self.assertLessEqual(math.hypot(on.velocity.x, on.velocity.y), .1200001)
         for a, b in zip(sent[1], sent[1][1:]):
             self.assertLessEqual(math.hypot(a.velocity.x - b.velocity.x,
                                            a.velocity.y - b.velocity.y), .0040001)

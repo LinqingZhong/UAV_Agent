@@ -239,6 +239,30 @@ class CooperativeTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SharedRoomIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_grounded_hold_checks_position_but_does_not_need_an_aligned_heading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            memory = MissionMemory(Path(temp))
+            try:
+                harness, world = build_fleet(Path(temp), memory)
+                robot = world.robots['OWL-01']
+                robot.heading = math.radians(3)
+                await initialize_frames(harness, world)
+                worker = harness.workers['OWL-01']
+                hold = FleetTask('wait', 'OWL-01', 'hold')
+                prepared = await worker.prepare(hold, 1)
+                try:
+                    self.assertEqual([step.skill for step in prepared.steps], ['status'])
+                    self.assertFalse(prepared.skills.motion_attempted)
+                finally:
+                    await worker.discard(prepared)
+                with self.assertRaisesRegex(ValueError, 'aligned axes'):
+                    await worker.prepare(FleetTask('map', 'OWL-01', 'map_area', region='west'), 2)
+                robot.position = (7, 0, 0)
+                with self.assertRaisesRegex(ValueError, 'excludes launch position'):
+                    await worker.prepare(hold, 3)
+            finally:
+                memory.close()
+
     async def test_same_and_different_velocity_commands_move_distinct_robots(self):
         with tempfile.TemporaryDirectory() as temp:
             memory = MissionMemory(Path(temp))

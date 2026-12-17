@@ -2,6 +2,7 @@
   "mission": {
     "instruction": "查看当前无人机状态。",
     "takeoff_height_m": 0.9,
+    "photo_range_source": "auto",
     "timeout_s": 150,
     "bounds": {"min_m": [-0.4, -0.6, 0.0], "max_m": [2.0, 1.3, 1.4]},
     "exploration": {"strategy": "frontier", "spacing_m": 0.65, "max_leg_m": 1.5, "max_actions": 24}
@@ -18,5 +19,6 @@
       "min_battery": 0.20
     }
   ],
-  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"}
+  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "web_cloud_vision": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"}
 }

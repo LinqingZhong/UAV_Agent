@@ -8,6 +8,8 @@ See [mission.py](mission.py) for the coordinate and revision contract, [robot.py
 
 ## Simulation
 
+For the WRP indoor suite, run `python -m uav_agent.airsim_run mission --backend local --output outputs/search`. This uses a synthetic room with CPU vision and requires no external benchmark. See the [indoor guide](../../docs/WRP_INDOOR.md) for direct AirSim, original WRP scoring and the shared CLI and Web `cloud_vision` profile.
+
 From the repository root on Windows, use the existing `uav_agent` conda environment for the model. PyTorch with CUDA, torchvision, Transformers 4.57 and Pillow are available there. The fixture run only requires Pillow.
 
 ```powershell

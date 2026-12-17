@@ -32,9 +32,7 @@ class CandidateView:
 
     def context(self) -> dict:
         result = {
-            'id': self.waypoint.id,
-            'offset_m': self.waypoint.offset,
-            'yaw_deg': self.waypoint.yaw_deg,
+            **self.waypoint.as_mission_goal(),
             'distance_m': round(self.distance_m, 2),
             'clearance_m': self.clearance_m,
             'transit': self.transit,
@@ -116,6 +114,8 @@ class ExplorationMap:
         waypoint_id: str,
         height_m: float,
         max_distance_m: float = 0.65,
+        reframe_height_m: float | None = None,
+        prefer_vertical: bool = False,
         diagnostics: dict | None = None,
     ) -> CandidateView | None:
         """Find a short approach to a visible subject at its reference observation height."""
@@ -146,13 +146,22 @@ class ExplorationMap:
         reach = min(max_distance_m, horizontal)
         shorter = min(0.38, reach)
         offsets = dict.fromkeys((reach, min(0.65, reach), shorter))
-        candidates = [(distance, direction) for distance in offsets]
-        candidates.extend(((shorter, direction - 22), (shorter, direction + 22)))
-        for distance, angle in candidates:
+        candidates = [(distance, direction, height_m) for distance in offsets]
+        candidates.extend((shorter, direction + turn, height_m) for turn in (-22, 22))
+        if reframe_height_m is not None:
+            # A fixed camera can move vertically or step back as it changes height.
+            # Keep level retreats as fallbacks. Apply the same corridor checks to every option.
+            vertical = (0.0, direction, reframe_height_m)
+            combined = [(d, a, reframe_height_m) for d, a, _ in candidates]
+            candidates = ([vertical] + combined if prefer_vertical else combined + [vertical]) + candidates
+        for distance, angle, altitude in candidates:
             yaw = math.radians(angle)
-            offset = local[0] + distance * math.cos(yaw), local[1] + distance * math.sin(yaw), height_m
+            offset = local[0] + distance * math.cos(yaw), local[1] + distance * math.sin(yaw), altitude
             check = dict(offset_m=offset, distance_m=distance, angle_deg=angle)
             checks.append(check)
+            if math.dist(local, offset) > self.mission.max_leg_m + 1e-6:
+                check['reason'] = 'exceeds_leg_budget'
+                continue
             if not self.contains_view(offset):
                 check['reason'] = 'outside_view_bounds'
                 continue

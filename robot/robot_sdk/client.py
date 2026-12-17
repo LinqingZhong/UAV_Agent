@@ -162,9 +162,9 @@ class RobotClient:
         arrival_mode: str = 'precise',
         queue_successor: bool = False,
     ) -> Dict[str, Any]:
-        body = {'x': x, 'y': y, 'z': z, 'yaw': yaw}
-        if frame != 'world' or observation_stamp_s is not None or odom_epoch is not None:
-            body.update(frame=frame, observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
+        body = {'frame': frame, 'x': x, 'y': y, 'z': z, 'yaw': yaw}
+        if observation_stamp_s is not None or odom_epoch is not None:
+            body.update(observation_stamp_s=observation_stamp_s, odom_epoch=odom_epoch)
         if turn_only:
             body['turn_only'] = True
         if expected_goal_id is not None:

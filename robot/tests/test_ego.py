@@ -60,6 +60,26 @@ class EgoTest(unittest.TestCase):
             time.sleep(0.001)
         return stamp
 
+    def test_camera_keeps_raw_px4_z_and_adds_only_time_matched_navigation_z(self):
+        self.ctrl.flight_height_reference = 'vision'
+        pose = dict(position=(1, 2, 0.97), heading=1.5, epoch=0, frame='world')
+        camera = Mock(return_value=(None, None, {'stamp_s': 25.0}))
+        with (
+            patch.object(self.robot.cam, 'grab', camera),
+            patch.object(self.robot.tele, 'observation_pose', return_value=pose),
+            patch.object(
+                self.robot.tele, 'mapping_pose', return_value=dict(pose, position=(1, 2, 0.89))
+            ) as mapped,
+        ):
+            _, _, meta = self.robot.camera()
+            mapped.assert_called_once_with(25.0, 0)
+            self.assertEqual(meta['capture_pose']['position'], pose['position'])
+            self.assertEqual(meta['capture_pose']['navigation_z_m'], 0.89)
+            mapped.return_value = None
+            self.assertNotIn('navigation_z_m', self.robot.camera()[2]['capture_pose'])
+            mapped.return_value = dict(pose, epoch=1)
+            self.assertNotIn('navigation_z_m', self.robot.camera()[2]['capture_pose'])
+
     def test_quintic_sampling(self):
         p, v, a = Polynomial(trajectory(1, 10, 1, 0.2, 0.3)).sample(11)
         self.assertAlmostEqual(p[0], 1.35)
@@ -479,6 +499,17 @@ class EgoTest(unittest.TestCase):
         self.assertAlmostEqual(result['measured_pitch'], requested)
         self.assertAlmostEqual(self.robot.state()['gimbal_pitch'], requested)
 
+    def test_fixed_camera_blocks_motor_commands_and_does_not_require_imu(self):
+        self.robot.cam.fixed_mount = True
+        self.ctrl._pub_gimbal_angle = Mock()
+        state = self.robot.state()
+        self.assertTrue(state['gimbal']['fixed_mount'])
+        self.assertIsNone(state['gimbal']['fault'])
+        self.assertIsNone(state['gimbal_pitch'])
+        with self.assertRaisesRegex(RuntimeError, 'mechanically fixed'):
+            self.robot.set_gimbal(0.1)
+        self.ctrl._pub_gimbal_angle.publish.assert_not_called()
+
     def test_gimbal_disconnection_does_not_fall_back_to_unacknowledged_delta(self):
         self.ctrl._pub_gimbal_angle = Mock()
         self.ctrl._pub_gimbal_angle.get_num_connections.return_value = 0
@@ -585,6 +616,34 @@ class EgoTest(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, 'FAST-LIO height reference'):
                 self.robot.set_goal(0, 0, 0.94, yaw=math.pi / 6, turn_only=True)
         self.assertIsNone(self.ctrl.current_goal())
+
+    def test_turn_keeps_settled_origin_pauses_and_retains_start_drift_limit(self):
+        c = self.ctrl
+        c.flight_height_reference = 'vision'
+        c._horizontal_compensation.enabled = True
+        state = self.robot.tele.snapshot()
+        frame, epoch = state['odom_frame'], state['odom_epoch']
+        c._vision_ground = (frame, epoch, 0.)
+        c._z_lock = 1.
+        ref = c._hold = dict(x=0., y=0., z=1., yaw=0.)
+        c._settled_hold = (ref, epoch, frame)
+        state.update(vision_fresh=True, position=(.054, 0., 1.), vision_height=dict(
+            z=1., frame=frame, epoch=epoch, stamp_s=state['odom_stamp_s'], vz_mps=0., position=(.054, 0., 1.)))
+        with patch.object(self.robot.tele, 'snapshot', return_value=state):
+            self.robot.set_goal(.054, 0, 1, yaw=math.pi / 4, turn_only=True)
+            self.assertIs(c._hold, ref)
+            self.assertEqual(c._request.xyz, (0., 0., 1.))
+            for x, paused in ((.083, True), (.061, True), (.045, False)):
+                state['position'] = (x, 0., 1.)
+                c._last_out = time.monotonic() - .05
+                c._tick()
+                self.assertEqual(c._request.turn_paused, paused)
+                self.assertEqual(c._hold['yaw'] == 0., paused)
+                self.assertEqual(c._hold['x'], 0.)
+            # Only 7 cm from the hold, but 12.4 cm from the actual turn start.
+            state['position'] = (-.07, 0., 1.)
+            c._tick()
+            self.assertIn('horizontal drift limit', c.navigation_status()['error'])
 
     def test_in_place_turn_stops_when_the_airframe_drifts(self):
         self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)

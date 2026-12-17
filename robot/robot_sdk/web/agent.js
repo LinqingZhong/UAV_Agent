@@ -2,7 +2,8 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  configured: [], sessions: [], devices: new Map(), turns: new Map(), active: null, activeRuns: [],
+  configured: [], visionModes: {},
+  sessions: [], devices: new Map(), turns: new Map(), active: null, activeRuns: [],
   selected: null, session: null, camera: null, pending: false, connected: false,
   request: null, refreshing: false, commandPending: false, deviceFingerprint: null,
 };
@@ -23,9 +24,13 @@ const eventNames = {
   frontier_exploration_finished: '连续探索结束',
   frontier_waypoints_blocked: '前沿航点筛选详情',
   observation: '相机观测', target_found: '确认目标', photo_saved: '保存照片',
+  photo_distance_checked: '拍照距离核验', target_distance_checked: '目标距离核验',
+  fixed_camera_reframing: '固定相机调整构图',
   initial_search_scan_started: '开始原地环视', initial_search_scan_view: '环视方向检测',
   initial_search_scan_completed: '完成360°环视', initial_scan_observation_unresolved: '环视目标待确认',
   visual_detector_selected: '识别流程', open_detection_result: '检测器结果',
+  area_mapped: '关键帧普查完成', object_overview_done: '家具巡视完成',
+  candidate_rejected: '排除干扰物', final_closeup_checked: '近距复核', survey_unavailable: '云端普查不可用',
   approach_target_locked: '锁定抵近目标', approach_path_recheck: '复核目标抵近路径',
   approach_target_reacquire: '原地重新确认目标', approach_target_unavailable: '目标抵近暂不可完成',
   mission_blocked: '任务受阻', assignment_superseded: '撤销任务分配',
@@ -104,8 +109,12 @@ function renderSessions() {
   $('history-empty').hidden = content.length > 0;
 }
 
+function fleetVision(id) {
+  return state.visionModes[id] === 'cloud_vision' ? 'cloud_vision' : 'edge';
+}
+
 function updateComposer() {
-  const selectedId = $('run-device').value;
+  const selectedId = state.session ? $('run-device').value : '';
   const targets = selectedId === '*' ? (state.session?.devices || []) : [selectedId];
   const unavailable = !state.connected || !state.session || state.pending;
   $('new-session').disabled = !state.connected || !state.configured.length;
@@ -115,11 +124,15 @@ function updateComposer() {
   const offline = targets.some(id => !state.devices.get(id)?.online || !state.configured.includes(id));
   $('submit-run').disabled = unavailable || !targets.length || offline || Boolean(busy)
     || !$('instruction').value.trim();
-  $('composer-help').textContent = busy
+  const cloud = targets.filter(id => fleetVision(id) === 'cloud_vision');
+  const help = busy
     ? busy.device + ' · ' + (phases[busy.status] || busy.status)
     : offline ? '请在集群控制台连接设备并启动机上 SDK。'
       : selectedId === '*' ? '各机独立预检并执行同一指令；不会自动分区或避让。'
         : '真机通过预检后自动执行；不同设备可并行运行。';
+  $('composer-help').textContent = cloud.length
+    ? help + ' ' + cloud.join('、') + ' 使用云端视觉，找物和目标拍照会上传相机图像。'
+    : help;
 }
 
 function renderOperator() {
@@ -154,11 +167,16 @@ function renderOperator() {
 function renderDevices() {
   const devices = state.session?.devices || [];
   if (!devices.includes(state.camera)) state.camera = devices[0] || null;
-  const cards = devices.map((id) => [id, deviceSummary(state.devices.get(id))]);
+  const cards = devices.map((id) => {
+    const active = state.activeRuns.find(run => run.device === id);
+    const mode = active?.vision_mode || state.visionModes[id];
+    const vision = mode === 'edge' && state.visionModes[id] === 'open_vocabulary' ? 'open_vocabulary' : mode;
+    return [id, deviceSummary(state.devices.get(id)), vision];
+  });
   const fingerprint = JSON.stringify([cards, state.camera, state.activeRuns.map(run => run.device)]);
   if (fingerprint !== state.deviceFingerprint) {
     state.deviceFingerprint = fingerprint;
-    const content = cards.map(([id, summary]) => {
+    const content = cards.map(([id, summary, vision]) => {
       const button = element('button', 'panel agent-device');
       button.type = 'button';
       button.dataset.camera = id;
@@ -167,6 +185,9 @@ function renderDevices() {
       title.append(element('strong', '', id));
       if (state.activeRuns.some(run => run.device === id)) title.append(element('span', 'pill', '任务设备'));
       button.append(title, element('span', 'muted', summary));
+      if (vision === 'cloud_vision') button.append(element('span', 'muted', '云端视觉 · 找物时发送相机图像'));
+      if (vision === 'edge') button.append(element('span', 'muted', '本地视觉'));
+      if (vision === 'open_vocabulary') button.append(element('span', 'muted', '本地 OWLv2 视觉'));
       return button;
     });
     $('devices').replaceChildren(...content);
@@ -214,6 +235,9 @@ function renderSession(session) {
       const header = element('div', 'agent-reply-header');
       const status = element('span', 'pill');
       header.append(element('strong', '', 'Agent'), element('span', 'muted', run.device), status);
+      if (run.vision_mode) {
+        header.append(element('span', 'muted', run.vision_mode === 'cloud_vision' ? '云端视觉' : '本地视觉'));
+      }
       const resolved = element('p', 'agent-resolved muted');
       const error = element('p', 'agent-error');
       const details = element('details', 'agent-chain');
@@ -245,6 +269,21 @@ function appendEvent(run, turn, event) {
   const summary = element('summary');
   let name = eventNames[event.event] || event.event;
   if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
+  if (event.event === 'fixed_camera_reframing') {
+    const { height_m: height, selected_offset_m: goal } = event.data;
+    if (!goal) name += ' · 暂无可用路径';
+    else if (Math.abs(goal[2] - height) < 0.01) name += ' · 计划水平后退';
+    else name += ' · 计划' + (goal[2] > height ? '升高' : '降低') + Math.abs(goal[2] - height).toFixed(2) + ' 米';
+  }
+  if (event.event === 'photo_distance_checked' || event.event === 'target_distance_checked') {
+    const { estimate, accepted, depth_fallback: fallback } = event.data;
+    const source = { stereo: '双目', aligned_depth: '对齐深度', visual_estimate: '多帧视觉' };
+    if (fallback) name += ' · 双目不可用';
+    if (Number.isFinite(estimate?.estimate_m)) {
+      name += ` · ${source[estimate.source] || '测距'} ${estimate.estimate_m.toFixed(2)} 米`;
+      name += accepted ? ' · 通过' : ' · 未通过';
+    } else name += ' · 暂无有效距离';
+  }
   if (event.event === 'frontier_exploration_finished') {
     const { reason, remaining_unknown_cells: unknown, remaining_frontier_unknown_cells: frontierUnknown,
       coverage_complete: complete } = event.data;
@@ -299,6 +338,7 @@ async function refresh() {
     const changed = JSON.stringify(root.sessions) !== JSON.stringify(state.sessions);
     state.sessions = root.sessions;
     state.configured = root.devices;
+    state.visionModes = root.vision_modes || {};
     state.activeRuns = root.active_runs || (root.active ? [root.active] : []);
     state.devices = new Map(fleet.devices.map((device) => [device.id, device]));
     state.connected = true;
@@ -412,8 +452,12 @@ $('composer').addEventListener('submit', async (event) => {
   const sessionId = state.selected;
   const instruction = $('instruction').value.trim();
   const device = $('run-device').value;
-  if (state.request?.instruction !== instruction || state.request?.device !== device) {
-    state.request = { instruction, device, request_id: crypto.randomUUID() };
+  const vision_mode = device === '*'
+    ? Object.fromEntries(state.session.devices.map(id => [id, fleetVision(id)]))
+    : fleetVision(device);
+  if (state.request?.instruction !== instruction || state.request?.device !== device
+      || JSON.stringify(state.request?.vision_mode) !== JSON.stringify(vision_mode)) {
+    state.request = { instruction, device, vision_mode, request_id: crypto.randomUUID() };
   }
   state.pending = true;
   updateComposer();
@@ -422,6 +466,7 @@ $('composer').addEventListener('submit', async (event) => {
     const runs = device === '*'
       ? (await api('/api/agent/sessions/' + sessionId + '/batch', {
           request_id: state.request.request_id,
+          vision_mode,
           instructions: Object.fromEntries(state.session.devices.map(id => [id, instruction])),
         })).runs
       : [await api('/api/agent/sessions/' + sessionId + '/runs', state.request)];

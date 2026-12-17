@@ -837,7 +837,7 @@ class PhysicalVelocityTest(unittest.TestCase):
 
 class TakeoffStabilityTest(unittest.TestCase):
     def replay(self, motion, *, timeout_s=16, frozen_odometry=False, vision=False, target=0.9,
-               control_options=None, vision_bias=0.0, controller_velocity_bias=None):
+               control_options=None, vision_bias=0.0, controller_velocity_bias=None, horizontal=None):
         clock = SimpleNamespace(now=0.0, armed_at=None, mode='POSCTL')
         self.takeoff_commands = []
 
@@ -866,6 +866,11 @@ class TakeoffStabilityTest(unittest.TestCase):
                     'z': altitude - 0.07, 'frame': 'world', 'epoch': 1,
                     'stamp_s': 1.0 + clock.now, 'stable_z': -0.07, 'vz_mps': vertical_speed,
                 }
+            if horizontal:
+                x, vx = horizontal(clock.now - clock.armed_at) if armed else (0., 0.)
+                state.update(position=(x, 0., state['position'][2]), odom_stamp_s=1. + clock.now,
+                             odom_frame='world', odom_epoch=1, grounded=not armed)
+                state['vision_height']['position'] = (vx, 0., altitude - .07)
             return state
 
         control = native.NativeControl(
@@ -890,6 +895,82 @@ class TakeoffStabilityTest(unittest.TestCase):
             patch.object(control, '_arm', side_effect=arm),
         ):
             return control.takeoff(target, timeout_s=timeout_s)
+
+    def test_horizontal_settle_requires_both_positions_even_when_reported_speed_is_zero(self):
+        opts = dict(vision=True, control_options={'horizontal_velocity_compensation': True})
+
+        def climb(t):
+            return min(.9, .3 * t), .3 if t < 3. else 0.
+
+        result = self.replay(climb, horizontal=lambda t: (0., .05 if 3.3 < t < 4.1 else 0.), **opts)
+        self.assertGreater(self.clock.now - self.clock.armed_at, 5.)
+        self.assertEqual(result['xy_spread_m'], 0.)
+        with self.assertRaisesRegex(SafetyError, 'horizontal hold did not settle.*AUTO.LAND'):
+            self.replay(climb, horizontal=lambda t: (.07, .07), **opts)
+        self.assertEqual(self.clock.mode, 'AUTO.LAND')
+
+    def test_takeoff_drift_trips_on_either_source_before_settle_timeout(self):
+        for breach in ((.043, .121), (.12, .04)):
+            with self.assertRaisesRegex(SafetyError, 'horizontal drift limit.*AUTO.LAND engaged'):
+                self.replay(lambda t: (min(.9, .3*t), .3 if t < 3. else 0.),
+                            horizontal=lambda t: (.04, .11) if t < 3.6 else breach, vision=True,
+                            control_options={'horizontal_velocity_compensation': True})
+            self.assertLess(self.clock.now - self.clock.armed_at, 3.7)
+            self.assertEqual(self.clock.mode, 'AUTO.LAND')
+
+    def test_horizontal_warn_continues_after_height_settles_and_retains_hard_guards(self):
+        opts = dict(vision=True, control_options={
+            'horizontal_velocity_compensation': True, 'takeoff_horizontal_stability_action': 'warn'})
+
+        def climb(t):
+            return min(.9, .3*t), .3 if t < 3. else 0.
+
+        # Flight 066a92cc ended with 1.8 cm / 9.8 cm offsets at 0.898 m.
+        with self.assertLogs(native.LOGGER, level='WARNING'):
+            result = self.replay(climb, horizontal=lambda t: (.018, .098), **opts)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['xy_stability_action'], 'warn')
+        self.assertFalse(result['xy_stability_ready'])
+        self.assertIn('continuing', result['xy_warning'])
+        self.assertLess(self.clock.now - self.clock.armed_at, 4.)
+        self.assertEqual(self.clock.mode, 'OFFBOARD')
+        self.assertEqual((self.control._hold['x'], self.control._hold['y']), (0., 0.))
+
+        # Horizontal warning must not trigger LAND while height is still settling.
+        with self.assertLogs(native.LOGGER, level='WARNING'):
+            result = self.replay(lambda t: (min(.9, .3*t), .3 if t < 3. else (.11 if t < 9. else 0.)),
+                                 horizontal=lambda t: (.04, .09 + .015*math.sin(8*t)), **opts)
+        self.assertGreater(self.clock.now - self.clock.armed_at, 9.)
+        self.assertIn('xy_warning', result)
+        for xy in ((.121, .04), (.04, .121)):
+            with self.assertRaisesRegex(SafetyError, 'horizontal drift limit.*AUTO.LAND engaged'):
+                self.replay(climb, horizontal=lambda t: xy, **opts)
+        with self.assertRaisesRegex(SafetyError, 'altitude overshoot.*AUTO.LAND engaged'):
+            self.replay(lambda t: (min(1.42, .4*t), 0.), horizontal=lambda t: (.02, .09), **opts)
+        with self.assertRaisesRegex(SafetyError, 'invalid takeoff horizontal position.*AUTO.LAND'):
+            self.replay(climb, horizontal=lambda t: (float('nan'), .09), **opts)
+
+    def test_horizontal_warning_only_after_recent_dual_recovery(self):
+        opts = dict(vision=True, control_options={'horizontal_velocity_compensation': True})
+
+        def climb(t):
+            return min(.9, .3 * t), .3 if t < 3. else 0.
+
+        def observed():
+            status = original(self.control._horizontal_compensation)
+            return dict(status, status='observed', aligned_stamp_s=1. + self.clock.now,
+                        aligned_lio_minus_px4_m=(0., 0.))
+
+        original = native.HoverCompensation.status
+        with patch.object(native.HoverCompensation, 'status', side_effect=observed):
+            with self.assertLogs(native.LOGGER, level='WARNING'):
+                result = self.replay(climb, horizontal=lambda t: (.065, .065) if t < 7.2 else (.025, .025),
+                                     **opts)
+            self.assertIn('xy_warning', result)
+            self.assertEqual(self.clock.mode, 'OFFBOARD')
+            for xy in (lambda t: (.043, .111), lambda t: (.07, .07) if t < 7.5 else (.02, .02)):
+                with self.assertRaisesRegex(SafetyError, 'horizontal hold did not settle.*AUTO.LAND'):
+                    self.replay(climb, horizontal=xy, **opts)
 
     def test_measured_overshoot_hands_control_to_px4_landing(self):
         with self.assertRaisesRegex(SafetyError, r'altitude overshoot: .*0\.90 m target.*AUTO\.LAND engaged'):

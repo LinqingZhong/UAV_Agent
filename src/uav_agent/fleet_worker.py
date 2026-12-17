@@ -108,7 +108,14 @@ class InstructionWorker:
             position = (*position[:2], state['height_reference']['ground_z_m'])
         home = MissionFrame(position, state['heading'], state['odom_epoch'])
         region = self.regions[task.region] if task.region else self.operating_area
-        bounds = region.mission_bounds(self.frames, self.profile.id, home)
+        if task.skill == 'hold':
+            # This assignment compiles to status only. A stationary point has no horizontal axes to align.
+            shared = self.frames.to_shared(self.profile.id, position)
+            if not region.contains(shared):
+                raise ValueError('assigned region excludes launch position')
+            bounds = {'min_m': (0, 0, 0), 'max_m': (0, 0, region.upper[2] - shared[2])}
+        else:
+            bounds = region.mission_bounds(self.frames, self.profile.id, home)
         mission = replace(
             self.mission,
             lower=tuple(bounds['min_m']),

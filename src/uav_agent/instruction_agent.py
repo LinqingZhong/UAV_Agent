@@ -6,9 +6,9 @@ import hashlib
 import json
 import math
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 
 import numpy as np
@@ -43,6 +43,15 @@ def approach_bearing(
     if max(right - left, bottom - top) > 420 or min(left, top, 1000 - right, 1000 - bottom) < 25:
         return None
     return observation.heading + horizontal_angle(box, field_of_view_deg)
+
+
+@dataclass
+class _CandidateHistory:
+    """Evidence against one description, shared by its survey and subsequent search."""
+
+    rejected: list[tuple] = field(default_factory=list)
+    closeup_votes: list[tuple] = field(default_factory=list)
+    recall_pending: bool = False
 
 
 class InstructionAgent(EdgeAgent):
@@ -105,12 +114,10 @@ class InstructionAgent(EdgeAgent):
         self._keyframes: list[dict] = []
         self._map_deadline: float | None = None
         self._mapped_exploration: ExplorationMap | None = None
-        # look-alikes rejected by a close-up check: never approached or recalled again ("visit each candidate once")
-        self._rejected_xy: list[tuple] = []                 # (x, y, z or None)
+        # A distractor for one target can be a match for another in the very same keyframe.
+        self._candidates: dict[tuple[str, str], _CandidateHistory] = defaultdict(_CandidateHistory)
         self._object_pass_done = False
         self._object_pass_exhausted = False
-        self._closeup_votes: list[tuple] = []
-        self._recall_pending = False
 
     def _mission_started(self) -> dict:
         return {'instruction': self.mission.instruction}
@@ -119,7 +126,7 @@ class InstructionAgent(EdgeAgent):
         return {
             **super().report(recent=recent),
             'instruction': self.mission.instruction,
-            'steps': [asdict(step) for step in self.steps],
+            'steps': [step.as_record() for step in self.steps],
             'results': self.results,
             'captures': self.captures,
             'exploration_actions': self.actions + self._continuous_actions,
@@ -190,11 +197,23 @@ class InstructionAgent(EdgeAgent):
                 self.skills.require('flight')
             if step.skill == 'move' and math.hypot(*step.offset) > mission.max_leg_m:
                 raise SkillError('the requested move exceeds the configured maximum leg')
-        if self.overview:                                   # a find directly followed by a photo of the same object
-            steps = tuple(step for i, step in enumerate(steps)
-                          if not (step.skill == 'find' and i + 1 < len(steps) and steps[i+1].skill == 'photograph_object'
-                                  and steps[i+1].text == step.text))
-        if self.overview and self.open_detector is not None and any(step.skill in VISUAL_TARGET_SKILLS for step in steps):
+        if self.overview:  # a find directly followed by a photo of the same object
+            steps = tuple(
+                step
+                for i, step in enumerate(steps)
+                if not (
+                    step.skill == 'find'
+                    and i + 1 < len(steps)
+                    and steps[i + 1].skill == 'photograph_object'
+                    and steps[i + 1].text == step.text
+                    and steps[i + 1].required_text == step.required_text
+                )
+            )
+        if (
+            self.overview
+            and self.open_detector is not None
+            and any(step.skill in VISUAL_TARGET_SKILLS for step in steps)
+        ):
             first = next(i for i, step in enumerate(steps) if step.skill in EXPLORATION_SKILLS)
             if len(steps) >= 8:
                 raise SkillError('the instruction leaves no room for the mapping prerequisite')
@@ -282,6 +301,8 @@ class InstructionAgent(EdgeAgent):
             'waypoint': id_,
             'image': image_id,
             'description': description,
+            'frame': 'world',
+            'height_source': observation.metadata.get('height_source'),
             'observer_pose_m': observation.pose,
             'heading_rad': observation.heading,
             'camera_stamp_s': observation.camera_stamp,
@@ -343,47 +364,64 @@ class InstructionAgent(EdgeAgent):
         # table read -0.4 to 0.5 m), so it does not separate objects
         return math.dist(a[:2], b[:2]) < 1.2
 
-    def _is_rejected(self, xy=None, ray=None) -> bool:
-        """A located detection near a rejected look-alike, or a sighting ray passing right by one."""
-        for rejected in self._rejected_xy:
+    def _is_rejected(self, key: tuple[str, str], xy=None, ray=None) -> bool:
+        """A nearby distractor must agree with both the distance and the viewing ray when available."""
+        for rejected in self._candidates[key].rejected:
             rx, ry = rejected[:2]
-            if xy is not None and self._same_object(xy, rejected):
+            if xy is not None and not self._same_object(xy, rejected):
+                continue
+            if ray is None:
+                return xy is not None
+            (ox, oy), (dx, dy) = ray
+            along = (rx - ox) * dx + (ry - oy) * dy
+            if along > 0 and abs((rx - ox) * dy - (ry - oy) * dx) < 0.8:
                 return True
-            if ray is not None:
-                (ox, oy), (dx, dy) = ray
-                along = (rx - ox) * dx + (ry - oy) * dy
-                if along > 0 and abs((rx - ox) * dy - (ry - oy) * dx) < 0.8:
-                    return True
         return False
 
-    def _sighting_fresh(self, item: dict, fov: float) -> bool:
-        return not self._is_rejected(ray=bearing_ray(item, fov))
+    def _sighting_fresh(self, step: Step, item: dict, fov: float) -> bool:
+        key = (step.text, step.required_text)
+        if not self._candidates[key].rejected:
+            return True
+        xy = self._object_xy(
+            item['observer_pose_m'],
+            item['heading_rad'],
+            item['box_1000'],
+            item.get('subject_depth_m'),
+            item.get('gimbal_pitch_rad'),
+        )
+        return not self._is_rejected(key, xy=xy, ray=bearing_ray(item, fov))
 
-    def _reject_contradictions(self, plan, observation: Observation, objects: list[dict]) -> None:
+    def _reject_contradictions(self, key, plan, observation: Observation, objects: list[dict]) -> None:
         """Look-alikes seen with a visibly wrong attribute (e.g. a blue handle) in any view are excluded by position, so a
         later view in which that part is hidden cannot promote them."""
         if getattr(self.open_detector, 'compact', False):
-            return                                          # compact answers misread parts too often to exclude on
+            return  # compact answers misread parts too often to exclude on
         for item in objects:
             if item.get('match') is False:
-                xy = self._object_xy(observation.pose, observation.heading, item['box_1000'],
-                                     observation.subject_depth_m(item['box_1000']),
-                                     observation.metadata.get('gimbal_pitch_rad'))
-                self._reject(plan, xy, 'visible contradicting attribute')
+                xy = self._object_xy(
+                    observation.pose,
+                    observation.heading,
+                    item['box_1000'],
+                    observation.subject_depth_m(item['box_1000']),
+                    observation.metadata.get('gimbal_pitch_rad'),
+                )
+                self._reject(key, plan, xy, 'visible contradicting attribute')
 
-    def _reject(self, plan: Assignment | None, xy, why: str) -> None:
-        if xy is None or self._is_rejected(xy=xy):
+    def _reject(self, key: tuple[str, str], plan: Assignment | None, xy, why: str) -> None:
+        if xy is None or self._is_rejected(key, xy=xy):
             return
+        history = self._candidates[key]
+        detail = dict(target=key[0], required_text=key[1], xy=_rounded(xy), reason=why)
         if 'close-up' in why:
             # a close-up can misread one frame (shadow, trim); two independent votes at one place are required
-            votes = [v for v in self._closeup_votes if self._same_object(v, xy)]
-            self._closeup_votes.append(tuple(xy))
+            votes = any(self._same_object(v, xy) for v in history.closeup_votes)
+            history.closeup_votes.append(tuple(xy))
             if not votes:
-                self.record('candidate_doubted', plan.revision if plan else None, xy=_rounded(xy), reason=why)
+                self.record('candidate_doubted', plan.revision if plan else None, **detail)
                 return
-        self._rejected_xy.append(tuple(xy))
-        self._recall_pending = True
-        self.record('candidate_rejected', plan.revision if plan else None, xy=_rounded(xy), reason=why)
+        history.rejected.append(tuple(xy))
+        history.recall_pending = True
+        self.record('candidate_rejected', plan.revision if plan else None, **detail)
 
     async def _final_check(self, plan: Assignment, step: Step) -> bool:
         """Before a photo or a finding is accepted: the cloud re-checks the close-up crop part by part (the edge yes/no
@@ -393,21 +431,69 @@ class InstructionAgent(EdgeAgent):
         current = self.evidence[-1]
         if not current.get('box_1000'):
             return True
-        check = await self._current(self.open_detector.verify_closeup(step.text, self.memory.load_image(current['image']),
-                                                                      current['box_1000']), plan)
-        self.record('final_closeup_checked', plan.revision, image=current['image'], box=current['box_1000'], **check)
+        check = await self._current(
+            self.open_detector.verify_closeup(
+                step.text, self.memory.load_image(current['image']), current['box_1000']
+            ),
+            plan,
+        )
+        self.record(
+            'final_closeup_checked', plan.revision, image=current['image'], box=current['box_1000'], **check
+        )
         box = current['box_1000']
         if check['match'] is False and max(box[2] - box[0], box[3] - box[1]) < 700:
-            self._reject(plan, self._object_xy(current['observer_pose_m'], current['heading_rad'], box,
-                                               current.get('subject_depth_m'), current.get('gimbal_pitch_rad')),
-                         'final close-up')
+            self._reject(
+                (step.text, step.required_text),
+                plan,
+                self._object_xy(
+                    current['observer_pose_m'],
+                    current['heading_rad'],
+                    box,
+                    current.get('subject_depth_m'),
+                    current.get('gimbal_pitch_rad'),
+                ),
+                'final close-up',
+            )
         return bool(check['match'])
+
+    @property
+    def _fixed_camera(self) -> bool:
+        return (self.last_state.get('gimbal') or {}).get('fixed_mount') is True
+
+    @property
+    def _can_aim_camera(self) -> bool:
+        return not self._fixed_camera and 'gimbal' in self.skills.profile.capabilities
+
+    def _fixed_camera_height(self, observed: dict, height: float) -> float | None:
+        """Move the image toward the unclipped edge without using a partial box as photo evidence."""
+        _, top, _, bottom = observed['box_1000']
+        if (top < 25) == (bottom > 975) or self.skills.limit_global_survey_height:
+            return None
+        # A higher camera moves the subject down in the image. Estimate a short
+        # step from the spare frame space and the current range, then look again.
+        sign = 1 if top < 25 else -1
+        spare = (1000 - bottom if sign > 0 else top) / 1000
+        depth = observed.get('subject_depth_m')
+        if depth is None:
+            step = 0.12
+        else:
+            frame_height = 2 * depth * math.tan(math.radians(self.skills.profile.camera_horizontal_fov_deg / 2)) * 9 / 16
+            step = min(0.22, frame_height * min(0.14, spare * 0.7))
+        low = max(0.5, self.mission.takeoff_height - 0.4)
+        high = self.mission.takeoff_height + 0.4
+        if not self.mission.map_limited:
+            low = max(low, self.mission.lower[2] + self.skills.profile.arrival_m)
+            high = min(high, self.mission.upper[2] - self.skills.profile.arrival_m)
+        goal = max(low, min(high, height + sign * step))
+        if not low <= height <= high or sign * (goal - height) < 0.10:
+            return None
+        return goal
 
     async def _center_subject_pitch(self, plan: Assignment, observed: dict) -> None:
         """Keep an approached subject vertically centred with the gimbal (it sinks in the image as the robot closes in)."""
         box = observed.get('box_1000')
         pitch = self.last_state.get('gimbal_pitch')
-        if not box or pitch is None or 'gimbal' not in self.skills.profile.capabilities:
+        if not box or pitch is None or not self._can_aim_camera:
             return
         centre = (box[1] + box[3]) / 2
         if 380 <= centre <= 620:
@@ -438,17 +524,24 @@ class InstructionAgent(EdgeAgent):
 
         measured = None
         range_reference = None
-        if self.mission.photo_range_source == 'aligned_depth':
-            depth = current.get('subject_depth_m')
-            if depth is not None:
+        mode = self.mission.photo_range_source
+        depth = current.get('subject_depth_m')
+        if mode != 'visual_estimate' and depth is not None:
+            if current.get('depth_source') == 'stereo':
+                # Keep the preliminary stereo projection away from the exact-depth
+                # direct-leg shortcut. The guard band is a policy margin, not calibration accuracy.
+                margin = max(.10, .08 * depth)
+                measured = PhotoRange(depth, max(0., depth - margin), depth + margin, 'stereo')
+            elif mode == 'aligned_depth':
                 measured = PhotoRange(depth, depth, depth, 'aligned_depth')
-        else:
+        if mode != 'aligned_depth':
             references = self._range_references.setdefault(index, [])
-            for view in references:
-                measured = estimate_photo_range(view, current, self.skills.profile.camera_horizontal_fov_deg)
-                if measured is not None:
-                    range_reference = view
-                    break
+            if measured is None:
+                for view in references:
+                    measured = estimate_photo_range(view, current, self.skills.profile.camera_horizontal_fov_deg)
+                    if measured is not None:
+                        range_reference = view
+                        break
             left, top, right, bottom = current['box_1000']
             if min(left, top, 1000 - right, 1000 - bottom) >= 25 and all(
                 view['image'] != current['image'] for view in references
@@ -469,6 +562,9 @@ class InstructionAgent(EdgeAgent):
             step=index + 1,
             image=current['image'],
             estimate=asdict(measured) if measured else None,
+            range_mode=mode,
+            depth_status=current.get('depth_status'),
+            depth_fallback=(mode == 'auto' and (not measured or measured.source != 'stereo')),
             target_interval_m=limits,
             accepted=accepted,
             range_reference_image=range_reference['image'] if range_reference else None,
@@ -507,7 +603,7 @@ class InstructionAgent(EdgeAgent):
         needs_reframe = observed.get('reframe')
         if not (confirmed_subject or needs_reframe):
             return None
-        return math.remainder(self._observed_bearing(observed) - math.degrees(self.skills.frame.heading), 360)
+        return self.skills.frame.local_yaw_deg(math.radians(self._observed_bearing(observed)))
 
     def _observed_bearing(self, observed: dict, *, recenter_edge: bool = False) -> float:
         box = observed['box_1000']
@@ -523,6 +619,8 @@ class InstructionAgent(EdgeAgent):
         sighting = {
             'target': target,
             'image': observed['image'],
+            'frame': 'world',
+            'height_source': observed.get('height_source'),
             'observer_pose_m': observed['observer_pose_m'],
             'bearing_deg': bearing,
             'heading_rad': observed['heading_rad'],
@@ -545,7 +643,7 @@ class InstructionAgent(EdgeAgent):
         fov = self.skills.profile.camera_horizontal_fov_deg
 
         def fresh(items):
-            return [item for item in items if self._sighting_fresh(item, fov)]
+            return [item for item in items if self._sighting_fresh(step, item, fov)]
 
         matches = fresh(self.memory.semantic_sightings(self.device, epoch, target, limit=50))
         if not matches and self._semantic_index is not None:
@@ -561,7 +659,7 @@ class InstructionAgent(EdgeAgent):
         ]
         for frame in frames[:6] + frames[-6:]:
             sighting = await self._index_visual_target(plan, step, frame)
-            if sighting is not None:
+            if sighting is not None and self._sighting_fresh(step, sighting, fov):
                 return sighting
         return None
 
@@ -619,7 +717,7 @@ class InstructionAgent(EdgeAgent):
         state = await self._current(self.skills.get_state(), plan)
         current = frame.to_local(self.skills.navigation_position(state))
         viewpoint = frame.to_local(point3(sighting['observer_pose_m'], 'semantic viewpoint'))
-        yaw = math.remainder(sighting['bearing_deg'] - math.degrees(frame.heading), 360)
+        yaw = frame.local_yaw_deg(math.radians(sighting['bearing_deg']))
         ego = state.get('backend') == 'ego_planner'
         self.record('target_recalled', plan.revision, **sighting)
         try:
@@ -656,7 +754,7 @@ class InstructionAgent(EdgeAgent):
             or not cached
             or cached.get('odom_epoch') != self.skills.frame.epoch
             or time.time() - cached['observed_at_s'] > 120
-            or math.dist(self.last_state['position'], cached['observer_pose_m']) > 0.22
+            or math.dist(self.skills.navigation_position(self.last_state), cached['observer_pose_m']) > 0.22
         ):
             return False
         jpeg = self.memory.load_image(cached['image'])
@@ -691,9 +789,7 @@ class InstructionAgent(EdgeAgent):
             return False
         if abs((box[0] + box[2]) / 2 - 500) > 250:
             frame = self.skills.frame
-            aim = math.remainder(
-                self._observed_bearing(observed, recenter_edge=True) - math.degrees(frame.heading), 360
-            )
+            aim = frame.local_yaw_deg(math.radians(self._observed_bearing(observed, recenter_edge=True)))
             position = frame.to_local(self.skills.navigation_position(self.last_state))
             self._remember_sighting(step, observed, confirmed=False)
             self.actions += 1
@@ -701,7 +797,7 @@ class InstructionAgent(EdgeAgent):
                 plan, Waypoint(id_ + '_frame', position, aim), turn_only=True, view_pose=True
             )
             return await self._inspect_visual_target(plan, id_, step, detector)
-        if 'gimbal' not in self.skills.profile.capabilities or pitch is None:
+        if not self._can_aim_camera or pitch is None:
             return False
         top_cut = box[1] < 25
         bottom_cut = box[3] > 975
@@ -809,6 +905,9 @@ class InstructionAgent(EdgeAgent):
         if self.open_detector is None:
             return await verify()
         key = subject, observation.epoch, hashlib.sha256(observation.jpeg).digest()
+        if getattr(self.open_detector, 'authoritative', False):
+            # Re-evaluate a cached match once a later view rules out its location.
+            key += (len(self._candidates[subject[0], subject[1] or ''].rejected),)
         if key in self._visual_checks:
             self._visual_checks.move_to_end(key)
             return self._visual_checks[key]
@@ -823,11 +922,14 @@ class InstructionAgent(EdgeAgent):
         self, subject, observation: Observation, verify, *, index_only: bool
     ) -> Detection:
         target = subject[0]
+        key = (target, subject[1] or '')
         unresolved = Detection(False, detail='no verified open-vocabulary candidate', uncertain=True)
         try:
             candidates = await self.open_detector.detect(target, observation)
             if getattr(self.open_detector, 'authoritative', False) and hasattr(self.open_detector, 'survey'):
-                self._reject_contradictions(None, observation, await self.open_detector.survey(target, observation.jpeg))
+                self._reject_contradictions(
+                    key, None, observation, await self.open_detector.survey(target, observation.jpeg)
+                )
         except (OSError, RuntimeError, ValueError) as exc:
             self.record('open_detection_unavailable', target=target, error=str(exc)[:160])
             return unresolved if index_only else await verify()
@@ -858,11 +960,27 @@ class InstructionAgent(EdgeAgent):
                 camera_stamp_s=observation.camera_stamp,
                 index_only=index_only,
             )
-            located = self._object_xy(observation.pose, observation.heading, candidate.box,
-                                      observation.subject_depth_m(candidate.box),
-                                      observation.metadata.get('gimbal_pitch_rad')) if authoritative else None
-            if located is not None and self._is_rejected(xy=located):
-                self.record('rejected_candidate_skipped', target=target, box=candidate.box, xy=_rounded(located))
+            located = (
+                self._object_xy(
+                    observation.pose,
+                    observation.heading,
+                    candidate.box,
+                    observation.subject_depth_m(candidate.box),
+                    observation.metadata.get('gimbal_pitch_rad'),
+                )
+                if authoritative
+                else None
+            )
+            ray = None
+            if located is not None:
+                angle = observation.heading + horizontal_angle(
+                    candidate.box, self.skills.profile.camera_horizontal_fov_deg
+                )
+                ray = observation.pose[:2], (math.cos(angle), math.sin(angle))
+            if located is not None and self._is_rejected(key, xy=located, ray=ray):
+                self.record(
+                    'rejected_candidate_skipped', target=target, box=candidate.box, xy=_rounded(located)
+                )
                 continue
             if authoritative and candidate.score < 0.5:
                 # The distinguishing parts are not visible here; the edge yes/no check would accept a look-alike.
@@ -880,7 +998,7 @@ class InstructionAgent(EdgeAgent):
                 if not check['match']:
                     # too close to judge (the subject fills the frame: shadow and table read as its colours)
                     if check['match'] is False and max(box_[2] - box_[0], box_[3] - box_[1]) < 700:
-                        self._reject(None, located, 'close-up')
+                        self._reject(key, None, located, 'close-up')
                     result = Detection(False, result.box, 'close-up: distinguishing parts not confirmed', uncertain=True,
                                        reframe=check['is_item'] and check['match'] is None)
             if result.confirmed:
@@ -906,7 +1024,7 @@ class InstructionAgent(EdgeAgent):
         retry_at = 0.0
         sampling: Counter[str] = Counter()
         field_of_view = self.skills.profile.camera_horizontal_fov_deg
-        leg_start = self.last_state.get('position')
+        leg_start = self.skills.navigation_position(self.last_state) if 'position' in self.last_state else None
         can_redirect = (
             not subject_approach
             and step.approach
@@ -997,7 +1115,7 @@ class InstructionAgent(EdgeAgent):
             clock = asyncio.get_running_loop()
             if observed is None or redirected or clock.time() < retry_at:
                 return None
-            position = point3(state['position'], 'in-flight position')
+            position = self.skills.navigation_position(state)
             if leg_start is None or math.dist(position, leg_start) < 0.12:
                 return None
             observation, detection = observed
@@ -1027,7 +1145,7 @@ class InstructionAgent(EdgeAgent):
             retry_at = clock.time() + 0.65
             sampling['steering_proposals'] += 1
             return Waypoint(
-                view.waypoint.id + '_visual', offset, math.degrees(bearing - frame.heading)
+                view.waypoint.id + '_visual', offset, frame.local_yaw_deg(bearing)
             ), observation
 
         def on_redirect():
@@ -1053,7 +1171,7 @@ class InstructionAgent(EdgeAgent):
                 preview = await photo
                 if preview:
                     observation, detection, _ = preview
-                    at_arrival = math.dist(observation.pose, self.last_state['position']) < 0.12
+                    at_arrival = math.dist(observation.pose, self.skills.navigation_position(self.last_state)) < 0.12
                     aligned = abs(
                         math.remainder(observation.heading - self.last_state['heading'], 2 * math.pi)
                     ) < math.radians(8)
@@ -1241,7 +1359,7 @@ class InstructionAgent(EdgeAgent):
                             reason='exploration_map_unavailable',
                         )
                     self._continuous_map_key = map_key
-                heading = math.degrees(self.last_state['heading'] - frame.heading)
+                heading = frame.local_yaw_deg(self.last_state['heading'])
                 cell = self.exploration.cell(position)
                 if cell not in self.exploration.visited:
                     # Reuse transit legs to reach new branches, but keep failures for this map evidence.
@@ -1408,7 +1526,7 @@ class InstructionAgent(EdgeAgent):
             raise SkillError('insufficient exploration budget for a complete initial search scan')
         frame = self.skills.frame
         state = await self._current(self.skills.get_state(), plan)
-        initial_heading = math.degrees(state['heading'] - frame.heading)
+        initial_heading = frame.local_yaw_deg(state['heading'])
         self.record('initial_search_scan_started', plan.revision, target=step.text,
                     sectors=sectors, step_deg=360 / sectors, rotation_deg=360)
         for sector in range(sectors):
@@ -1418,7 +1536,7 @@ class InstructionAgent(EdgeAgent):
             if self.deadline - asyncio.get_running_loop().time() <= self.mission.return_time_reserve_s:
                 raise SkillError('return time reserve reached during initial search scan')
             position = frame.to_local(self.skills.navigation_position(state))
-            heading = math.degrees(state['heading'] - frame.heading)
+            heading = frame.local_yaw_deg(state['heading'])
             look = self.exploration.cell(position), round(heading / 90) % 4
             view_id = f'initial_scan_{sector}'
             self.active = view_id
@@ -1439,7 +1557,7 @@ class InstructionAgent(EdgeAgent):
             self._remember_view(look, view_id, step.text)
             self.exploration.mark_observed(position, heading)
             self.record('initial_search_scan_view', plan.revision, waypoint=view_id,
-                        sector=sector, heading_deg=heading, offset_m=position)
+                        sector=sector, frame='mission', heading_deg=heading, offset_m=position)
             yaw = math.remainder(initial_heading + (sector + 1) * 360 / sectors, 360)
             self.actions += 1
             # Use the existing checked in-place-turn path; no translation fallback.
@@ -1467,7 +1585,7 @@ class InstructionAgent(EdgeAgent):
         if detector:
             detector_name = 'owlv2_then_visual_verification' if self.open_detector else 'visual_model_only'
             if getattr(self.open_detector, 'authoritative', False):
-                detector_name = 'cloud_vision'
+                detector_name = getattr(self.open_detector, 'detector_name', 'cloud_vision')
             self.record('visual_detector_selected', plan.revision, target=step.text,
                         detector=detector_name)
             await self._initial_search_scan(plan, step, detector)
@@ -1475,7 +1593,9 @@ class InstructionAgent(EdgeAgent):
         rear_view_pending = (detector is not None and not self.mission.initial_search_scan
                              and self.mission.exploration_strategy != 'frontier')
         revisited = False
+        history = self._candidates[step.text, step.required_text]
         if detector and index not in self._recall_attempted:
+            history.recall_pending = False
             recalled = await self._recall_visual_target(plan, step)
             if recalled is None and self.overview and not self._object_pass_done:
                 recalled = await self._object_pass_then_recall(plan, step, index)
@@ -1487,7 +1607,7 @@ class InstructionAgent(EdgeAgent):
                 if revisited:
                     state = self.last_state
                     position = frame.to_local(self.skills.navigation_position(state))
-                    heading = math.degrees(state['heading'] - frame.heading)
+                    heading = frame.local_yaw_deg(state['heading'])
                     self.exploration.looked.discard((self.exploration.cell(position), round(heading / 90) % 4))
             self._recall_attempted.add(index)
         prechecked = None
@@ -1495,13 +1615,13 @@ class InstructionAgent(EdgeAgent):
         # A recalled view is inspected even when the mapping prerequisite already looked from that cell.
         approach_view_id = f'recall_{index+1}' if revisited else None
         while self.actions < self._exploration_limit:
-            if detector and self._recall_pending and self.overview:
-                self._recall_pending = False                  # next candidate from the overview, if any is left
+            if detector and history.recall_pending and self.overview:
+                history.recall_pending = False
                 recalled = await self._recall_visual_target(plan, step)
                 if recalled is None and not self._object_pass_done:
                     recalled = await self._object_pass_then_recall(plan, step, index)
                 if recalled is not None and await self._revisit_visual_sighting(plan, recalled, index):
-                    approach_view_id = f'recall_{index+1}_{len(self._rejected_xy)}'
+                    approach_view_id = f'recall_{index+1}_{len(history.rejected)}'
                     approach_source = None
             if mapping and (asyncio.get_running_loop().time() > self._map_deadline or self._overview_settled(index)):
                 return await self._finish_map_area(plan, index, captures_before, 'overview_settled'
@@ -1533,7 +1653,7 @@ class InstructionAgent(EdgeAgent):
                 )
                 return self._exploration_result(step, self._return_reason, captures_before)
             local_position = frame.to_local(self.skills.navigation_position(self.last_state))
-            local_heading = math.degrees(self.last_state['heading'] - frame.heading)
+            local_heading = frame.local_yaw_deg(self.last_state['heading'])
             local_map = None
             look = self.exploration.cell(local_position), round(local_heading / 90) % 4
             if approach_view_id or index in self._approach_targets or look not in self.exploration.looked:
@@ -1552,9 +1672,9 @@ class InstructionAgent(EdgeAgent):
                             if self.last_state is not original_state:
                                 self.exploration.mark_observed(local_position, local_heading)
                                 local_position = frame.to_local(
-                                    point3(self.last_state['position'], 'position')
+                                    self.skills.navigation_position(self.last_state)
                                 )
-                                local_heading = math.degrees(self.last_state['heading'] - frame.heading)
+                                local_heading = frame.local_yaw_deg(self.last_state['heading'])
                                 look = self.exploration.cell(local_position), round(local_heading / 90) % 4
                         self._remember_view(look, id_, step.text)
                         if matched:
@@ -1623,8 +1743,14 @@ class InstructionAgent(EdgeAgent):
             last_observation = self._view_frames.get(look, {}) if detector else {}
             measured = self._photo_ranges.get(index)
             box = last_observation.get('box_1000')
+            fixed_reframe = bool(
+                box and self._fixed_camera and step.skill == 'photograph_object' and step.require_full_outline
+                and last_observation.get('reframe') and (box[1] < 25 or box[3] > 975)
+                and self.skills.flight_owned and self.skills.requires_free_space
+            )
             oversized = bool(
-                box and last_observation.get('reframe') and (box[2] - box[0] >= 900 or box[3] - box[1] >= 900)
+                fixed_reframe or (box and last_observation.get('reframe')
+                                   and (box[2] - box[0] >= 900 or box[3] - box[1] >= 900))
             )
             retreat = oversized or (
                 measured is not None and measured.estimate_m < self.mission.photo_range_m[0]
@@ -1639,7 +1765,7 @@ class InstructionAgent(EdgeAgent):
                         plan, step, 'confirmed_target_not_reacquired', captures_before
                     )
                 self.record('approach_target_reacquire', plan.revision, target=step.text, attempt=attempts)
-                yaw = math.remainder(locked['bearing_deg'] - math.degrees(frame.heading), 360)
+                yaw = frame.local_yaw_deg(math.radians(locked['bearing_deg']))
                 self.actions += 1
                 await self._navigate_waypoint(
                     plan, Waypoint(f'target_recheck_{self.actions}', local_position, yaw), turn_only=True
@@ -1650,13 +1776,17 @@ class InstructionAgent(EdgeAgent):
             approach = None
             approach_checks = {}
             if (
-                step.approach
+                (step.approach or fixed_reframe)
                 and bearing is not None
                 and (last_observation.get('confirmed') or oversized)
                 and approach_source != last_observation['image']
             ):
                 approach_source = last_observation['image']
                 distance = 0.38 if oversized else 0.65
+                if (self.mission.photo_range_source == 'auto' and not oversized and not measured
+                        and box and max(box[2] - box[0], box[3] - box[1]) >= 650):
+                    # A nearly full portrait needs a baseline for visual ranging, with room to reframe.
+                    distance = 0.30
                 if measured and box and not oversized:
                     distance = photo_approach_distance(
                         measured, self.mission.photo_range_m, box, retreat=retreat,
@@ -1664,15 +1794,18 @@ class InstructionAgent(EdgeAgent):
                         cap_m=self.mission.max_leg_m if measured.source == 'aligned_depth' and self.overview else 1.5)
                 reference = self._photo_references.get(index, last_observation)
                 height = frame.to_local(tuple(reference['observer_pose_m']))[2]
+                if self._fixed_camera:
+                    height = local_position[2]
+                framing_height = self._fixed_camera_height(last_observation, height) if fixed_reframe else None
                 if (self.overview and measured and measured.source == 'aligned_depth' and not retreat
                         and self.last_state.get('backend') == 'ego_planner'
                         and measured.estimate_m > self.mission.photo_range_m[1] + 0.5):
                     # depth locates the subject: one planned leg to a view inside the photo range (EGO plans the
                     # detour on the live map, as for a return-home leg), instead of several short checked legs
                     here = frame.to_local(self.skills.navigation_position(self.last_state))
-                    world_bearing = math.radians(bearing)
-                    subject = (here[0] + measured.estimate_m * math.cos(world_bearing),
-                               here[1] + measured.estimate_m * math.sin(world_bearing))
+                    mission_bearing_rad = math.radians(bearing)
+                    subject = (here[0] + measured.estimate_m * math.cos(mission_bearing_rad),
+                               here[1] + measured.estimate_m * math.sin(mission_bearing_rad))
                     # stand-off view: inside the photo range, clear of the mapped obstacles at flight height
                     obstacles = self.exploration._obstacles(frame, local_map)
                     near = obstacles[np.abs(obstacles[:, 2] - height) < 0.45, :2] if len(obstacles) else obstacles
@@ -1692,8 +1825,11 @@ class InstructionAgent(EdgeAgent):
                     goal = goal or (subject[0] + (far - 0.2) * math.cos(back), subject[1] + (far - 0.2) * math.sin(back), height)
                     reach = math.dist(here[:2], goal[:2])
                     bearing = math.degrees(math.atan2(subject[1] - goal[1], subject[0] - goal[0]))
-                    self.record('direct_subject_approach', plan.revision, depth_m=round(measured.estimate_m, 2),
-                                leg_m=round(reach, 2), goal_offset_m=[round(c, 2) for c in goal], bearing_deg=round(bearing, 1))
+                    self.record(
+                        'direct_subject_approach', plan.revision, frame='mission',
+                        depth_m=round(measured.estimate_m, 2), leg_m=round(reach, 2),
+                        goal_offset_m=[round(c, 2) for c in goal], bearing_deg=round(bearing, 1),
+                    )
                     self.actions += 1
                     try:
                         await self._navigate_waypoint(plan, Waypoint(f'subject_direct_{self.actions}', goal, bearing),
@@ -1716,13 +1852,23 @@ class InstructionAgent(EdgeAgent):
                     retreat=retreat,
                     waypoint_id=f'photo_approach_{self.actions}',
                     max_distance_m=distance,
+                    reframe_height_m=framing_height,
+                    prefer_vertical=fixed_reframe and box[3] - box[1] < 850,
                     diagnostics=approach_checks,
                 )
+                if fixed_reframe:
+                    self.record(
+                        'fixed_camera_reframing', plan.revision, image=approach_source, box_1000=box,
+                        subject_depth_m=last_observation.get('subject_depth_m'), height_m=height,
+                        requested_height_m=framing_height,
+                        selected_offset_m=approach.waypoint.offset if approach else None,
+                    )
                 self.record(
                     'photo_approach_candidate',
                     plan.revision,
                     image=approach_source,
                     available=approach is not None,
+                    frame='mission',
                     target=step.text,
                     bearing_deg=bearing,
                     reference_height_m=height,
@@ -1799,6 +1945,9 @@ class InstructionAgent(EdgeAgent):
                 )
                 if view is approach:
                     approach_view_id = view.waypoint.id
+                    if fixed_reframe:
+                        # Inspect the new composition before revisiting a previous sighting.
+                        history.recall_pending = False
                     self._approach_failures[index, 'path'] = 0
                 if view.orientation is not None:
                     self.exploration.scanned_sectors.add(self.exploration.sector(view.cell))
@@ -1845,18 +1994,26 @@ class InstructionAgent(EdgeAgent):
         fov = self.skills.profile.camera_horizontal_fov_deg
         targets = self._upcoming_targets(index)
         return bool(targets) and all(
-            any(self._sighting_fresh(item, fov)
-                for item in self.memory.semantic_sightings(self.device, epoch, step.required_text or step.text, limit=50))
-            for step in targets)
+            any(
+                self._sighting_fresh(step, item, fov)
+                for item in self.memory.semantic_sightings(
+                    self.device, epoch, step.required_text or step.text, limit=50
+                )
+            )
+            for step in targets
+        )
 
     async def _keyframe(self, plan: Assignment, id_: str, index: int) -> None:
         observation = await self._current(self.skills.observe(), plan)
         image_id = self.memory.store_image(observation)
         frame = {'image': image_id, 'waypoint': id_, 'observer_pose_m': observation.pose,
+                 'frame': 'world', 'height_source': observation.metadata.get('height_source'),
                  'heading_rad': observation.heading, 'observed_at_s': observation.time_s, 'odom_epoch': observation.epoch,
                  'camera_stamp_s': observation.camera_stamp, 'gimbal_pitch_rad': observation.metadata.get('gimbal_pitch_rad')}
         self._keyframes.append(frame)
-        self.record('keyframe', plan.revision, **frame)
+        self.record('keyframe', plan.revision, **frame, depth_status=observation.metadata.get('depth_status'),
+                    depth_projection=observation.metadata.get('depth_projection'),
+                    depth_valid_cells=observation.metadata.get('depth_valid_cells'))
         for step in self._upcoming_targets(index):
             task = asyncio.create_task(self._survey_keyframe(plan, step, frame, observation))
             self._survey_tasks.add(task)
@@ -1869,7 +2026,7 @@ class InstructionAgent(EdgeAgent):
             except (OSError, RuntimeError, ValueError) as exc:
                 self.record('survey_unavailable', plan.revision, image=frame['image'], error=str(exc)[:200])
                 return
-        self._reject_contradictions(plan, observation, objects)
+        self._reject_contradictions((step.text, step.required_text), plan, observation, objects)
         for item in objects:
             box = tuple(item['box_1000'])
             self.record('survey_detection', plan.revision, image=frame['image'], target=step.text, box_1000=box,
@@ -1959,7 +2116,7 @@ class InstructionAgent(EdgeAgent):
             yaw = math.degrees(math.atan2(target['center'][1] - goal[1], target['center'][0] - goal[0]))
             id_ = f'object_view_{len(visited)}'
             self.actions += 1
-            self.record('object_view', plan.revision, center=[round(c, 2) for c in target['center']],
+            self.record('object_view', plan.revision, frame='mission', center=[round(c, 2) for c in target['center']],
                         extent=round(target['extent'], 2), goal=[round(c, 2) for c in goal])
             try:
                 await self._navigate_waypoint(plan, Waypoint(id_, (goal[0], goal[1], height), yaw), returning=True,
@@ -1970,7 +2127,7 @@ class InstructionAgent(EdgeAgent):
                 self.record('object_view_failed', plan.revision, waypoint=id_, error=str(exc)[:200])
                 continue
             pitch = self.last_state.get('gimbal_pitch')
-            if 'gimbal' in self.skills.profile.capabilities and pitch is not None:
+            if self._can_aim_camera and pitch is not None:
                 aim = math.atan2(height - 0.8, max(0.5, stand))          # table-top height, positive pitch looks down
                 if abs(aim - pitch) > math.radians(3):
                     await self._finish_dispatch(self.skills.aim_camera(aim))
@@ -1983,13 +2140,12 @@ class InstructionAgent(EdgeAgent):
     async def _object_pass_then_recall(self, plan: Assignment, step: Step, index: int) -> dict | None:
         """No usable sighting left (all rejected or none): look at the furniture up close, then recall again.
         Resumable: furniture already seen from close by is skipped; the pass is over once nothing is left to look at."""
+        if not self.overview.get('object_pass', True):
+            return None
         remaining = self.deadline - asyncio.get_running_loop().time()
         budget = min(self.overview.get('object_pass_s', 150), 0.5 * remaining)
-        self._upcoming_targets = lambda _i, s=step: [s]                  # survey this step's target
-        try:
-            views = await self._object_overview(plan, index - 1, budget)
-        finally:
-            del self._upcoming_targets
+        # Include the current target and any later ones, just like the initial survey.
+        views = await self._object_overview(plan, index - 1, budget)
         self._object_pass_done = self._object_pass_exhausted
         if self._survey_tasks:
             await self._current(asyncio.wait(set(self._survey_tasks), timeout=10), plan)
@@ -2026,10 +2182,12 @@ class InstructionAgent(EdgeAgent):
             objects[target] = [{'attributes_match': group['confirmed'], 'views': len(group['rays']),
                                 'position_m': triangulate(group['rays']), 'best_image': group['best_image']}
                                for group in groups]
-        summary = {'status': 'completed', 'reason': reason, 'keyframes': len(self._keyframes),
+        summary = {'status': 'completed', 'reason': reason, 'keyframes': len(self._keyframes), 'frame': 'world',
                    'visited_cells': len(self.exploration.visited), 'estimated_visible_cells': len(self.exploration.seen),
                    'cloud_calls': getattr(self.open_detector, 'calls', None), 'objects': objects}
-        (self.memory.directory / 'overview.json').write_text(json.dumps(summary, ensure_ascii=False, indent=1))
+        (self.memory.directory / 'overview.json').write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding='utf-8'
+        )
         self.record('area_mapped', plan.revision, **summary)
         self._mapped_exploration = self.exploration
         return summary
@@ -2162,7 +2320,7 @@ class InstructionAgent(EdgeAgent):
                     'return_recovery',
                     plan.revision,
                     blocked=waypoint.id,
-                    waypoints=[asdict(point) for point in recovery],
+                    waypoints=[{**point.as_mission_goal(), 'offset': point.offset} for point in recovery],
                 )
                 try:
                     for segment in recovery[:-1] if rejoins else recovery:
@@ -2440,7 +2598,7 @@ class InstructionAgent(EdgeAgent):
             self.deadline = math.inf
         if self.map_area_call:
             self.record('map_area_planned', **self.map_area_call)
-        self.record('instruction_planned', steps=[asdict(step) for step in self.steps])
+        self.record('instruction_planned', steps=[step.as_record() for step in self.steps])
         while len(self.results) < len(self.steps):
             plan = self.inbox.current
             self._assert_current(plan)

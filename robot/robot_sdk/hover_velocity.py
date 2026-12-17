@@ -3,8 +3,8 @@
 All vectors use the SDK world frame. Nothing here sends setpoints or alters the
 raw state consumed by the hover envelope, the controller or the flight log.
 """
-from collections import deque
 import math
+from collections import deque
 
 
 def _finite(value):
@@ -37,6 +37,9 @@ class HoverVelocity:
     MAX_BIAS = .04
     ANCHORED_MAX_BIAS = .06
     PERSISTENT_MAX_BIAS = .08
+    MAX_CONFIRMED_BIAS = .12  # m/s, only with persistent velocity evidence
+    MAX_RATE_DISAGREEMENT = .03
+    MAX_HOLD_SPEED = .05
     MAX_RATE = .04
     DEAD_ZONE = .012
 
@@ -51,8 +54,10 @@ class HoverVelocity:
         self._context = self._elapsed = self._updated = None
         self._progress = (None, None)
         self._bias = (0., 0.)
-        self._supported_since = None
-        self._saturated_since = None
+        self._limit_mps = self.MAX_BIAS
+        self._aligned_positions = None
+        self._window_bias = self._window_velocity = None
+        self._supported_since = self._support_direction = None
         return dict(status=reason, bias_xy_mps=self._bias, estimate_xy_mps=None)
 
     @staticmethod
@@ -65,14 +70,42 @@ class HoverVelocity:
                 raise ValueError('source gap or jump')
         rows.append(row)
 
-    def observe(self, state, elapsed, phase, *, anchors=None):
+    def track_handover(self, s):
+        """Retain source continuity checks while the bias filter is frozen."""
+        v = s['vision_height']
+        self._append(self._odom, (s['odom_stamp_s'], *_xy(s['position']), *_xy(s['velocity'])))
+        self._append(self._vision, (v['stamp_s'], *_xy(v['position'])))
+
+    def observe(self, state, elapsed, phase, *, takeoff_hold=False):
         """Return a separate estimate. Ground observations never carry over into flight."""
         try:
-            return self._observe(state, elapsed, phase, anchors)
+            return self._observe(state, elapsed, phase, takeoff_hold)
         except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
             return self._reset('invalid_sample')
 
-    def _observe(self, s, elapsed, phase, anchors):
+    def _bias_limit(self, target, end, takeoff_hold):
+        """Qualify the speed residual without using distance to a goal or commands."""
+        magnitude = math.hypot(*target)
+        rates = [tuple((b - a) / self.WINDOW_S for a, b in zip(start, finish))
+                 for start, finish in self._aligned_positions]
+        if (not takeoff_hold or magnitude <= self.MAX_BIAS
+                or math.dist(*rates) > self.MAX_RATE_DISAGREEMENT
+                or any(math.hypot(*rate) > self.MAX_HOLD_SPEED for rate in rates)):
+            self._supported_since = self._support_direction = None
+            return self.MAX_BIAS
+
+        direction = tuple(v / magnitude for v in target)
+        if (self._support_direction is None
+                or sum(a * b for a, b in zip(direction, self._support_direction)) < .8):
+            self._supported_since, self._support_direction = end, direction
+        duration = end - self._supported_since
+        if duration < .4:
+            return self.MAX_BIAS
+        if duration < .9:
+            return self.ANCHORED_MAX_BIAS
+        return min(self.MAX_CONFIRMED_BIAS, max(self.PERSISTENT_MAX_BIAS, magnitude))
+
+    def _observe(self, s, elapsed, phase, takeoff_hold):
         if phase not in ('ground', 'climb', 'hold'):
             return self._reset('inactive')
         if phase == 'ground':
@@ -117,55 +150,35 @@ class HoverVelocity:
         if self._updated != end:
             start_o, end_o = _at(self._odom, begin), _at(self._odom, end)
             start_v, end_v = _at(self._vision, begin), _at(self._vision, end)
+            # Positions at the same two instants for the fixed-hold controller.
+            # Keep its position correction separate from the velocity estimate.
+            self._aligned_positions = tuple(
+                (start[1:3], finish[1:3]) for start, finish in ((start_o, end_o), (start_v, end_v))
+            )
             odom = [start_o, *(r for r in self._odom if begin < r[0] < end), end_o]
-            target = []
+            target, measured, mean_velocity = [], [], []
             for axis in (1, 2):
                 displacement = sum(
-                    (l[axis + 2] + r[axis + 2]) * .5 * (r[0] - l[0])
-                    for l, r in zip(odom, odom[1:])
+                    (left[axis + 2] + right[axis + 2]) * 0.5 * (right[0] - left[0])
+                    for left, right in zip(odom, odom[1:])
                 )
                 local = (displacement - end_o[axis] + start_o[axis]) / self.WINDOW_S
                 visual = (displacement - end_v[axis] + start_v[axis]) / self.WINDOW_S
                 # Retain only the component supported by both position streams.
                 shared = min(abs(local), abs(visual)) if local * visual > 0 else 0.
+                measured.append(math.copysign(shared, local))
+                mean_velocity.append(displacement / self.WINDOW_S)
                 target.append(math.copysign(max(0., shared - self.DEAD_ZONE), local))
+            # Keep the physical observation independent of the command limiter.
+            # Do not subtract a window average from an instantaneous velocity.
+            self._window_bias = tuple(measured)
+            self._window_velocity = tuple(v - b for v, b in zip(mean_velocity, measured))
             dt = .05 if self._updated is None else min(.20, end - self._updated)
             if dt <= 0:
                 return self._reset('clock_gap')
             self._updated = end
-            # On an uninterrupted vertical takeoff the original two ground
-            # positions are known. Allow more of the measured bias only if
-            # BOTH displacements are opposite to the correction for 0.4 s.
-            # A velocity discrepancy by itself cannot raise the normal cap.
-            limit = self.MAX_BIAS
-            magnitude = math.hypot(*target)
-            projections = (0., 0.)
-            if anchors is not None and len(anchors) == 2 and phase == 'hold' and magnitude > self.MAX_BIAS:
-                projections = tuple(
-                    sum((origin[i] - row[i + 1]) * target[i] for i in (0, 1)) / magnitude
-                    for origin, row in zip(anchors, (end_o, end_v))
-                )
-                if min(projections) >= .015:
-                    if self._supported_since is None:
-                        self._supported_since = end
-                    if end - self._supported_since >= .4:
-                        limit = self.ANCHORED_MAX_BIAS
-                else:
-                    self._supported_since = None
-            else:
-                self._supported_since = None
-            # Only an original ground hold can reach this stage. Require both
-            # positions to be displaced, one by at least 5 cm, and a sustained
-            # saturated output in the same direction as the measured bias.
-            if (limit == self.ANCHORED_MAX_BIAS and min(projections) >= .025 and max(projections) >= .05
-                    and magnitude > self.ANCHORED_MAX_BIAS
-                    and sum(a * b for a, b in zip(self._bias, target)) / magnitude >= self.ANCHORED_MAX_BIAS - .001):
-                if self._saturated_since is None:
-                    self._saturated_since = end
-                if end - self._saturated_since >= .5:
-                    limit = self.PERSISTENT_MAX_BIAS
-            else:
-                self._saturated_since = None
+            limit = self._bias_limit(target, end, takeoff_hold and phase == 'hold')
+            self._limit_mps = limit
             alpha = -math.expm1(-dt / .50)
             delta = _limit(tuple(alpha * (a - b) for a, b in zip(target, self._bias)), self.MAX_RATE * dt)
             candidate = _limit(tuple(x + d for x, d in zip(self._bias, delta)), limit)
@@ -173,5 +186,7 @@ class HoverVelocity:
             # localization goes through _reset and still clears immediately.
             step = _limit(tuple(x - b for x, b in zip(candidate, self._bias)), self.MAX_RATE * dt)
             self._bias = tuple(b + d for b, d in zip(self._bias, step))
-        return dict(status='observed', stamp_s=end, bias_xy_mps=self._bias,
+        return dict(status='observed', stamp_s=end, bias_xy_mps=self._bias, positions=self._aligned_positions,
+                    limit_mps=self._limit_mps,
+                    window_bias_xy_mps=self._window_bias, window_velocity_xy_mps=self._window_velocity,
                     estimate_xy_mps=tuple(x - b for x, b in zip(velocity, self._bias)))

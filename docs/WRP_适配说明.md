@@ -1,5 +1,7 @@
 # WRP 室内 agent → real_uav_agent 适配说明
 
+本文保留早期适配记录。当前运行方法和 Web 配置见 [WRP 室内搜索与仿真回归](WRP_INDOOR.md)，后续实验结果见[阶段进展](阶段进展.md)。
+
 本分支：`wrp-indoor-adapt`（基于 LinqingZhong/UAV_Agent，仅本地与服务器 `/shared2/wrp_uav/real_uav_agent`，未推送）。
 结果目录：`/shared2/wrp_uav/results/real_agent/`。
 
@@ -104,4 +106,3 @@ python -m uav_agent simulate --scene toolbox-a --map-limited --exploration-strat
   其中 1 次在 0.7 m 处近距复核把真目标误判成黑壳并拉黑（已修：目标几乎占满画面时不再拉黑）。
 - 1 次前沿探索判定"可达视点已用尽"（342 s）就结束了，同样没见到真目标。
 - 排查中修掉一处对齐问题：它的拍照步骤默认允许目标被画面边缘截断，基准要求目标完整入画；现在对拍照步骤要求完整轮廓（`--partial-outline` 可关）。
-

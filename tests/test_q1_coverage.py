@@ -18,8 +18,8 @@ from uav_agent.instruction_agent import InstructionAgent
 from uav_agent.map_skills import MapSkills
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, InstructionMission, MissionFrame, PlanInbox, Waypoint
-from uav_agent.robot import RobotProfile, RobotSkills, SkillError, UnconfirmedCorridor
 from uav_agent.models import InternVL
+from uav_agent.robot import RobotProfile, RobotSkills, SkillError, UnconfirmedCorridor
 from uav_agent.simulation import FixtureModel, RoomRobot, RoomScene
 from uav_agent.web_mission import prepare
 

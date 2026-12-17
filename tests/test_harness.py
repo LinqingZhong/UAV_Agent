@@ -87,6 +87,64 @@ class MissionConnectionTests(unittest.TestCase):
 
 
 class CameraPairingTests(unittest.TestCase):
+    def test_fixed_mount_pairs_without_imu_but_still_requires_synced_depth(self):
+        from robot_sdk.owl.camera import Camera
+
+        camera = Camera(
+            'gimbal',
+            aligned_range=True,
+            stereo_projection=dict(
+                rgb_size=[128, 72],
+                rgb_intrinsics=[80, 80, 64, 36],
+                rotation=np.eye(3),
+                translation_m=[0, 0, 0],
+                fixed_mount=True,
+            ),
+        )
+        camera._cv = SimpleNamespace(imgmsg_to_cv2=lambda message, **_: message.pixels)
+
+        def message(stamp, encoding, pixels):
+            return SimpleNamespace(
+                header=SimpleNamespace(stamp=SimpleNamespace(to_nsec=lambda: stamp)),
+                encoding=encoding,
+                pixels=pixels,
+            )
+
+        info = SimpleNamespace(height=72, width=128, K=[80, 0, 64, 0, 80, 36, 0, 0, 1])
+        depth = np.full((72, 128), 2.0, dtype=np.float32)
+        camera._cb_info(info)
+        camera._cb_rgb(message(100_000_000, 'rgb8', np.zeros((72, 128, 3), dtype=np.uint8)))
+        camera._cb_depth(message(156_000_000, '32FC1', depth))
+        self.assertEqual(camera.grab(include_range=True)[2]['depth_status'], 'stereo_time_mismatch')
+        camera._cb_depth(message(150_000_000, '32FC1', depth))
+        meta = camera.grab(include_range=True)[2]
+        self.assertEqual(meta['depth_projection'], 'fixed_mount')
+        self.assertEqual(meta['depth_status'], 'ready')
+        self.assertNotIn('depth_pitch_rad', meta)
+        self.assertEqual(meta['aligned_depth_mm'], camera._projection.project(depth, info, np.deg2rad(4.29)))
+
+    def test_sparse_stereo_projection_and_invalid_pose(self):
+        from robot_sdk.owl.stereo_depth import StereoProjection, pool_aligned
+
+        projection = StereoProjection(
+            dict(
+                rgb_size=[640, 360],
+                rgb_intrinsics=[400, 400, 320, 180],
+                rotation=np.eye(3),
+                translation_m=[0, 0, 0],
+                max_abs_pitch_deg=3,
+            )
+        )
+        info = SimpleNamespace(height=360, width=640, K=[400, 0, 320, 0, 400, 180, 0, 0, 1])
+        depth = np.zeros((360, 640), dtype=np.float32)
+        depth[181:184, 321:324] = 2.25  # cell centre itself has no measurement
+        depth[185, 335] = 1  # isolated speck
+        for grid in (pool_aligned(depth), projection.project(depth, info, 0)):
+            self.assertEqual(grid[18][32:34], [2250, 0])
+        self.assertGreater(projection.project(depth, info, 0.025)[17][32], 0)
+        with self.assertRaisesRegex(ValueError, 'outside_calibrated_pitch'):
+            projection.project(depth, info, 0.3)
+
     def test_aligned_depth_requires_the_same_camera_stamp(self):
         from robot_sdk.owl.camera import Camera, CameraError
 

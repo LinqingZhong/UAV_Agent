@@ -60,14 +60,18 @@ class Observation:
 
     @property
     def camera_stamp(self) -> float | None:
-        stamp = self.metadata.get('stamp') or self.metadata.get('stamp_s') or self.metadata.get('t')
+        # SDK "t" is host receipt time and can be years away from the ROS odometry clock.
+        stamp = self.metadata.get('stamp_s', self.metadata.get('stamp'))
         return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 else None
 
     def subject_depth_m(self, box: tuple[int, int, int, int] | None) -> float | None:
         grid = self.metadata.get('aligned_depth_mm')
-        if not box or not grid:
+        if not box or grid is None or self.metadata.get('depth_status', 'ready') != 'ready':
             return None
-        depth = np.asarray(grid, dtype=float)
+        try:
+            depth = np.asarray(grid, dtype=float)
+        except (TypeError, ValueError):
+            return None
         if depth.ndim != 2 or not depth.size:
             return None
         x1, y1, x2, y2 = box
@@ -80,7 +84,30 @@ class Observation:
                 (x >= x1 + 0.2 * width) & (x <= x2 - 0.2 * width),
             )
         ]
-        valid = crop[np.isfinite(crop) & (crop > 0)]
+        valid = crop[np.isfinite(crop) & (crop > 0) & (crop < 60000)]
+        if self.metadata.get('depth_source') == 'stereo':
+            # The SDK has already rejected unsupported and mixed cells. Require a coherent
+            # surface with spatial support, not an isolated pixel or a background sliver.
+            if valid.size < max(4, .15 * crop.size):
+                return None
+            median = float(np.median(valid))
+            support = np.isfinite(crop) & (crop > 0) & (np.abs(crop - median) <= max(120, .1 * median))
+            rows, cols = np.nonzero(support)
+            if len(rows) < max(4, .6 * len(valid)) or np.ptp(rows) < 1 or np.ptp(cols) < 1:
+                return None
+            # Optical Z is shorter than the range along the ray for off-axis targets.
+            intrinsics = self.metadata.get('depth_rgb_intrinsics')
+            if not isinstance(intrinsics, (list, tuple)) or len(intrinsics) != 4:
+                return None
+            fx, fy, cx, cy = intrinsics
+            w, h = self.metadata.get('width'), self.metadata.get('height')
+            if not all(type(k) in (float, int) and math.isfinite(k) for k in (*intrinsics, w, h)):
+                return None
+            if min(w, h, fx, fy) <= 0:
+                return None
+            dx = ((x1 + x2) * w / 2000 - cx) / fx
+            dy = ((y1 + y2) * h / 2000 - cy) / fy
+            return round(float(np.median(crop[support])) * math.hypot(dx, dy, 1) / 1000, 3)
         if len(valid) < 4 or len(valid) < 0.6 * crop.size:
             return None
         low, median, high = np.percentile(valid, [25, 50, 75])
@@ -108,6 +135,15 @@ class WaypointPreview:
     map_status: str
     direct_clearance_m: float | None
     verified_origin: tuple[float, float, float] | None = None
+
+
+def world_goal(position_m: tuple, yaw_rad: float) -> dict:
+    """Absolute /goal fields shared by dispatch and the event log. No body or NED conversion."""
+    x, y, z = point3(position_m, 'world position (m)')
+    yaw = number(yaw_rad, 'world yaw (rad)')
+    if abs(yaw) > math.pi:
+        raise ValueError('world yaw must be in [-pi, pi] radians')
+    return dict(frame='world', x=x, y=y, z=z, yaw=yaw)
 
 
 def segment_distance(point: tuple, start: tuple, end: tuple) -> float:
@@ -144,13 +180,15 @@ class RobotPort(Protocol):
 
 class SdkRobot:
     def __init__(
-        self, host: str, port: int, token: str, *, include_free: bool = False, include_range: bool = False
+        self, host: str, port: int, token: str, *, include_free: bool = False, include_range: bool = False,
+        optional_range: bool = False,
     ):
         from robot_sdk.client import RobotClient
 
         self.client = RobotClient(host, port, token=token, timeout_s=2.0)
         self.include_free = include_free
         self.include_range = include_range
+        self.optional_range = optional_range
         self.trajectory_bounds: dict | None = None
         self._trajectory_bounds_apis: tuple[int | None, int | None] | None = None
         self._transit_supported: bool | None = None
@@ -159,7 +197,23 @@ class SdkRobot:
         return await asyncio.to_thread(self.client.state)
 
     async def camera(self) -> tuple[bytes, dict]:
-        return await asyncio.to_thread(self.client.camera_jpeg, include_range=self.include_range)
+        from robot_sdk.client import RobotClientError
+
+        try:
+            jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=self.include_range)
+        except RobotClientError as exc:
+            if not self.optional_range or exc.status != 400 or str(exc) not in {
+                'no aligned range frame available', 'no current image matched to the aligned depth stamp',
+                'aligned range must be matching 32FC1 metric depth',
+            }:
+                raise
+            jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=False)
+            return jpeg, {**meta, 'depth_status': 'depth_unavailable'}
+        if self.optional_range and meta.get('depth_source') != 'stereo':
+            # Older OWL SDKs expose a fixed transform unrelated to the current gimbal angle.
+            meta.pop('aligned_depth_mm', None)
+            meta['depth_status'] = 'no_stereo_projection'
+        return jpeg, meta
 
     async def local_map(self) -> dict:
         return await asyncio.to_thread(self.client.local_map, include_free=self.include_free)
@@ -202,8 +256,7 @@ class SdkRobot:
         try:
             result = await asyncio.to_thread(
                 self.client.goal,
-                *position,
-                yaw=yaw,
+                **world_goal(position, yaw),
                 turn_only=turn_only,
                 map_context=map_context,
                 trajectory_bounds=self.trajectory_bounds,
@@ -218,11 +271,12 @@ class SdkRobot:
         return result.get('goal') or {}
 
     async def replace_goal(self, position, yaw, observation: Observation, expected_goal_id: str) -> dict:
+        if observation.camera_stamp is None or type(observation.epoch) is not int:
+            raise SkillError('a replacement goal requires a camera source stamp and odometry epoch')
         await self.verify_trajectory_bounds()
         result = await asyncio.to_thread(
             self.client.goal,
-            *position,
-            yaw=yaw,
+            **world_goal(position, yaw),
             observation_stamp_s=observation.camera_stamp,
             odom_epoch=observation.epoch,
             expected_goal_id=expected_goal_id,
@@ -236,8 +290,7 @@ class SdkRobot:
         try:
             result = await asyncio.to_thread(
                 self.client.goal,
-                *preview.position,
-                yaw=preview.yaw,
+                **world_goal(preview.position, preview.yaw),
                 map_context=context,
                 expected_goal_id=expected_goal_id,
                 trajectory_bounds=self.trajectory_bounds,
@@ -332,6 +385,8 @@ class RobotSkills:
         self.robot, self.profile, self.mission = robot, profile, mission
         self.maps = maps
         self.frame: MissionFrame | None = None
+        self.odom_frame: str | None = None
+        self.localization_session: str | None = None
         self.flight_owned = False
         self.height_reference: dict | None = None
         self.limit_global_survey_height = False
@@ -420,6 +475,13 @@ class RobotSkills:
             raise RobotUnavailable('robot localization unavailable', reason='localization_unavailable')
         if self.frame and state.get('odom_epoch') != self.frame.epoch:
             raise RobotUnavailable('robot localization epoch changed', reason='localization_unavailable')
+        if self.odom_frame is not None and state.get('odom_frame') != self.odom_frame:
+            raise RobotUnavailable('robot odometry frame changed', reason='localization_unavailable')
+        if (
+            self.localization_session is not None
+            and state.get('localization_session') != self.localization_session
+        ):
+            raise RobotUnavailable('robot localization session changed', reason='localization_unavailable')
         if moving:
             reference = state.get('height_reference')
             if reference is not None and not reference.get('ready'):
@@ -462,6 +524,9 @@ class RobotSkills:
         if self.height_reference is not None:
             z = number(self.height_reference.get('ground_z_m'), 'ground height reference')
         self.frame = MissionFrame((x, y, z), number(state['heading'], 'heading'), state.get('odom_epoch'))
+        self.odom_frame = state.get('odom_frame')
+        self.localization_session = state.get('localization_session')
+        self.navigation_position(state)
         if isinstance(self.robot, SdkRobot):
             self.robot.trajectory_bounds = None
             lower, upper = self.mission.lower, self.mission.upper
@@ -516,18 +581,37 @@ class RobotSkills:
         state = await self._localized()
         self._check_camera(state)
         capture = metadata.get('capture_pose')
+        stamp = metadata.get('stamp_s')
+        if isinstance(capture, dict) and (
+            capture.get('epoch') != state.get('odom_epoch') or capture.get('frame') != state.get('odom_frame')
+        ):
+            raise SkillError('camera pose does not match the current odometry frame and epoch')
         aligned = (
             isinstance(capture, dict)
-            and capture.get('epoch') == state.get('odom_epoch')
-            and capture.get('frame') == state.get('odom_frame')
-            and metadata.get('stamp_s') is not None
+            and type(stamp) in (int, float)
+            and math.isfinite(stamp)
+            and stamp > 0
         )
         if in_flight and not aligned:
             raise SkillError('moving observation lacks a capture-time pose in the current odometry epoch')
         pose = capture if aligned else state
         position = point3(pose['position'], 'position')
-        if not aligned and before is not None:
-            if math.dist(position, point3(before['position'], 'position')) > 0.12:
+        height_source = 'odometry'
+        live = self.navigation_position(state)
+        if self.height_reference is not None:
+            if aligned and capture.get('navigation_z_m') is not None:
+                z = number(capture['navigation_z_m'], 'camera navigation height (m)')
+                height_source = 'vision_capture'
+            elif in_flight:
+                raise SkillError('moving observation lacks a capture-time navigation height')
+            else:
+                # Legacy OWL images only carry raw PX4 z. Use a settled live
+                # height on the flight datum, never substitute it while moving.
+                z = live[2]
+                height_source = 'vision_settled'
+            position = (*position[:2], z)
+        if before is not None and (not aligned or height_source == 'vision_settled'):
+            if math.dist(live, self.navigation_position(before)) > 0.12:
                 raise SkillError('robot moved during observation; capture again after settling')
             if abs(math.remainder(state['heading'] - before['heading'], 2 * math.pi)) > math.radians(12):
                 raise SkillError('robot turned during observation')
@@ -537,8 +621,9 @@ class RobotSkills:
             jpeg,
             {
                 **metadata,
+                'height_source': height_source,
                 'request_elapsed_s': round(request_s, 3),
-                'gimbal_pitch_rad': state.get('gimbal_pitch'),
+                'gimbal_pitch_rad': metadata.get('depth_pitch_rad', state.get('gimbal_pitch')),
                 'received_monotonic_s': asyncio.get_running_loop().time(),
             },
             position,
@@ -553,7 +638,19 @@ class RobotSkills:
 
     async def read_map(self) -> dict:
         self.require('map3d')
-        return await self.robot.local_map()
+        local = await self.robot.local_map()
+        if local.get('status') == 'ready' and self.frame is not None:
+            if self.odom_frame is not None and local.get('frame_id') != self.odom_frame:
+                raise RobotUnavailable(
+                    'local map and odometry frames differ', reason='exploration_map_unavailable'
+                )
+            # OWL composes its map epoch from the SDK session and integer odometry epoch.
+            if self.localization_session and isinstance(self.robot, SdkRobot) and 'epoch' in local:
+                if local['epoch'] != f'{self.localization_session}:{self.frame.epoch}':
+                    raise RobotUnavailable(
+                        'local map session or epoch changed', reason='exploration_map_unavailable'
+                    )
+        return local
 
     async def read_exploration_map(self) -> dict:
         local = await self.read_map()
@@ -613,7 +710,7 @@ class RobotSkills:
             raise UnconfirmedCorridor(str(exc)) from exc
         if issue := free.corridor_issue(start, target, clearance_m=self.mission.clearance_m):
             raise UnconfirmedCorridor(issue)
-        yaw = math.remainder(self.frame.heading + math.radians(waypoint.yaw_deg), 2 * math.pi)
+        yaw = self.frame.world_yaw_rad(waypoint.yaw_deg)
         return WaypointPreview(target, yaw, 'ready', None, start), context
 
     async def verify_map(self) -> None:
@@ -672,7 +769,7 @@ class RobotSkills:
         if 'flight' in self.profile.capabilities and not state.get('airborne'):
             raise SkillError('waypoint requires established flight')
         start = self.navigation_position(state)
-        yaw = math.remainder(self.frame.heading + math.radians(waypoint.yaw_deg), 2 * math.pi)
+        yaw = self.frame.world_yaw_rad(waypoint.yaw_deg)
         if turn_only:
             start = self.navigation_position(state)
             if not self.mission.contains(self.frame.to_local(start)):

@@ -28,6 +28,7 @@ from .inventory import inventory as inventory
 from .mapping import FusionMap
 from .survey import Survey
 from .survey_map import FILE_LIMIT
+from .vision_tunnel import configured_tunnel
 
 WEB = Path(__file__).resolve().with_name('web')
 FILES = {
@@ -647,6 +648,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(
                     {
                         'devices': fleet.state(),
+                        'agent_vision': self.server.agent.fleet_vision() if self.server.agent else {},
                         'config_changed': self.configuration_changed(),
                         'source_changed': self.server.source_changed(),
                     }
@@ -878,6 +880,9 @@ def main():
                 profiles = agent_profile_paths(config_path, config, args.agent_profile)
                 if profiles:
                     agent = server.agent = start_agent_console(fleet, profiles)
+                    agent.vision_tunnel = configured_tunnel(config, agent.profiles)
+                    if agent.vision_tunnel is not None:
+                        agent.vision_tunnel.start()
                 print(f'Fleet console: http://{LOOPBACK}:{server.server_port}/multi.html', flush=True)
                 if config_path:
                     print(f'Fleet config: {config_path}', flush=True)

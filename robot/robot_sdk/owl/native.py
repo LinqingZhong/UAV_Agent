@@ -34,6 +34,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from typing import Any, Dict, Optional
 
 from . import topics
@@ -51,6 +52,13 @@ TAKEOFF_PROGRESS_M = 0.03
 TAKEOFF_PROGRESS_TIMEOUT_S = 10.0
 TAKEOFF_SETTLE_M = 0.03  # Allow this much height error in either direction.
 TAKEOFF_SETTLE_S = 0.35
+TAKEOFF_XY_WINDOW_S = 1.0
+TAKEOFF_XY_SPREAD_M = 0.03
+TAKEOFF_XY_RADIUS_M = 0.06
+TAKEOFF_XY_TIMEOUT_S = 5.0
+TAKEOFF_XY_WARN_RECOVERED = True  # only for dual-source holds at the settle deadline
+TAKEOFF_XY_RECENT_S = 0.5  # same duration as a precise EGO arrival
+TAKEOFF_XY_RECOVERY_LIMIT_M = 0.08  # exclude any excursion reaching the turn pause threshold
 TAKEOFF_OVERSHOOT_M = 0.15  # Abort above this measured error. It is not a physical ceiling.
 TAKEOFF_CORRECTION_SPEED_MPS = 0.08
 TAKEOFF_VZ_DISAGREEMENT_MPS = 0.35
@@ -82,6 +90,83 @@ def yaw_to_map(yaw: float) -> float:
     return topics.world_yaw_to_map(yaw)
 
 
+class _TakeoffXY:
+    """Require both position streams to settle around their own pre-arm origins."""
+
+    def __init__(self, ground):
+        self.origins = self._points(ground)
+        self.samples = deque(maxlen=64)
+        self.radius = self.spread = 0.0
+        self.displacements = None
+
+    @staticmethod
+    def _points(s):
+        points = (tuple(s['position'][:2]), tuple((s['vision_height'].get('position') or ())[:2]))
+        if any(len(p) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in p)
+               for p in points):
+            raise SafetyError('invalid takeoff horizontal position')
+        return points
+
+    def settled(self, s):
+        # A small instantaneous EKF velocity can mask steady drift. Use actual
+        # displacement in a rolling window, advancing only on fresh timestamps.
+        points = self._points(s)
+        stamps = (s['odom_stamp_s'], s['vision_height']['stamp_s'])
+        self.displacements = tuple(tuple(b - a for a, b in zip(origin, point))
+                                   for origin, point in zip(self.origins, points))
+        self.radius = max(math.hypot(*delta) for delta in self.displacements)
+        rows = self.samples
+        if not all(t and math.isfinite(t) for t in stamps):
+            rows.clear()
+            self.spread = 0.0
+            return False
+        if rows and any(not 0 <= t - prev <= .25 for t, prev in zip(stamps, rows[-1][0])):
+            rows.clear()
+        if not rows or stamps != rows[-1][0]:
+            rows.append((stamps, points, self.radius))
+        while len(rows) > 1 and all(t - old >= TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[1][0])):
+            rows.popleft()
+        self.spread = self._spread(rows)
+        inside = all(radius <= TAKEOFF_XY_RADIUS_M for _, _, radius in rows)
+        return inside and self.spread <= TAKEOFF_XY_SPREAD_M and all(
+            t - old >= TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0])
+        )
+
+    @staticmethod
+    def _spread(rows):
+        return max(
+            math.hypot(*(max(axis) - min(axis) for axis in zip(*stream)))
+            for stream in zip(*(p for _, p, _ in rows))
+        )
+
+    def recovered(self, correction, height_error):
+        """Only waive the older half of the window after confirmed recovery."""
+        rows = self.samples
+        if not TAKEOFF_XY_WARN_RECOVERED or not rows or correction['status'] != 'observed':
+            return False
+        stamps = rows[-1][0]
+        aligned = correction['aligned_stamp_s']
+        if (aligned is None or not all(abs(stamp - aligned) <= .22 for stamp in stamps)
+                or not math.hypot(*correction['aligned_lio_minus_px4_m']) <= TAKEOFF_XY_SPREAD_M
+                or math.dist(*self.displacements) > TAKEOFF_XY_SPREAD_M
+                or any(t - old < TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0]))
+                or any(radius >= TAKEOFF_XY_RECOVERY_LIMIT_M for _, _, radius in rows)):
+            return False
+        recent = []
+        for row in reversed(rows):
+            recent.append(row)
+            if all(t - old >= TAKEOFF_XY_RECENT_S for t, old in zip(stamps, row[0])):
+                break
+        # Both sources must be inside the precise arrival envelope, with
+        # fresh samples and negligible net drift. A stale pair cannot qualify.
+        return (
+            all(len({r[0][i] for r in recent}) >= 5 for i in (0, 1))
+            and all(math.hypot(radius, height_error) <= TAKEOFF_XY_RADIUS_M for _, _, radius in recent)
+            and self._spread(recent) <= TAKEOFF_XY_SPREAD_M / 2
+            and all(math.dist(a, b) <= .01 for a, b in zip(recent[0][1], recent[-1][1]))
+        )
+
+
 class NativeControl:
     FLIGHT_MODES = ('OFFBOARD',)
     ARRIVE_M = topics.ARRIVE_M
@@ -103,6 +188,7 @@ class NativeControl:
         takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
         takeoff_lead_m: float = TAKEOFF_LEAD_M,
         horizontal_velocity_compensation: bool = False,
+        takeoff_horizontal_stability_action: str = 'abort',
     ):
         self.tele = telemetry
         self.hover_height_m = float(hover_height_m)
@@ -113,6 +199,9 @@ class NativeControl:
         if flight_height_reference not in ('odometry', 'vision'):
             raise ValueError('flight_height_reference must be odometry or vision')
         self.flight_height_reference = flight_height_reference
+        if takeoff_horizontal_stability_action not in ('abort', 'warn'):
+            raise ValueError('takeoff_horizontal_stability_action must be abort or warn')
+        self.takeoff_horizontal_stability_action = takeoff_horizontal_stability_action
         if horizontal_velocity_compensation and flight_height_reference != 'vision':
             raise ValueError('horizontal velocity compensation requires vision height and position')
         self.takeoff_speed_mps = float(takeoff_speed_mps)
@@ -919,6 +1008,10 @@ class NativeControl:
         if reference is not None and not reference['ready']:
             raise SafetyError('takeoff requires a stable, frame-matched FAST-LIO ground height')
         z0 = reference['ground_z_m'] if reference is not None else s0['position'][2]
+        xy = _TakeoffXY(s0) if reference is not None and self._horizontal_compensation.enabled else None
+        xy_deadline = None
+        xy_warning = None
+        xy_action = self.takeoff_horizontal_stability_action
         self._ground_z = z0
         self._vision_ground = (reference['frame'], reference['epoch'], z0) if reference is not None else None
         with self._lock:
@@ -1039,6 +1132,41 @@ class NativeControl:
                 f'progress_height_m={progress_z - z0:.3f} progress_age_s={now - progress_t:.2f} '
                 f'trim_m={self._z_trim:.3f} measured_vz_mps={measured_vz}'
             )
+            xy_ready = xy is None
+            if xy is not None:
+                if xy_deadline is None and error_m >= -TAKEOFF_SETTLE_M:
+                    xy_deadline = min(deadline, now + TAKEOFF_XY_TIMEOUT_S)
+                    xy.samples.clear()
+                try:
+                    xy_ready = xy.settled(s)
+                except SafetyError as exc:
+                    self._abort_takeoff_with_land(str(exc))
+                if xy_deadline is None:
+                    xy_ready = False
+                diagnostic = (f'xy_radius_m={xy.radius:.3f} xy_spread_m={xy.spread:.3f} '
+                              f'xy_action={xy_action} '
+                              f'xy_ready={xy_ready} {diagnostic}')
+                # The publisher and the takeoff loop sample independently. A
+                # single over-limit frame seen by either must survive the next
+                # in-bounds frame and preempt the settle/warning timeout.
+                trip = self._horizontal_compensation.check_drift(xy.radius, now)
+                if trip is not None:
+                    self._abort_takeoff_with_land(
+                        f'takeoff horizontal drift limit: trigger_m={trip:.3f} '
+                        f'limit_m={HoverCompensation.EXIT_M:.3f} px4_delta_m={xy.displacements[0]} '
+                        f'lio_delta_m={xy.displacements[1]}; {diagnostic}'
+                    )
+                if now >= next_height_log or (xy_deadline is not None and now >= xy_deadline):
+                    correction = self._horizontal_compensation.status()
+                    LOGGER.info('takeoff_xy px4_delta_m=%s lio_delta_m=%s status=%s return_mps=%s output_mps=%s '
+                                'aligned_gap_m=%s px4_vxy_mps=%s bias_mps=%s stage_mps=%.3f skew_s=%.3f '
+                                'window_bias_mps=%s corrected_window_vxy_mps=%s return_allocated_mps=%s',
+                                *xy.displacements, correction['status'], correction['return_target_xy_mps'],
+                                correction['feedforward_xy_mps'], correction['aligned_lio_minus_px4_m'],
+                                s['velocity'][:2], correction['bias_xy_mps'], correction['stage_limit_mps'],
+                                (s['odom_stamp_s'] or math.nan) - sample_stamp,
+                                correction['window_bias_xy_mps'], correction['window_velocity_xy_mps'],
+                                correction['return_allocated_xy_mps'])
             if now >= next_height_log:
                 LOGGER.info('takeoff_height %s', diagnostic)
                 next_height_log = now + 0.5
@@ -1091,12 +1219,27 @@ class NativeControl:
                 if reference is not None and settled_offset_max - settled_offset_min > TAKEOFF_SETTLE_M:
                     settled_since = sample_stamp
                     settled_offset_min = settled_offset_max = offset_z
-                if sample_stamp - settled_since >= TAKEOFF_SETTLE_S:
+                vertical_ready = sample_stamp - settled_since >= TAKEOFF_SETTLE_S
+                if vertical_ready and not xy_ready and xy_action == 'warn':
+                    xy_warning = (
+                        f'takeoff horizontal stability warning, continuing: {diagnostic} '
+                        f'px4_delta_m={xy.displacements[0]} lio_delta_m={xy.displacements[1]}'
+                    )
+                    LOGGER.warning('%s', xy_warning)
+                if (vertical_ready and not xy_ready and xy_action == 'abort'
+                        and xy_deadline is not None and now >= xy_deadline):
+                    if xy.recovered(correction, error_m):
+                        xy_warning = 'horizontal hold recovered over the last 0.5 s of the 1 s window'
+                        LOGGER.warning('takeoff_xy %s: %s', xy_warning, diagnostic)
+                        xy_ready = True
+                if vertical_ready and (xy_ready or xy_action == 'warn'):
                     if reference is not None:
                         self._flight_height_offset = (settled_offset_min + settled_offset_max) / 2
                     break
             else:
                 settled_since = None
+            if xy_action == 'abort' and xy_deadline is not None and not xy_ready and now >= xy_deadline:
+                self._abort_takeoff_with_land(f'takeoff horizontal hold did not settle: {diagnostic}')
             if now > deadline:
                 self.hover()
                 phase = 'settling at takeoff altitude' if reached_altitude else 'climbing to takeoff altitude'
@@ -1128,6 +1271,9 @@ class NativeControl:
             'height_m': round(measured_z - z0, 2),
             'mode': s['mode'],
             'backend': 'native',
+            **({'xy_radius_m': xy.radius, 'xy_spread_m': xy.spread,
+                'xy_stability_action': xy_action, 'xy_stability_ready': xy_ready} if xy else {}),
+            **({'xy_warning': xy_warning} if xy_warning else {}),
             **({'height_reference': live_reference} if reference is not None else {}),
         }
 

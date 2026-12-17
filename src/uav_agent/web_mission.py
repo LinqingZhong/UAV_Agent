@@ -4,13 +4,12 @@ import math
 from dataclasses import replace
 from pathlib import Path
 
-from .cli import _profile, read_json
+from .cli import _profile, _visual_skills, read_json
 from .instruction_agent import InstructionAgent
 from .instructions import EXPLORATION_SKILLS, MAP_SKILLS
 from .map_skills import MapSkills
 from .mission import Assignment, InstructionMission, PlanInbox
 from .models import InternVL
-from .open_vocabulary import OpenVocabularyDetector
 from .robot import RobotSkills, SdkRobot, SkillError
 
 
@@ -37,14 +36,37 @@ class WebProfile:
             models[key] = InternVL(*key)
         self.model = models[key]
         self.saved_maps = config.get('saved_maps')
-        self.open_vocabulary = config.get('open_vocabulary')
+        if 'cloud_vision' in config and 'open_vocabulary' in config:
+            raise ValueError('configure either open_vocabulary or cloud_vision')
+        if 'cloud_vision' in config and 'web_cloud_vision' in config:
+            raise ValueError('configure either cloud_vision or web_cloud_vision')
+        # CLI defaults stay unchanged. The web-only option requires an explicit choice for each run.
+        self.vision_mode = 'cloud_vision' if 'cloud_vision' in config else 'edge'
+        self.vision_configs = {'edge': {}}
+        if 'open_vocabulary' in config:
+            self.vision_mode = 'open_vocabulary'
+            self.vision_configs['edge'] = {'open_vocabulary': config['open_vocabulary']}
+        cloud_key = 'cloud_vision' if 'cloud_vision' in config else 'web_cloud_vision'
+        if cloud_key in config:
+            self.vision_configs['cloud_vision'] = {'cloud_vision': config[cloud_key]}
 
-    def agent(self, endpoint, run_id, instruction, memory):
+    def resolve_vision_mode(self, mode: str | None) -> str:
+        if mode is None:
+            return 'cloud_vision' if self.vision_mode == 'cloud_vision' else 'edge'
+        if mode == 'cloud_vision' and mode not in self.vision_configs:
+            raise ValueError(f'{self.device} 未配置云端视觉，请选择本地模式')
+        if not isinstance(mode, str) or mode not in self.vision_configs:
+            raise ValueError('无效的视觉模式')
+        return mode
+
+    def agent(self, endpoint, run_id, instruction, memory, *, vision_mode=None):
+        mode = self.resolve_vision_mode(vision_mode)
         mission = InstructionMission.parse({**self.mission, 'instruction': instruction})
         robot = SdkRobot(
             *endpoint,
             include_free=mission.require_observed_free,
-            include_range=mission.photo_range_source == 'aligned_depth',
+            include_range=mission.photo_range_source != 'visual_estimate',
+            optional_range=mission.photo_range_source == 'auto',
         )
         robot.client.agent_run = run_id
         maps = None
@@ -57,13 +79,15 @@ class WebProfile:
             maps = MapSkills(
                 robot, self.device, directory, initial=settings.get('initial'), localization_timeout_s=timeout
             )
-        detector = OpenVocabularyDetector(self.open_vocabulary) if self.open_vocabulary is not None else None
+        # A new detector for each run isolates image caches between devices and sessions.
+        detector, overview = _visual_skills(self.vision_configs[mode])
         return InstructionAgent(
             RobotSkills(robot, self.profile, mission, maps=maps),
             self.model,
             PlanInbox(Assignment(1, 'execute')),
             memory,
             open_detector=detector,
+            overview=overview,
         )
 
 
@@ -105,4 +129,12 @@ async def prepare(agent):
     visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
     if agent.open_detector and visual_targets:
         agent.open_detector.prepare_targets(visual_targets)
-        await agent.open_detector.detect(visual_targets[0], await agent.skills.observe())
+        observation = await agent.skills.observe()
+        try:
+            await agent.open_detector.detect(visual_targets[0], observation)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if not getattr(agent.open_detector, 'authoritative', False):
+                raise
+            raise SkillError(
+                f'云端视觉预检失败，请检查模型服务和连接，或切换到本地模式后重试。{exc}'
+            ) from exc

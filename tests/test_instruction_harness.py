@@ -17,6 +17,7 @@ from uav_agent.models import Detection, InternVL
 from uav_agent.open_vocabulary import ObjectCandidate, OpenVocabularyDetector
 from uav_agent.photo_range import PhotoRange, estimate_photo_range, photo_approach_distance
 from uav_agent.robot import (
+    Observation,
     RobotProfile,
     RobotSkills,
     RobotUnavailable,
@@ -1197,6 +1198,33 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved.read_bytes(), original.read_bytes())
         self.assertEqual(robot.position, robot.home)
 
+    async def test_auto_range_uses_sparse_stereo_then_visual_fallback(self):
+        spec = InstructionMission.parse({'instruction': 'Find tree', 'photo_range_source': 'auto'})
+        agent, _ = self.agent([], spec=spec)
+        await agent.skills.initialize()
+        step = Step('photograph_object', 'tree', approach=True)
+        grid = [[0] * 64 for _ in range(36)]
+        for row in (16, 18, 20):
+            for col in (30, 31, 32):
+                grid[row][col] = 2200
+        meta = dict(aligned_depth_mm=grid, depth_source='stereo', depth_status='ready',
+                    width=1280, height=720, depth_rgb_intrinsics=[700, 700, 640, 360])
+        obs = Observation(b'', meta, (0, 0, 1), 0, 1, 0)
+        box = (420, 350, 580, 650)
+        self.assertEqual(obs.subject_depth_m(box), 2.2)
+        base = dict(observer_pose_m=obs.pose, heading_rad=0, odom_epoch=1, observed_at_s=1,
+                    box_1000=box, image='first', subject_depth_m=obs.subject_depth_m(box),
+                    depth_source='stereo')
+        agent.evidence = [base]
+        self.assertTrue(agent._subject_is_ready(agent.inbox.current, step, 0))
+        self.assertEqual(agent._photo_ranges[0].source, 'stereo')
+        meta['depth_status'] = 'no_capture_pitch'
+        self.assertIsNone(obs.subject_depth_m(box))
+        agent.evidence = [{**base, 'image': 'later', 'observer_pose_m': (.6, 0, 1),
+                           'box_1000': (390, 290, 610, 710), 'subject_depth_m': None}]
+        self.assertTrue(agent._subject_is_ready(agent.inbox.current, step, 0))
+        self.assertEqual(agent._photo_ranges[0].source, 'visual_estimate')
+
     async def test_range_photo_requires_measured_in_band_depth(self):
         spec = InstructionMission.parse(
             {'instruction': 'Take a tree photo from 1–2 m', 'photo_distance_m': [1, 2]}
@@ -1538,6 +1566,38 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result['results'][1]['blocked_by_step'], 1)
         self.assertEqual(robot.position, robot.home)
+
+    async def test_fixed_camera_reframes_cut_tree_then_checks_depth_on_new_image(self):
+        spec = replace(mission(), photo_range_source='auto', require_observed_free=True)
+        agent, robot = self.agent([{'skill': 'photograph_object', 'object': 'green tree', 'approach': True}],
+                                  spec=spec)
+        agent.skills.profile = replace(agent.skills.profile, capabilities=agent.skills.profile.capabilities | {'gimbal'})
+        state, camera = robot.state, robot.camera
+
+        async def fixed_state():
+            return {**await state(), 'gimbal_pitch': 0.075, 'gimbal': {'fixed_mount': True}}
+
+        async def stereo():
+            image, meta = await camera()
+            depth = 2179 if robot.position[2] < spec.takeoff_height + 0.09 else 2250
+            return image, dict(meta, depth_source='stereo', depth_projection='fixed_mount', depth_status='ready',
+                               aligned_depth_mm=[[depth] * 64 for _ in range(36)], width=1280, height=720,
+                               depth_rgb_intrinsics=[700, 700, 640, 360])
+
+        async def tree(target, observation, **kwargs):
+            if observation.pose[2] < spec.takeoff_height + 0.09:
+                return Detection(False, (494, 0, 605, 827), 'top cut', reframe=True)
+            return Detection(True, (430, 50, 570, 950), 'whole tree')
+
+        robot.state, robot.camera, agent.model.frame_object = fixed_state, stereo, tree
+        with patch.object(agent.skills, 'aim_camera', side_effect=AssertionError('fixed camera')):
+            result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'completed', result)
+        photo, = result['captures']
+        self.assertEqual(photo['approach_range_source'], 'stereo')
+        self.assertEqual(photo['subject_depth_m'], 2.25)
+        self.assertGreater(photo['observer_pose_m'][2], spec.takeoff_height)
+        self.assertEqual(photo['box_1000'][1], 50)
 
     async def test_whole_object_photo_adjusts_and_restores_a_supported_gimbal(self):
         agent, robot = self.agent([{'skill': 'photograph_object', 'object': 'green tree'}])

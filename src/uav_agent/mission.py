@@ -31,8 +31,15 @@ class Waypoint:
     offset: tuple[float, float, float]
     yaw_deg: float = 0.0
 
+    def as_mission_goal(self) -> dict:
+        return dict(
+            id=self.id, frame='mission', offset_m=self.offset, yaw_deg=math.remainder(self.yaw_deg, 360)
+        )
+
     @classmethod
     def parse(cls, raw: dict) -> Waypoint:
+        if raw.get('frame', 'mission') != 'mission':
+            raise ValueError('waypoint requires a mission-relative offset_m and yaw_deg')
         return cls(
             label(raw['id'], 'waypoint id', 48),
             point3(raw['offset_m'], 'offset_m'),
@@ -147,8 +154,8 @@ class InstructionMission:
             if not 0 < photo_distance[0] < photo_distance[1]:
                 raise ValueError('photo_distance_m must be a positive, increasing interval')
         photo_source = raw.get('photo_range_source', 'aligned_depth' if photo_distance else 'visual_estimate')
-        if photo_source not in ('aligned_depth', 'visual_estimate'):
-            raise ValueError('photo_range_source must be aligned_depth or visual_estimate')
+        if photo_source not in ('auto', 'aligned_depth', 'visual_estimate'):
+            raise ValueError('photo_range_source must be auto, aligned_depth or visual_estimate')
         actions = exploration.get('max_actions', 24)
         if not 0.35 <= spacing <= 1.5 or not spacing <= leg <= 3:
             raise ValueError('invalid exploration spacing or maximum leg')
@@ -198,9 +205,19 @@ class InstructionMission:
 
 @dataclass(frozen=True)
 class MissionFrame:
+    """Fixed start frame (+X forward, +Y left, +Z up) relative to the SDK world frame."""
+
     position: tuple[float, float, float]
     heading: float
     epoch: int | None
+
+    def world_yaw_rad(self, yaw_deg: float) -> float:
+        """Mission-relative degrees to absolute SDK radians, positive counterclockwise."""
+        return math.remainder(self.heading + math.radians(yaw_deg), math.tau)
+
+    def local_yaw_deg(self, heading_rad: float) -> float:
+        """Absolute SDK heading or bearing in radians to mission-relative degrees."""
+        return math.degrees(math.remainder(heading_rad - self.heading, math.tau))
 
     def to_world(self, point: tuple[float, float, float]) -> tuple[float, float, float]:
         x, y, z = point

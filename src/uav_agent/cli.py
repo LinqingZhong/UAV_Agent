@@ -11,6 +11,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .cloud import FleetCoordinator, run_fleet
 from .cloud_vision import CloudVision, CloudVisionDetector
@@ -93,15 +94,34 @@ def _visual_skills(cfg: dict) -> tuple:
         if 'open_vocabulary' in cfg:
             raise ValueError('configure either open_vocabulary or cloud_vision')
         raw = cfg['cloud_vision']
-        token = require_env(raw['token_env']) if raw.get('token_env') else ''
-        detector = CloudVisionDetector(CloudVision(raw['base_url'], raw.get('model', 'qwen3.8-27b'), token),
-                                       compact=bool(raw.get('compact', False)))
-        overview = raw.get('overview', {'share': 0.5})
-        if overview is True:
-            overview = {'share': 0.5}
-        if overview and not 0.1 <= number(overview.get('share', 0.5), 'overview share') <= 0.8:
-            raise ValueError('cloud_vision.overview.share must be 0.1-0.8')
-        return detector, overview or None
+        if not isinstance(raw, dict):
+            raise ValueError('cloud_vision must be an object')
+        base_url = label(raw.get('base_url'), 'cloud_vision.base_url', 2048)
+        url = urlsplit(base_url)
+        if url.scheme not in ('http', 'https') or not url.hostname or url.username is not None:
+            raise ValueError('cloud_vision.base_url must be an HTTP(S) endpoint without credentials')
+        compact = raw.get('compact', False)
+        if type(compact) is not bool:
+            raise ValueError('cloud_vision.compact must be a boolean')
+        overview = raw.get('overview', True)
+        if overview is False:
+            overview = None
+        else:
+            if overview is True:
+                overview = {}
+            if not isinstance(overview, dict):
+                raise ValueError('cloud_vision.overview must be a boolean or an object')
+            overview = {'share': 0.5, **overview}
+            if not 0.1 <= number(overview['share'], 'overview share') <= 0.8:
+                raise ValueError('cloud_vision.overview.share must be 0.1-0.8')
+            if type(overview.get('object_pass', True)) is not bool:
+                raise ValueError('cloud_vision.overview.object_pass must be a boolean')
+            for key in ('object_pass_s', 'frontier_max_s'):
+                if key in overview and number(overview[key], key) < 0:
+                    raise ValueError(f'cloud_vision.overview.{key} must be nonnegative')
+        token = require_env(label(raw['token_env'], 'cloud_vision.token_env')) if 'token_env' in raw else ''
+        model = label(raw.get('model', 'qwen3.8-27b'), 'cloud_vision.model')
+        return CloudVisionDetector(CloudVision(base_url, model, token), compact=compact), overview
     if 'open_vocabulary' in cfg:
         return OpenVocabularyDetector(cfg['open_vocabulary']), None
     return None, None
@@ -298,7 +318,8 @@ async def _run_mission(
         robot = SdkRobot(
             *_sdk_endpoint(raw, fleet_specs, connections, execute=args.execute),
             include_free=instruction_mode and device_mission.require_observed_free,
-            include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth',
+            include_range=instruction_mode and device_mission.photo_range_source != 'visual_estimate',
+            optional_range=instruction_mode and device_mission.photo_range_source == 'auto',
         )
         initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
         maps = None

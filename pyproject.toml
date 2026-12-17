@@ -10,7 +10,7 @@ dependencies = ["numpy", "Pillow"]
 
 [project.optional-dependencies]
 vision = ["transformers>=4.57,<5", "accelerate", "torch>=2.7", "torchvision"]
-simulation = ["opencv-python"]
+simulation = ["opencv-python>=4.7"]
 survey = ["open3d>=0.19,<0.20"]
 dev = ["ruff>=0.14"]
 

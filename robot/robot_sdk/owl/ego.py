@@ -33,6 +33,8 @@ LOOKAHEAD_S = 1.5
 SWEEP_SAMPLE_S = 0.10
 OBSTACLE_HISTORY_S = 1.0
 TURN_DRIFT_LIMIT_M = 0.12
+TURN_PAUSE_M = 0.08
+TURN_RESUME_M = 0.05
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,9 @@ class Goal:
     height_difference: dict | None = None
     height_log_at: float = -math.inf
     terminal_hold: dict | None = None
+    turn_start_xy: tuple | None = None
+    turn_paused: bool = False
+    turn_peak_m: float = 0.0
 
     def status(self):
         return dict(
@@ -221,6 +226,8 @@ class Goal:
             arrival_mode=self.arrival_mode,
             previous_goal_id=self.previous_goal_id,
             height_difference=self.height_difference,
+            **({'turn_peak_m': self.turn_peak_m, 'turn_paused': self.turn_paused}
+               if self.turn_only else {}),
         )
 
 
@@ -482,10 +489,13 @@ class EgoControl(NativeControl):
                         return f'{motion} clearance blocked by {source} at ({hit[0]:.2f}, {hit[1]:.2f}, {hit[2]:.2f})'
         return None
 
-    def _turn_issue(self, position, snapshot, stamp):
+    def _turn_issue(self, position, snapshot, stamp, start_xy=None):
         if not self._cloud_ready(snapshot, stamp):
             return 'in-place turn requires fresh world-aligned LiDAR'
-        if math.dist(position[:2], snapshot['position'][:2]) > TURN_DRIFT_LIMIT_M:
+        xy = snapshot['position'][:2]
+        if math.dist(position[:2], xy) > TURN_DRIFT_LIMIT_M or (
+            start_xy is not None and math.dist(start_xy, xy) > TURN_DRIFT_LIMIT_M
+        ):
             return 'in-place turn exceeded the horizontal drift limit'
         measured = snapshot['position']
         reference = self.height_reference_status(snapshot)
@@ -638,6 +648,8 @@ class EgoControl(NativeControl):
                 raise ValueError('observation-relative goals require observation_stamp_s and odom_epoch')
 
             x, y = float(x), float(y)
+            keep_hold = False
+            turn_start_xy = None
             if turn_only:
                 if (
                     observation is not None
@@ -649,6 +661,12 @@ class EgoControl(NativeControl):
                         'in-place turns require a settled aircraft without an active translation'
                     )
                 xyz = tuple(s['position'])
+                turn_start_xy = xyz[:2]
+                keep_hold = self._horizontal_compensation.enabled and self._settled_hold_valid(s)
+                if keep_hold:
+                    # Keep the pre-arm / verified arrival setpoint. The measured
+                    # start of the turn remains a separate 12 cm safety reference.
+                    xyz = (self._hold['x'], self._hold['y'], xyz[2])
                 previous_turn = self._request or self._last_request
                 if (
                     previous_turn is not None
@@ -660,6 +678,7 @@ class EgoControl(NativeControl):
                 ):
                     # Consecutive yaw segments must not ratchet their anchor along with drift.
                     xyz = (*previous_turn.xyz[:2], xyz[2])
+                    turn_start_xy = previous_turn.turn_start_xy or previous_turn.xyz[:2]
                 reference = self.height_reference_status(s)
                 if reference is not None:
                     if not reference['ready']:
@@ -739,7 +758,7 @@ class EgoControl(NativeControl):
             turn_guard = not plan_required and (
                 turn_only or abs(math.remainder(yaw - s['heading'], 2 * math.pi)) > self.YAW_TOL
             )
-            if turn_guard and (issue := self._turn_issue(xyz if turn_only else measured, s, ros_now)):
+            if turn_guard and (issue := self._turn_issue(xyz if turn_only else measured, s, ros_now, turn_start_xy)):
                 raise SafetyError(issue)
             request = Goal(
                 uuid.uuid4().hex,
@@ -755,6 +774,7 @@ class EgoControl(NativeControl):
                 trajectory_bounds=bounds,
                 turn_only=turn_only,
                 turn_guard=turn_guard,
+                turn_start_xy=turn_start_xy,
                 arrival_mode=arrival_mode,
                 previous_goal_id=expected_goal_id if queue_successor else None,
                 state='planning' if plan_required else 'executing',
@@ -791,7 +811,12 @@ class EgoControl(NativeControl):
             if self._hold is None or not plan_required:
                 anchor = xyz if turn_only else measured
                 previous_hold = self._hold
-                self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*anchor, s['heading'])))
+                if keep_hold:
+                    # Preserve the existing compensation filter and its two
+                    # ground references across a pure change of heading.
+                    self._hold.update(z=anchor[2], yaw=s['heading'])
+                else:
+                    self._hold = dict(zip(('x', 'y', 'z', 'yaw'), (*anchor, s['heading'])))
                 if not plan_required and arrival_mode == 'precise' and reference is not None:
                     request.terminal_hold = self._hold
                     self._horizontal_compensation.terminal(
@@ -1219,7 +1244,18 @@ class EgoControl(NativeControl):
                 return True
             issue = None
             if request.turn_guard:
-                issue = self._turn_issue(map_command, s, stamp)
+                issue = self._turn_issue(map_command, s, stamp, request.turn_start_xy)
+                if request.turn_only:
+                    drift = math.dist(map_command[:2], s['position'][:2])
+                    request.turn_peak_m = max(request.turn_peak_m, drift)
+                    if self._horizontal_compensation.enabled and vision is not None:
+                        paused = drift > TURN_RESUME_M if request.turn_paused else drift >= TURN_PAUSE_M
+                        if paused and not request.turn_paused and not issue:
+                            self._hold['yaw'] = s['heading']
+                        if paused != request.turn_paused or issue:
+                            LOGGER.info('turn_hold goal=%s paused=%s drift_m=%.3f peak_m=%.3f issue=%s',
+                                        request.id, paused, drift, request.turn_peak_m, issue)
+                        request.turn_paused = paused
             elif active is not None:
                 future = (
                     active.positions(stamp, stamp + LOOKAHEAD_S) if stamp < active.end else np.empty((0, 3))
@@ -1231,6 +1267,10 @@ class EgoControl(NativeControl):
                 return True
             yaw = self._hold['yaw']
             turn = math.remainder(request.yaw - yaw, 2 * math.pi)
+            if request.turn_paused:
+                # Keep publishing the fixed position and current yaw setpoint.
+                # The deadline, live obstacle sweep and drift limit still apply.
+                turn = 0.0
             yaw = math.remainder(yaw + max(-self.yaw_rate * dt, min(self.yaw_rate * dt, turn)), 2 * math.pi)
             stopped = active is None or stamp >= active.end
             terminal = (
@@ -1271,7 +1311,9 @@ class EgoControl(NativeControl):
             else:
                 self._publish(reference, velocity=velocity, acceleration=acceleration, s=s)
             self._last_out = now
-            if stopped:
+            if request.turn_paused:
+                request.poses.clear()
+            elif stopped:
                 self._check_arrival(request, s, vision)
                 if vision is not None and request.state == 'arrived':
                     frame = (s['odom_epoch'], s['odom_frame'])

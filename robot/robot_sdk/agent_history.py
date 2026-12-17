@@ -32,7 +32,7 @@ class AgentHistory:
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 request_id TEXT NOT NULL, device TEXT NOT NULL, instruction TEXT NOT NULL,
                 resolved TEXT, subjects TEXT, status TEXT NOT NULL, error TEXT, intent TEXT,
-                acquired INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
+                acquired INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, vision_mode TEXT,
                 UNIQUE (session_id, request_id)
             );
             CREATE INDEX IF NOT EXISTS runs_by_session ON runs (session_id, created);
@@ -43,6 +43,9 @@ class AgentHistory:
             );
             """)
         with self.db:
+            # Historical runs predate the selector. Leave their actual mode unknown.
+            if 'vision_mode' not in {row['name'] for row in self.db.execute('PRAGMA table_info(runs)')}:
+                self.db.execute('ALTER TABLE runs ADD COLUMN vision_mode TEXT')
             self.db.execute("""UPDATE runs SET status = 'unverified', intent = COALESCE(intent, 'stop'),
                                error = '控制台已重启，等待真机状态确认'
                                WHERE acquired = 1""")
@@ -126,13 +129,13 @@ class AgentHistory:
                 (session_id, request_id, json.dumps(instructions), json.dumps(runs)),
             )
 
-    def add_run(self, session_id, request_id, device, instruction):
+    def add_run(self, session_id, request_id, device, instruction, vision_mode=None):
         run_id, now = uuid.uuid4().hex, time.time()
         with self.db:
             self.db.execute(
-                """INSERT INTO runs (id, session_id, request_id, device, instruction, status, created)
-                   VALUES (?, ?, ?, ?, ?, 'preflight', ?)""",
-                (run_id, session_id, request_id, device, instruction, now),
+                """INSERT INTO runs (id, session_id, request_id, device, instruction, status, created, vision_mode)
+                   VALUES (?, ?, ?, ?, ?, 'preflight', ?, ?)""",
+                (run_id, session_id, request_id, device, instruction, now, vision_mode),
             )
             self.db.execute(
                 """UPDATE sessions SET title = CASE WHEN title = '新会话' THEN ? ELSE title END,

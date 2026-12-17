@@ -1,6 +1,14 @@
 {
   "protected_interface_macs": ["9C-67-D6-E7-A5-95"],
   "agent_profiles": ["../examples/harness_owl01.json", "../examples/harness_search.json"],
+  "cloud_vision_tunnel": {
+    "enabled": true,
+    "ssh_host": "10.212.253.23",
+    "ssh_user": "wrp",
+    "ssh_port": 5110,
+    "local_port": 18180,
+    "remote_port": 18000
+  },
   "devices": [
     {
       "id": "OWL-01",

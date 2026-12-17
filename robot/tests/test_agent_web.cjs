@@ -8,6 +8,7 @@ class Element {
     this.textContent = text;
     this.value = value;
     this.dataset = {};
+    this.handlers = {};
     this.children = [];
     this.classList = { toggle() {} };
   }
@@ -16,8 +17,9 @@ class Element {
     this.children = items;
     this.value = items[0]?.value || '';
   }
-  addEventListener() {}
-  setAttribute() {}
+  addEventListener(name, callback) { this.handlers[name] = callback; }
+  setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
 }
 
 function boot() {
@@ -44,6 +46,51 @@ function boot() {
   `, context);
   return { context, elements };
 }
+
+test('cloud image disclosure follows the configured device and refreshes on configuration changes', () => {
+  const { context, elements } = boot();
+  vm.runInContext("state.visionModes = {a: 'cloud_vision', b: 'open_vocabulary'}; renderDevices();", context);
+  const cards = elements.get('devices');
+  assert.match(cards.children[0].children[2].textContent, /云端视觉.*发送相机图像/);
+  assert.match(cards.children[1].children[2].textContent, /本地 OWLv2/);
+  vm.runInContext("state.visionModes = {}; renderDevices();", context);
+  assert.equal(cards.children[0].children.length, 2);
+});
+
+test('Agent reflects per-device fleet settings without a second selector', () => {
+  const { context, elements } = boot();
+  const run = code => vm.runInContext(code, context);
+  run(`state.visionModes = {a: 'cloud_vision', b: 'edge'};
+    $('run-device').value = '*'; updateComposer(); renderDevices();`);
+  assert.equal(elements.has('vision-cloud'), false);
+  assert.match(elements.get('composer-help').textContent, /a 使用云端视觉.*上传相机图像/);
+  assert.equal(elements.get('devices').children[1].children[2].textContent, '本地视觉');
+  run("state.visionModes.a = 'edge'; updateComposer(); renderDevices()");
+  assert.doesNotMatch(elements.get('composer-help').textContent, /上传相机图像/);
+  assert.equal(elements.get('devices').children[0].children[2].textContent, '本地视觉');
+});
+
+test('single and broadcast submissions include the chosen mode, including retries after a switch', async () => {
+  const { context, elements } = boot();
+  vm.runInContext(`state.visionModes = {a:'edge', b:'edge'};
+    $('run-device').value = 'a'; state.selected = 's'; updateComposer();
+    var sent = [], sequence = 0;
+    crypto.randomUUID = () => String(++sequence);
+    refresh = async () => {};
+    api = async (path, body) => { sent.push([path,body]); throw Error('timeout'); };`, context);
+  const submit = () => elements.get('composer').handlers.submit({ preventDefault() {} });
+  await submit();
+  await submit();
+  vm.runInContext("state.visionModes.a = 'cloud_vision'; updateComposer()", context);
+  await submit();
+  vm.runInContext("$('run-device').value = '*'; updateComposer()", context);
+  await submit();
+  const requests = JSON.parse(vm.runInContext('JSON.stringify(sent)', context));
+  assert.deepEqual(requests.map(([,body]) => body.vision_mode), ['edge', 'edge', 'cloud_vision', {a: 'cloud_vision', b: 'edge'}]);
+  assert.deepEqual(requests.map(([,body]) => body.request_id), ['1','1','2','3']);
+  assert.match(requests[3][0], /\/batch$/);
+  assert.deepEqual(Object.keys(requests[3][1].instructions), ['a','b']);
+});
 
 test('an online camera shows an out-of-range measurement until it recovers', () => {
   const { context } = boot();

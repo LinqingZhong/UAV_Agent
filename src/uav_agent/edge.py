@@ -8,7 +8,7 @@ from contextlib import suppress
 from .memory import MissionMemory
 from .mission import Assignment, PlanInbox, Waypoint
 from .models import Detection, EdgeModel
-from .robot import Observation, RobotSkills, RobotUnavailable, SkillError, TurnNotSettled
+from .robot import Observation, RobotSkills, RobotUnavailable, SkillError, TurnNotSettled, world_goal
 
 
 class PlanChanged(Exception):
@@ -92,17 +92,15 @@ class EdgeAgent:
     async def _choose(self, plan: Assignment, remaining: list[str]) -> str:
         self.last_state = await self._current(self.skills.get_state(), plan)
         frame = self.skills.frame
-        current = self.last_state.get('position')
+        current = self.skills.navigation_position(self.last_state)
         choices = []
         for id_ in remaining:
             point = self.mission.waypoint(id_)
             distance = round(math.dist(current, frame.to_world(point.offset)), 2)
             choices.append(
                 {
-                    'id': id_,
-                    'offset_m': point.offset,
+                    **point.as_mission_goal(),
                     'distance_m': distance,
-                    'yaw_deg': point.yaw_deg,
                     'previous_failures': self.failures[id_],
                 }
             )
@@ -163,6 +161,13 @@ class EdgeAgent:
                 'waypoint_submitted',
                 plan.revision,
                 waypoint=waypoint.id,
+                mission_goal=waypoint.as_mission_goal(),
+                sdk_goal=world_goal(preview.position, preview.yaw),
+                turn_only=turn_only,
+                odom_frame=self.skills.odom_frame,
+                odom_epoch=self.skills.frame.epoch,
+                height_source=(self.skills.height_reference or {}).get('source', 'odometry'),
+                # Keep the original absolute position (m) and yaw (rad) for older readers.
                 position=preview.position,
                 yaw=preview.yaw,
                 goal_id=goal.get('id'),
@@ -188,9 +193,15 @@ class EdgeAgent:
                     return None
                 self.skills.remember_flown_corridor(preview, state, partial=True)
                 self.record(
-                    'waypoint_passed', plan.revision, waypoint=waypoint.id, goal_id=goal['id'],
-                    next_waypoint=candidate.id, position=state['position'],
-                    velocity=state.get('linear_velocity'), goal_distance_m=math.dist(self.skills.navigation_position(state), preview.position),
+                    'waypoint_passed',
+                    plan.revision,
+                    waypoint=waypoint.id,
+                    goal_id=goal['id'],
+                    next_waypoint=candidate.id,
+                    position=state['position'],
+                    navigation_position_m=self.skills.navigation_position(state),
+                    velocity=state.get('linear_velocity'),
+                    goal_distance_m=math.dist(self.skills.navigation_position(state), preview.position),
                 )
                 if on_handover:
                     on_handover(waypoint, state)
@@ -388,6 +399,8 @@ class EdgeAgent:
                     'image': image_id,
                     'waypoint': id_,
                     'target': target,
+                    'frame': 'world',
+                    'height_source': observation.metadata.get('height_source'),
                     'observer_pose_m': observation.pose,
                     'heading_rad': observation.heading,
                     'box_1000': detected.box,
@@ -396,8 +409,14 @@ class EdgeAgent:
                     'observed_at_s': observation.time_s,
                     'odom_epoch': observation.epoch,
                     'subject_depth_m': observation.subject_depth_m(detected.box),
+                    **{k: observation.metadata[k] for k in (
+                        'depth_source', 'depth_status', 'depth_valid_cells', 'depth_skew_ms', 'depth_projection'
+                    ) if k in observation.metadata},
                     'visual_check': detected.detail[:120],
                 }
+                if (evidence.get('depth_status') == 'ready' and detected.box
+                        and evidence['subject_depth_m'] is None):
+                    evidence['depth_status'] = 'insufficient_target_support'
                 self.record(
                     'observation',
                     plan.revision,

@@ -51,11 +51,13 @@ class OwlRobot:
         ego: Optional[Dict[str, Any]] = None,
         mapping: Optional[Dict[str, Any]] = None,
         aligned_range: bool = False,
+        stereo_projection: Optional[dict] = None,
         min_height_m: float = 0.3,
         flight_height_reference: str = 'odometry',
         takeoff_speed_mps: float = TAKEOFF_SPEED_MPS,
         takeoff_lead_m: float = TAKEOFF_LEAD_M,
         horizontal_velocity_compensation: bool = False,
+        takeoff_horizontal_stability_action: str = 'abort',
     ):
         if horizontal_velocity_compensation and backend not in ('native', 'ego_planner'):
             raise ValueError('horizontal velocity compensation requires the native or ego_planner backend')
@@ -63,7 +65,7 @@ class OwlRobot:
             track_observations=True,
             **({'max_position_m': max_position_m} if max_position_m is not None else {}),
         )
-        self.cam = Camera(camera, aligned_range=aligned_range)
+        self.cam = Camera(camera, aligned_range=aligned_range, stereo_projection=stereo_projection)
         self.map_feed = MapFeed(self.tele, mapping, height_reference=flight_height_reference)
         if backend == 'native':
             self.ctrl = NativeControl(
@@ -79,6 +81,7 @@ class OwlRobot:
                 takeoff_speed_mps=takeoff_speed_mps,
                 takeoff_lead_m=takeoff_lead_m,
                 horizontal_velocity_compensation=horizontal_velocity_compensation,
+                takeoff_horizontal_stability_action=takeoff_horizontal_stability_action,
             )
         elif backend == 'ego_planner':
             from .ego import EgoControl
@@ -96,6 +99,7 @@ class OwlRobot:
                 takeoff_speed_mps=takeoff_speed_mps,
                 takeoff_lead_m=takeoff_lead_m,
                 horizontal_velocity_compensation=horizontal_velocity_compensation,
+                takeoff_horizontal_stability_action=takeoff_horizontal_stability_action,
                 ego=ego,
             )
         elif backend == 'captain':
@@ -160,6 +164,18 @@ class OwlRobot:
         """Floor level in the odom frame (take-off z; see Control.ground_z)."""
         return self.ctrl.ground_z
 
+    def _gimbal_status(self) -> Dict[str, Any]:
+        status = self.ctrl.gimbal_status()
+        if self.cam.fixed_mount:
+            status['fixed_mount'] = True
+            # IMU data is diagnostic only for a fixed camera. Keep an actual
+            # out-of-range reading visible as a possible displaced mount.
+            if status['fault'] == 'feedback_stale':
+                status.update(feedback_fault='feedback_stale', fault=None)
+            if not status['feedback_fresh']:
+                status['usable_pitch'] = None
+        return status
+
     def state(self) -> Dict[str, Any]:
         snap = self.tele.snapshot()
         snap['airborne'] = self.ctrl.airborne(snap)
@@ -178,9 +194,10 @@ class OwlRobot:
             snap['navigation'] = self.ctrl.navigation_status()
             snap['planner'] = self.ctrl.planner_status()
         if self.backend in ('ego_planner', 'native'):
-            snap['gimbal'] = self.ctrl.gimbal_status()
+            snap['gimbal'] = self._gimbal_status()
             snap['gimbal_pitch'] = snap['gimbal']['usable_pitch']
             snap['horizontal_compensation'] = self.ctrl._horizontal_compensation.status()
+            snap['takeoff_horizontal_stability_action'] = self.ctrl.takeoff_horizontal_stability_action
             reference = self.ctrl.height_reference_status(snap)
             if reference is not None:
                 snap['height_reference'] = reference
@@ -218,12 +235,18 @@ class OwlRobot:
         rgb, depth, meta = self.cam.grab(depth=with_depth, include_range=include_range)
         if self.cam.source == 'gimbal' and self.backend in ('ego_planner', 'native'):
             # Current status at readout, not an attitude interpolated to the image timestamp.
-            meta['gimbal'] = self.ctrl.gimbal_status()
+            meta['gimbal'] = self._gimbal_status()
         if self.backend == 'ego_planner' and 'stamp_s' in meta:
             epoch = self.tele.localization_frame()[1]
             pose = self.tele.observation_pose(meta['stamp_s'], epoch)
             if pose is not None:
                 meta['capture_pose'] = {key: pose[key] for key in ('position', 'heading', 'frame', 'epoch')}
+                # Keep raw PX4 position intact for older clients. Navigation uses the
+                # LiDAR datum only when we can interpolate it at this exact frame.
+                if self.ctrl.flight_height_reference == 'vision':
+                    mapped = self.tele.mapping_pose(meta['stamp_s'], epoch)
+                    if mapped and (mapped['frame'], mapped['epoch']) == (pose['frame'], pose['epoch']):
+                        meta['capture_pose']['navigation_z_m'] = mapped['position'][2]
         return rgb, depth, meta
 
     def local_map(self, *, include_free: bool = False) -> Dict[str, Any]:
@@ -291,6 +314,8 @@ class OwlRobot:
         )
 
     def set_gimbal(self, pitch: float) -> Dict[str, Any]:
+        if self.cam.fixed_mount:
+            raise ControlError('camera is mechanically fixed, gimbal commands are disabled')
         return self.ctrl.set_gimbal(pitch)
 
     def set_goal(
