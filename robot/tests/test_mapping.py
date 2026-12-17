@@ -46,21 +46,30 @@ class FusionTest(unittest.TestCase):
 
     def test_registered_scan_pose_interpolates_lidar_height_and_fences_stale_or_reset_data(self):
         tele = Telemetry(track_observations=True)
-        tele._vision_yaw, tele._vision_t = 0., 100.
-        for stamp in (20., 20.1):
-            tele._odom_history.append(dict(stamp_s=stamp, position=(1, 2, .83), velocity=(0, 0, -.17),
-                quaternion=(0, 0, 0, 1), heading=0., frame='world', epoch=0))
-        tele._vision_heights.extend([('world', 0, 20., 100., .50), ('world', 0, 20.1, 100., .51)])
-        with patch('robot_sdk.owl.telemetry.time.time', return_value=100.):
+        tele._vision_yaw, tele._vision_t = 0.0, 100.0
+        for stamp in (20.0, 20.1):
+            tele._odom_history.append(
+                dict(
+                    stamp_s=stamp,
+                    position=(1, 2, 0.83),
+                    velocity=(0, 0, -0.17),
+                    quaternion=(0, 0, 0, 1),
+                    heading=0.0,
+                    frame='world',
+                    epoch=0,
+                )
+            )
+        tele._vision_heights.extend([('world', 0, 20.0, 100.0, 0.50), ('world', 0, 20.1, 100.0, 0.51)])
+        with patch('robot_sdk.owl.telemetry.time.time', return_value=100.0):
             pose = tele.mapping_pose(20.05, 0)
-            self.assertAlmostEqual(pose['position'][2], .505)
-            self.assertAlmostEqual(pose['velocity'][2], .1)
-            self.assertEqual(tele.observation_pose(20.05, 0)['position'][2], .83)
+            self.assertAlmostEqual(pose['position'][2], 0.505)
+            self.assertAlmostEqual(pose['velocity'][2], 0.1)
+            self.assertEqual(tele.observation_pose(20.05, 0)['position'][2], 0.83)
             self.assertIsNone(tele.mapping_pose(20.2, 0))
             self.assertIsNone(tele.mapping_pose(20.05, 1))
             tele._vision_heights.clear()
             self.assertIsNone(tele.mapping_pose(20.05, 0))
-        with patch('robot_sdk.owl.telemetry.time.time', return_value=101.):
+        with patch('robot_sdk.owl.telemetry.time.time', return_value=101.0):
             self.assertIsNone(tele.mapping_pose(20.05, 0))
 
     def test_ordered_local_snapshots_fuse_into_shared_frame(self):
@@ -154,13 +163,14 @@ class FusionTest(unittest.TestCase):
             self.assertEqual(scan['context'], dict(session=feed.session, frame='world', epoch=1))
             self.assertEqual(scan['points'], [[1.5, 0.0, 0.95]])
             self.assertEqual(scan['position'], [0.0, 0.0, 0.95])
-            telemetry.mapping_pose = lambda at, epoch: dict(telemetry.observation_pose(at, epoch),
-                                                          position=(0, 0, .60))
+            telemetry.mapping_pose = lambda at, epoch: dict(
+                telemetry.observation_pose(at, epoch), position=(0, 0, 0.60)
+            )
             feed.height_reference = 'vision'
             with patch('robot_sdk.owl.map_feed.observed_free_voxels', wraps=observed_free_voxels) as carve:
                 self.assertEqual(feed.read_free()['free_status'], 'ready')
-                self.assertAlmostEqual(carve.call_args.args[0][2], .60)
-            self.assertEqual(feed.read_scan()['position'], [0., 0., .60])
+                self.assertAlmostEqual(carve.call_args.args[0][2], 0.60)
+            self.assertEqual(feed.read_scan()['position'], [0.0, 0.0, 0.60])
             telemetry.mapping_pose = lambda at, epoch: None
             self.assertEqual(feed.read_free()['free_status'], 'stale')
             self.assertEqual(feed.read_scan()['status'], 'stale')

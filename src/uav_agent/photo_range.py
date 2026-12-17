@@ -16,8 +16,12 @@ class PhotoRange:
 
 
 def photo_approach_distance(
-    measured: PhotoRange, limits: tuple[float, float], box: tuple[int, int, int, int], *,
-    retreat: bool, cap_m: float = 1.5,
+    measured: PhotoRange,
+    limits: tuple[float, float],
+    box: tuple[int, int, int, int],
+    *,
+    retreat: bool,
+    cap_m: float = 1.5,
 ) -> float:
     """Use the range estimate and leave room in the frame for the next photo."""
     midpoint = sum(limits) / 2

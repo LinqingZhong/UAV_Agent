@@ -103,7 +103,13 @@ DOORWAY = RoomScene(
     visibility_m=1.0,
     map_radius_m=2.2,
 )
-COLOURS = {'yellow': '#e8c21a', 'black': '#1e1e1e', 'blue': '#1f5fbf', 'orange': '#e8761a', 'brown': '#a8743e'}
+COLOURS = {
+    'yellow': '#e8c21a',
+    'black': '#1e1e1e',
+    'blue': '#1f5fbf',
+    'orange': '#e8761a',
+    'brown': '#a8743e',
+}
 
 
 def toolbox_scene(layout: int) -> RoomScene:
@@ -115,13 +121,27 @@ def toolbox_scene(layout: int) -> RoomScene:
     for index, (body, handle) in enumerate(kinds):
         x, y, z = spots[(index + layout) % len(spots)]
         objects.append(SceneObject(f'toolbox_{body}_{handle}', (x, y, z), body, handle))
-    objects += [SceneObject('carton_1', (1.6, 1.9, 0.2), 'brown', None, (0.5, 0.4, 0.4)),
-                SceneObject('carton_2', (4.6, -0.6, 0.2), 'brown', None, (0.5, 0.4, 0.4))]
+    objects += [
+        SceneObject('carton_1', (1.6, 1.9, 0.2), 'brown', None, (0.5, 0.4, 0.4)),
+        SceneObject('carton_2', (4.6, -0.6, 0.2), 'brown', None, (0.5, 0.4, 0.4)),
+    ]
     tables = (Obstacle(5.1, 1.7, 6.1, 2.5, 0.72), Obstacle(1.9, -2.8, 2.9, -2.0, 0.72))
-    shelves = (Obstacle(3.6, -0.9, 4.0, 1.2, 1.40), Obstacle(0.9, -1.2, 1.3, 0.2, 1.40), Obstacle(5.0, -1.9, 5.8, -1.5, 1.40))
+    shelves = (
+        Obstacle(3.6, -0.9, 4.0, 1.2, 1.40),
+        Obstacle(0.9, -1.2, 1.3, 0.2, 1.40),
+        Obstacle(5.0, -1.9, 5.8, -1.5, 1.40),
+    )
     target = next(item for item in objects if item.body == 'yellow' and item.handle == 'black')
-    return RoomScene((-0.4, -3.0, 0), (7.6, 3.0, 1.4), tables + shelves, target.position, visibility_m=7.0,
-                     map_radius_m=3.0, objects=tuple(objects), target_name=target.name)
+    return RoomScene(
+        (-0.4, -3.0, 0),
+        (7.6, 3.0, 1.4),
+        tables + shelves,
+        target.position,
+        visibility_m=7.0,
+        map_radius_m=3.0,
+        objects=tuple(objects),
+        target_name=target.name,
+    )
 
 
 SCENES = {
@@ -195,7 +215,9 @@ class RoomRobot:
         self.history = [self.position]
         self.routes: list[dict] = []
         self.visible_captures = 0
-        self.object_views: dict[str, list[dict]] = {}     # image id -> objects in that frame (ground truth, scoring only)
+        self.object_views: dict[
+            str, list[dict]
+        ] = {}  # image id -> objects in that frame (ground truth, scoring only)
         self.localization_session = uuid.uuid4().hex
         self._surveying = False
         self._survey_stamp = 0.0
@@ -248,7 +270,9 @@ class RoomRobot:
             and not any(obstacle.intersects(start, end, 0.28) for obstacle in self.OBSTACLES)
         )
 
-    def _path(self, destination: tuple[float, float, float], *, origin=None) -> list[tuple[float, float, float]]:
+    def _path(
+        self, destination: tuple[float, float, float], *, origin=None
+    ) -> list[tuple[float, float, float]]:
         x, y, z = destination
         if not self.clear(*destination):
             raise SkillError('sim destination obstructed')
@@ -493,37 +517,51 @@ class RoomRobot:
         self.visible_captures += self._visible_target() is not None
         return self.render_view(), {'stamp': time.time()}
 
-    FOCAL_PX = 330.0                                     # 480 px wide, 72 degrees horizontal field of view
-    PITCH = math.radians(15)                             # camera tilted down
+    FOCAL_PX = 330.0  # 480 px wide, 72 degrees horizontal field of view
+    PITCH = math.radians(15)  # camera tilted down
 
     def _project(self, point: tuple[float, float, float]) -> tuple[float, float, float] | None:
-        dx, dy = point[0]-self.position[0], point[1]-self.position[1]
-        forward = math.cos(self.heading)*dx + math.sin(self.heading)*dy
-        left = -math.sin(self.heading)*dx + math.cos(self.heading)*dy
+        dx, dy = point[0] - self.position[0], point[1] - self.position[1]
+        forward = math.cos(self.heading) * dx + math.sin(self.heading) * dy
+        left = -math.sin(self.heading) * dx + math.cos(self.heading) * dy
         down = self.position[2] - point[2]
         c, s = math.cos(self.PITCH), math.sin(self.PITCH)
-        depth, below = c*forward + s*down, -s*forward + c*down
+        depth, below = c * forward + s * down, -s * forward + c * down
         if depth < 0.2:
             return None
-        return 240 - self.FOCAL_PX*left/depth, 160 + self.FOCAL_PX*below/depth, depth
+        return 240 - self.FOCAL_PX * left / depth, 160 + self.FOCAL_PX * below / depth, depth
 
     def _render_objects(self) -> tuple[bytes, list[dict]]:
         """Pinhole rendering of the object scene; returns the JPEG and the objects in view (boxes in 0-1000)."""
         image = Image.new('RGB', (480, 320), '#d9d6cf')
         draw = ImageDraw.Draw(image)
-        horizon = self._project((self.position[0] + 50*math.cos(self.heading), self.position[1] + 50*math.sin(self.heading),
-                                 self.home[2]))
+        horizon = self._project(
+            (
+                self.position[0] + 50 * math.cos(self.heading),
+                self.position[1] + 50 * math.sin(self.heading),
+                self.home[2],
+            )
+        )
         floor_y = round(horizon[1]) if horizon else 100
         draw.rectangle((0, floor_y, 480, 320), fill='#b9b4aa')
         items = []
         for obstacle in self.OBSTACLES:
-            corners = [(x, y, z) for x in (obstacle.x0, obstacle.x1) for y in (obstacle.y0, obstacle.y1)
-                       for z in (self.home[2], self.home[2] + obstacle.height)]
+            corners = [
+                (x, y, z)
+                for x in (obstacle.x0, obstacle.x1)
+                for y in (obstacle.y0, obstacle.y1)
+                for z in (self.home[2], self.home[2] + obstacle.height)
+            ]
             items.append(('obstacle', obstacle, corners))
         for item in self.scene.objects:
             x, y, z = item.position
             w, d, h = item.size
-            corners = [(x+a, y+b, self.home[2]+z+c) for a in (-w/2, w/2) for b in (-d/2, d/2) for c in (-h/2, h/2)]
+            corners = [
+                (x + a, y + b, self.home[2] + z + c)
+                for a in (-w / 2, w / 2)
+                for b in (-d / 2, d / 2)
+                for c in (-h / 2, h / 2)
+            ]
             items.append(('object', item, corners))
         visible = []
         drawn = []
@@ -535,27 +573,48 @@ class RoomRobot:
             box = min(us), min(vs), max(us), max(vs)
             if box[2] < 0 or box[0] > 480 or box[3] < 0 or box[1] > 320:
                 continue
-            drawn.append((sum(depths)/len(depths), kind, item, box))
+            drawn.append((sum(depths) / len(depths), kind, item, box))
         for depth, kind, item, box in sorted(drawn, key=lambda value: -value[0]):
             if kind == 'obstacle':
-                draw.rectangle(box, fill='#8f7458' if item.height > 1 else '#c9a77a', outline='#5f4533', width=2)
+                draw.rectangle(
+                    box, fill='#8f7458' if item.height > 1 else '#c9a77a', outline='#5f4533', width=2
+                )
                 continue
             center = item.position[0], item.position[1], self.home[2] + item.position[2]
-            if depth > self.scene.visibility_m or any(obstacle.intersects(self.position, center, 0.0) for obstacle in self.OBSTACLES
-                                                       if obstacle.height + 0.02 >= item.position[2]):
+            if depth > self.scene.visibility_m or any(
+                obstacle.intersects(self.position, center, 0.0)
+                for obstacle in self.OBSTACLES
+                if obstacle.height + 0.02 >= item.position[2]
+            ):
                 continue
             x1, y1, x2, y2 = box
             height = y2 - y1
-            draw.rectangle((x1, y1 + 0.25*height, x2, y2), fill=COLOURS[item.body], outline='#333333')
+            draw.rectangle((x1, y1 + 0.25 * height, x2, y2), fill=COLOURS[item.body], outline='#333333')
             if item.handle:
                 width = x2 - x1
-                draw.rectangle((x1 + 0.25*width, y1, x2 - 0.25*width, y1 + 0.12*height), fill=COLOURS[item.handle])
-                draw.rectangle((x1 + 0.25*width, y1, x1 + 0.32*width, y1 + 0.3*height), fill=COLOURS[item.handle])
-                draw.rectangle((x2 - 0.32*width, y1, x2 - 0.25*width, y1 + 0.3*height), fill=COLOURS[item.handle])
+                draw.rectangle(
+                    (x1 + 0.25 * width, y1, x2 - 0.25 * width, y1 + 0.12 * height), fill=COLOURS[item.handle]
+                )
+                draw.rectangle(
+                    (x1 + 0.25 * width, y1, x1 + 0.32 * width, y1 + 0.3 * height), fill=COLOURS[item.handle]
+                )
+                draw.rectangle(
+                    (x2 - 0.32 * width, y1, x2 - 0.25 * width, y1 + 0.3 * height), fill=COLOURS[item.handle]
+                )
             inside = x1 >= 0 and y1 >= 0 and x2 <= 480 and y2 <= 320
-            visible.append({'name': item.name, 'distance_m': round(math.dist(self.position, center), 2), 'complete': inside,
-                            'box_1000': [round(max(0, x1)*1000/480), round(max(0, y1)*1000/320),
-                                         round(min(480, x2)*1000/480), round(min(320, y2)*1000/320)]})
+            visible.append(
+                {
+                    'name': item.name,
+                    'distance_m': round(math.dist(self.position, center), 2),
+                    'complete': inside,
+                    'box_1000': [
+                        round(max(0, x1) * 1000 / 480),
+                        round(max(0, y1) * 1000 / 320),
+                        round(min(480, x2) * 1000 / 480),
+                        round(min(320, y2) * 1000 / 320),
+                    ],
+                }
+            )
         draw.text((12, 300), f'Frame {self.frame}', fill='#302822')
         output = io.BytesIO()
         image.save(output, 'JPEG', quality=91)

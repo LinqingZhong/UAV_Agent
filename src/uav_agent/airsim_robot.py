@@ -17,6 +17,7 @@ tracked with velocity commands. Every tick the next 2 m of the path is re-checke
 path is re-planned (an obstacle that appears near the route is avoided). In `ground` mode the vehicle keeps a fixed
 height and the slice spans the whole body height, so obstacles can only be bypassed, never overflown.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -36,21 +37,25 @@ from .robot import SkillError
 
 def quat_rotation(q) -> np.ndarray:
     x, y, z, w = q
-    return np.array([[1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
-                     [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
-                     [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)]])
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
 
 
 def ned_yaw(q) -> float:
     x, y, z, w = q
-    return math.atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
+    return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
 def _grid(depth: np.ndarray, grid: tuple[int, int]) -> np.ndarray:
     """Depth image -> (rows, cols) grid covering the whole image: median of each cell's pixels (0 = invalid)."""
     gx, gy = grid
     h, w = depth.shape
-    if h % gy == 0 and w % gx == 0:                          # 540x960 into 90x160: whole 6x6 blocks
+    if h % gy == 0 and w % gx == 0:  # 540x960 into 90x160: whole 6x6 blocks
         out = np.median(depth.reshape(gy, h // gy, gx, w // gx), axis=(1, 3)).astype(np.float32)
         out[~np.isfinite(out) | (out <= 0.05) | (out > 40)] = 0
         return out
@@ -77,10 +82,10 @@ class VoxelMap:
     def __init__(self, center_xy, size_m=(30.0, 30.0, 5.0), cell=0.1):
         self.cell = cell
         self.shape = tuple(int(round(s / cell)) for s in size_m)
-        self.origin = np.array([center_xy[0] - size_m[0]/2, center_xy[1] - size_m[1]/2, -0.5])
+        self.origin = np.array([center_xy[0] - size_m[0] / 2, center_xy[1] - size_m[1] / 2, -0.5])
         self.logodds = np.zeros(self.shape, np.float32)
         self.seen = np.zeros(self.shape, bool)
-        self.occ = np.zeros(self.shape, bool)              # logodds > 0.5, kept up to date per scan
+        self.occ = np.zeros(self.shape, bool)  # logodds > 0.5, kept up to date per scan
         self.stamp = 0.0
         self.scans = 0
         self.version = 0
@@ -98,7 +103,9 @@ class VoxelMap:
         ijk = ijk[ok]
         return np.unique(np.ravel_multi_index(ijk.T, self.shape))
 
-    def integrate(self, sensor: np.ndarray, points: np.ndarray, max_range=14.0, free_step=0.12, free_range=10.0) -> None:
+    def integrate(
+        self, sensor: np.ndarray, points: np.ndarray, max_range=14.0, free_step=0.12, free_range=10.0
+    ) -> None:
         if not len(points):
             return
         delta = points - sensor
@@ -111,7 +118,7 @@ class VoxelMap:
         samples = (sensor + delta[:, None, :] * fractions[..., None])[valid]
         lo, se, oc = self.logodds.reshape(-1), self.seen.reshape(-1), self.occ.reshape(-1)
         free = self._flat(samples)
-        lo[free] = np.maximum(lo[free] - 0.5, -2.0)          # stale hits (a moving rover) clear in ~4 scans
+        lo[free] = np.maximum(lo[free] - 0.5, -2.0)  # stale hits (a moving rover) clear in ~4 scans
         se[free] = True
         hits = self._flat(points)
         lo[hits] = np.minimum(lo[hits] + 0.9, 2.0)
@@ -134,8 +141,11 @@ class VoxelMap:
     def occupied_points(self, center, radius: float, limit=40000, z_band=(0.1, 2.8)) -> list:
         ijk = np.argwhere(self.occupied())
         pts = self.center(ijk)
-        pts = pts[(np.linalg.norm(pts[:, :2] - np.asarray(center[:2]), axis=1) <= radius)
-                  & (pts[:, 2] >= z_band[0]) & (pts[:, 2] <= z_band[1])]
+        pts = pts[
+            (np.linalg.norm(pts[:, :2] - np.asarray(center[:2]), axis=1) <= radius)
+            & (pts[:, 2] >= z_band[0])
+            & (pts[:, 2] <= z_band[1])
+        ]
         if len(pts) > limit:
             pts = pts[np.argsort(np.linalg.norm(pts[:, :2] - np.asarray(center[:2]), axis=1))[:limit]]
         return np.round(pts, 3).tolist()
@@ -144,13 +154,16 @@ class VoxelMap:
         """Free voxels of size `voxel`: every fine cell observed, none occupied."""
         f = int(round(voxel / self.cell))
         nx, ny, nz = (s // f for s in self.shape)
-        seen = self.seen[:nx*f, :ny*f, :nz*f].reshape(nx, f, ny, f, nz, f)
-        occ = self.occupied()[:nx*f, :ny*f, :nz*f].reshape(nx, f, ny, f, nz, f)
+        seen = self.seen[: nx * f, : ny * f, : nz * f].reshape(nx, f, ny, f, nz, f)
+        occ = self.occupied()[: nx * f, : ny * f, : nz * f].reshape(nx, f, ny, f, nz, f)
         free = seen.any(axis=(1, 3, 5)) & ~occ.any(axis=(1, 3, 5))
         ijk = np.argwhere(free)
         pts = self.origin + (ijk + 0.5) * voxel
-        keep = (np.linalg.norm(pts[:, :2] - np.asarray(center[:2]), axis=1) <= radius) & \
-            (pts[:, 2] >= z_band[0]) & (pts[:, 2] <= z_band[1])
+        keep = (
+            (np.linalg.norm(pts[:, :2] - np.asarray(center[:2]), axis=1) <= radius)
+            & (pts[:, 2] >= z_band[0])
+            & (pts[:, 2] <= z_band[1])
+        )
         return np.round(pts[keep], 3).tolist()
 
 
@@ -158,11 +171,11 @@ def dilate(mask: np.ndarray, r: int) -> np.ndarray:
     out = mask.copy()
     for di in range(-r, r + 1):
         for dj in range(-r, r + 1):
-            if di*di + dj*dj > r*r or (di == 0 and dj == 0):
+            if di * di + dj * dj > r * r or (di == 0 and dj == 0):
                 continue
             shifted = np.zeros_like(mask)
-            src = mask[max(0, -di):mask.shape[0]-max(0, di), max(0, -dj):mask.shape[1]-max(0, dj)]
-            shifted[max(0, di):max(0, di)+src.shape[0], max(0, dj):max(0, dj)+src.shape[1]] = src
+            src = mask[max(0, -di) : mask.shape[0] - max(0, di), max(0, -dj) : mask.shape[1] - max(0, dj)]
+            shifted[max(0, di) : max(0, di) + src.shape[0], max(0, dj) : max(0, dj) + src.shape[1]] = src
             out |= shifted
     return out
 
@@ -174,7 +187,12 @@ class GridPlanner:
         self.vmap, self.cell, self.radius = vmap, cell, radius
 
     def grid(self, z_lo: float, z_hi: float, radius: float | None = None) -> np.ndarray:
-        key = (round(z_lo, 1), round(z_hi, 1), round(self.radius if radius is None else radius, 2), self.vmap.version)
+        key = (
+            round(z_lo, 1),
+            round(z_hi, 1),
+            round(self.radius if radius is None else radius, 2),
+            self.vmap.version,
+        )
         cache = getattr(self, '_cache', {})
         if key in cache:
             self.raw = cache[key][1]
@@ -184,8 +202,8 @@ class GridPlanner:
         fine, seen = self.vmap.blocked_2d(z_lo, z_hi)
         f = int(round(self.cell / self.vmap.cell))
         nx, ny = fine.shape[0] // f, fine.shape[1] // f
-        coarse = fine[:nx*f, :ny*f].reshape(nx, f, ny, f).any(axis=(1, 3))
-        observed = seen[:nx*f, :ny*f].reshape(nx, f, ny, f).any(axis=(1, 3))
+        coarse = fine[: nx * f, : ny * f].reshape(nx, f, ny, f).any(axis=(1, 3))
+        observed = seen[: nx * f, : ny * f].reshape(nx, f, ny, f).any(axis=(1, 3))
         # occlusion shadow: unobserved cells right behind a seen surface are treated as part of the obstacle
         coarse = coarse | (~observed & dilate(coarse, int(round(0.4 / self.cell))))
         self.raw = coarse
@@ -195,25 +213,36 @@ class GridPlanner:
         return out
 
     def ij(self, xy) -> tuple[int, int]:
-        return (int((xy[0] - self.vmap.origin[0]) // self.cell), int((xy[1] - self.vmap.origin[1]) // self.cell))
+        return (
+            int((xy[0] - self.vmap.origin[0]) // self.cell),
+            int((xy[1] - self.vmap.origin[1]) // self.cell),
+        )
 
     def xy(self, ij) -> tuple[float, float]:
-        return (self.vmap.origin[0] + (ij[0] + 0.5) * self.cell, self.vmap.origin[1] + (ij[1] + 0.5) * self.cell)
+        return (
+            self.vmap.origin[0] + (ij[0] + 0.5) * self.cell,
+            self.vmap.origin[1] + (ij[1] + 0.5) * self.cell,
+        )
 
-    def plan(self, start, goal, blocked: np.ndarray, goal_ok: np.ndarray | None = None) -> list[tuple[float, float]] | None:
+    def plan(
+        self, start, goal, blocked: np.ndarray, goal_ok: np.ndarray | None = None
+    ) -> list[tuple[float, float]] | None:
         """`goal_ok`: cells where the body fits (smaller margin); a goal inside the planning margin may still be used."""
         s, g = self.ij(start), self.ij(goal)
         n = blocked.shape
         if not (0 <= g[0] < n[0] and 0 <= g[1] < n[1] and 0 <= s[0] < n[0] and 0 <= s[1] < n[1]):
             return None
         passable = ~blocked
-        k = int(math.ceil(self.radius / self.cell)) + 1         # the robot may start inside the inflation margin
+        k = int(math.ceil(self.radius / self.cell)) + 1  # the robot may start inside the inflation margin
         raw = getattr(self, 'raw', np.zeros_like(blocked))
-        passable[max(0, s[0]-k):s[0]+k+1, max(0, s[1]-k):s[1]+k+1] |= ~raw[max(0, s[0]-k):s[0]+k+1, max(0, s[1]-k):s[1]+k+1]
+        passable[max(0, s[0] - k) : s[0] + k + 1, max(0, s[1] - k) : s[1] + k + 1] |= ~raw[
+            max(0, s[0] - k) : s[0] + k + 1, max(0, s[1] - k) : s[1] + k + 1
+        ]
         passable[s] = True
         if not passable[g] and goal_ok is not None and goal_ok[g]:
-            passable[max(0, g[0]-k):g[0]+k+1, max(0, g[1]-k):g[1]+k+1] |= goal_ok[max(0, g[0]-k):g[0]+k+1,
-                                                                             max(0, g[1]-k):g[1]+k+1]
+            passable[max(0, g[0] - k) : g[0] + k + 1, max(0, g[1] - k) : g[1] + k + 1] |= goal_ok[
+                max(0, g[0] - k) : g[0] + k + 1, max(0, g[1] - k) : g[1] + k + 1
+            ]
         if not passable[g]:
             return None
 
@@ -221,7 +250,16 @@ class GridPlanner:
             return math.hypot(c[0] - g[0], c[1] - g[1])
 
         openq, came, cost = [(h(s), 0.0, s)], {}, {s: 0.0}
-        steps = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+        steps = [
+            (1, 0, 1.0),
+            (-1, 0, 1.0),
+            (0, 1, 1.0),
+            (0, -1, 1.0),
+            (1, 1, 1.414),
+            (1, -1, 1.414),
+            (-1, 1, 1.414),
+            (-1, -1, 1.414),
+        ]
         while openq:
             _, c, cur = heapq.heappop(openq)
             if cur == g:
@@ -247,7 +285,7 @@ class GridPlanner:
     def line_free(self, a, b, blocked: np.ndarray) -> bool:
         length = math.dist(a[:2], b[:2])
         for t in np.linspace(0, 1, max(2, int(length / (self.cell * 0.5)))):
-            i, j = self.ij((a[0] + t*(b[0]-a[0]), a[1] + t*(b[1]-a[1])))
+            i, j = self.ij((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
             if not (0 <= i < blocked.shape[0] and 0 <= j < blocked.shape[1]) or blocked[i, j]:
                 return False
         return True
@@ -283,16 +321,30 @@ class Navigation:
 class AirSimWorld:
     """One benchmark episode shared by all vehicles."""
 
-    def __init__(self, env, lidar_client, vehicles: list[str], *, ground_height_m: float | None = None,
-                 max_speed=1.1, yaw_rate_deg_s=44.0, log=None, body_radius_m=0.5, profiles: dict | None = None):
+    def __init__(
+        self,
+        env,
+        lidar_client,
+        vehicles: list[str],
+        *,
+        ground_height_m: float | None = None,
+        max_speed=1.1,
+        yaw_rate_deg_s=44.0,
+        log=None,
+        body_radius_m=0.5,
+        profiles: dict | None = None,
+    ):
         self.env, self._client, self.vehicles = env, lidar_client, vehicles
         import threading
-        self.client_lock = threading.Lock()                  # the msgpack-rpc client is not thread-safe
+
+        self.client_lock = threading.Lock()  # the msgpack-rpc client is not thread-safe
         self.profiles = profiles or {}
         self.ground_height = ground_height_m
         self.max_speed, self.yaw_rate = max_speed, yaw_rate_deg_s
-        self.decel = 1.2                                     # m/s^2 used for the approach speed profile
-        self.lag_s = float(os.environ.get('AIRSIM_LAG_S', 0.7))   # velocity-loop lag compensated for (measured)
+        self.decel = 1.2  # m/s^2 used for the approach speed profile
+        self.lag_s = float(
+            os.environ.get('AIRSIM_LAG_S', 0.7)
+        )  # velocity-loop lag compensated for (measured)
         self.log = log or (lambda *_: None)
         self.obs = None
         self.floor_ned: float | None = None
@@ -300,7 +352,9 @@ class AirSimWorld:
         self.planner: GridPlanner | None = None
         self.nav: dict[str, Navigation | None] = {v: None for v in vehicles}
         self.manual: dict[str, tuple | None] = {v: None for v in vehicles}
-        self.phase = {v: 'grounding' for v in vehicles}     # grounding -> grounded -> takeoff -> airborne -> landing
+        self.phase = {
+            v: 'grounding' for v in vehicles
+        }  # grounding -> grounded -> takeoff -> airborne -> landing
         self.target_height = {v: 0.0 for v in vehicles}
         self.pitch_deg = {v: 0.0 for v in vehicles}
         self.images: dict[str, tuple[bytes, dict]] = {}
@@ -312,7 +366,7 @@ class AirSimWorld:
         self.tick_times: list[float] = []
         self.events: list[dict] = []
         self.error: str | None = None
-        self.blind_until = -1.0                             # state-only observations (no images) until this time
+        self.blind_until = -1.0  # state-only observations (no images) until this time
         self._touched: dict[str, bool] = {}
         # 'env': frames from the benchmark observation (the search evaluator scores those);
         # 'direct': synchronised colour + depth from one AirSim request (encirclement: no stalled observations)
@@ -321,7 +375,7 @@ class AirSimWorld:
         self._descent: dict[str, list] = {}
         # the search map uses the stock AirSim quadrotor (~1 m span); the encirclement map scales it to 0.4 m
         self.body_radius = body_radius_m
-        self.recorder = None                                # airsim_record.Recorder for review videos
+        self.recorder = None  # airsim_record.Recorder for review videos
 
     # ---------------------------------------------------------------- frames
     def to_harness(self, ned) -> tuple[float, float, float]:
@@ -338,8 +392,9 @@ class AirSimWorld:
     async def run(self) -> None:
         try:
             await self._run()
-        except Exception as exc:                            # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             import traceback
+
             self.error = traceback.format_exc()
             self.log({'what': 'world_loop_error', 'error': repr(exc)})
             raise
@@ -360,15 +415,16 @@ class AirSimWorld:
             if self.recorder is not None:
                 try:
                     self.recorder.tick(self)
-                except Exception as exc:                    # noqa: BLE001  (review aid only: never stop the flight)
+                except Exception as exc:  # noqa: BLE001  (review aid only: never stop the flight)
                     self.log({'what': 'recorder_error', 'error': repr(exc)})
                     self.recorder = None
             actions = {v: self._control(v) for v in self.vehicles}
             await asyncio.to_thread(self.env.act, {v: a for v, a in actions.items() if a})
             for_agent = self.image_request.is_set()
             # frames the recorder asks for are not handed to the agent (it gets only frames taken after its request)
-            with_images = (for_agent or (self.recorder is not None and self.recorder.due())) \
-                and time.time() >= self.blind_until
+            with_images = (
+                for_agent or (self.recorder is not None and self.recorder.due())
+            ) and time.time() >= self.blind_until
             if with_images and for_agent:
                 self.image_request.clear()
             self.obs = await asyncio.to_thread(self.env.observe, 30, include_images=with_images)
@@ -379,7 +435,7 @@ class AirSimWorld:
         self.image_ready.set()
 
     def _store_images(self, v) -> None:
-        img = (self.obs.vehicles[v].get('images') or {})
+        img = self.obs.vehicles[v].get('images') or {}
         if not img or self.floor_ned is None:
             return
         raw = next(iter(img.values()))
@@ -388,8 +444,12 @@ class AirSimWorld:
         buf = io.BytesIO()
         pil.save(buf, 'JPEG', quality=90)
         now = time.time()
-        pose = {'position': list(self.to_harness(st['position'])), 'heading': self.heading(st['orientation_xyzw']),
-                'epoch': 0, 'frame': 'world'}
+        pose = {
+            'position': list(self.to_harness(st['position'])),
+            'heading': self.heading(st['orientation_xyzw']),
+            'epoch': 0,
+            'frame': 'world',
+        }
         meta = {'stamp_s': now, 'stamp': now, 'capture_pose': pose, 'sim_time_s': self.obs.time_s}
         if 'depth_m' in raw:
             depth = _aligned_depth_mm(raw['depth_m'])
@@ -419,26 +479,40 @@ class AirSimWorld:
                 'depth_full': frame['depth_m'],
             }
         import airsim
+
         with self.client_lock:
-            scene, depth = self._client.simGetImages([airsim.ImageRequest('FrontCamera', airsim.ImageType.Scene, False, True),
-                                                      airsim.ImageRequest('FrontCamera', airsim.ImageType.DepthPerspective,
-                                                                          True, False)], vehicle_name=v)
+            scene, depth = self._client.simGetImages(
+                [
+                    airsim.ImageRequest('FrontCamera', airsim.ImageType.Scene, False, True),
+                    airsim.ImageRequest('FrontCamera', airsim.ImageType.DepthPerspective, True, False),
+                ],
+                vehicle_name=v,
+            )
         now = time.time()
         pil = Image.open(io.BytesIO(bytes(scene.image_data_uint8))).convert('RGB')
         buf = io.BytesIO()
         pil.save(buf, 'JPEG', quality=90)
         d = np.asarray(depth.image_data_float, np.float32).reshape(depth.height, depth.width)
-        return buf.getvalue(), {'stamp_s': now, 'stamp': now, 'capture_pose': pose, 'sim_time_s': self.obs.time_s,
-                                'aligned_depth_mm': _aligned_depth_mm(d, grid), 'depth_full': d}
+        return buf.getvalue(), {
+            'stamp_s': now,
+            'stamp': now,
+            'capture_pose': pose,
+            'sim_time_s': self.obs.time_s,
+            'aligned_depth_mm': _aligned_depth_mm(d, grid),
+            'depth_full': d,
+        }
 
     def _aligned_depth(self, v, grid=(160, 90)) -> list | None:
         """Depth from the same camera (the OWL gimbal camera's aligned range), as a coarse grid in millimetres."""
         import airsim
+
         try:
             with self.client_lock:
-                response = self._client.simGetImages([airsim.ImageRequest('FrontCamera', airsim.ImageType.DepthPerspective,
-                                                                          True, False)], vehicle_name=v)[0]
-        except Exception:                                    # noqa: BLE001
+                response = self._client.simGetImages(
+                    [airsim.ImageRequest('FrontCamera', airsim.ImageType.DepthPerspective, True, False)],
+                    vehicle_name=v,
+                )[0]
+        except Exception:  # noqa: BLE001
             return None
         if not response.width:
             return None
@@ -451,7 +525,7 @@ class AirSimWorld:
             try:
                 with self.client_lock:
                     data = self._client.getLidarData(lidar_name='Lidar', vehicle_name=v)
-            except Exception as exc:                        # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 self.log({'what': 'lidar_error', 'v': v, 'error': repr(exc)})
                 continue
             pts = np.asarray(data.point_cloud, np.float32).reshape(-1, 3)
@@ -470,7 +544,7 @@ class AirSimWorld:
             sensor_ned = local + self._local_offset[v] + R @ np.array([0.0, 0.0, -0.12])
             world_ned = pts @ R.T + sensor_ned
             if self.floor_ned is None:
-                continue                                    # set by touch-down in the grounding phase
+                continue  # set by touch-down in the grounding phase
             if self.map is None:
                 self.map = VoxelMap(self.to_harness(sensor_ned)[:2])
                 self.planner = GridPlanner(self.map, radius=self.body_radius + 0.25)
@@ -482,13 +556,20 @@ class AirSimWorld:
         """Velocity command in the harness frame -> benchmark action (world NED), within the vehicle's limits."""
         profile = self.profiles.get(v, {})
         limit = 0.98 * profile.get('max_speed_mps', 1e9)
-        norm = math.sqrt(vx*vx + vy*vy + vz*vz)
+        norm = math.sqrt(vx * vx + vy * vy + vz * vz)
         if norm > limit:
             vx, vy, vz = (c * limit / norm for c in (vx, vy, vz))
         yaw_limit = math.radians(0.98 * profile.get('max_yaw_rate_deg_s', 45))
         yaw_rate = max(-yaw_limit, min(yaw_limit, yaw_rate))
-        return {'type': 'MoveByVelocity', 'params': {'velocity': [float(vx), float(-vy), float(-vz)], 'frame': 'world_ned',
-                                                    'duration_s': 0.6, 'yaw_rate_deg_s': float(-math.degrees(yaw_rate))}}
+        return {
+            'type': 'MoveByVelocity',
+            'params': {
+                'velocity': [float(vx), float(-vy), float(-vz)],
+                'frame': 'world_ned',
+                'duration_s': 0.6,
+                'yaw_rate_deg_s': float(-math.degrees(yaw_rate)),
+            },
+        }
 
     def _control(self, v) -> dict | None:
         st = self.state_of(v)
@@ -498,22 +579,37 @@ class AirSimWorld:
             hist = self._descent.setdefault(v, [])
             hist.append((time.time(), st['position'][2], vz_ned))
             recent = [h for h in hist if time.time() - h[0] < 0.8]
-            if len(hist) > 8 and len(recent) >= 3 and max(h[1] for h in recent) - min(h[1] for h in recent) < 0.015 \
-                    and all(abs(h[2]) < 0.05 for h in recent):
+            if (
+                len(hist) > 8
+                and len(recent) >= 3
+                and max(h[1] for h in recent) - min(h[1] for h in recent) < 0.015
+                and all(abs(h[2]) < 0.05 for h in recent)
+            ):
                 self._touched[v] = True
                 floor = st['position'][2] + 0.08
                 self.floor_ned = floor if self.floor_ned is None else max(self.floor_ned, floor)
                 self.log({'what': 'floor_by_touchdown', 'v': v, 'floor_ned': round(self.floor_ned, 3)})
             else:
-                return {'type': 'MoveByVelocity', 'params': {'velocity': [0.0, 0.0, min(0.5, 0.98 * self.profiles.get(v, {}).get(
-                    'max_speed_mps', 1e9))], 'frame': 'world_ned', 'duration_s': 0.6, 'yaw_rate_deg_s': 0.0}}
+                return {
+                    'type': 'MoveByVelocity',
+                    'params': {
+                        'velocity': [
+                            0.0,
+                            0.0,
+                            min(0.5, 0.98 * self.profiles.get(v, {}).get('max_speed_mps', 1e9)),
+                        ],
+                        'frame': 'world_ned',
+                        'duration_s': 0.6,
+                        'yaw_rate_deg_s': 0.0,
+                    },
+                }
         p = self.to_harness(st['position'])
         vel = st.get('velocity') or [0, 0, 0]
         speed = math.hypot(vel[0], vel[1])
         heading = self.heading(st['orientation_xyzw'])
         phase = self.phase[v]
         if phase == 'grounding':
-            if self.ground_height is not None:              # ground robot: fixed body height, never "airborne"
+            if self.ground_height is not None:  # ground robot: fixed body height, never "airborne"
                 self.phase[v], self.target_height[v] = 'ground_robot', self.ground_height
             else:
                 self.phase[v] = 'grounded'
@@ -556,14 +652,31 @@ class AirSimWorld:
         if nav.path is None or not self._path_clear(p, nav.path, blocked):
             if nav.path is not None:
                 nav.replans += 1
-                nav.brake_until = time.time() + 0.7         # stop first: the new route may bend sharply
-                self.events.append({'what': 'replan', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p], 't': time.time()})
+                nav.brake_until = time.time() + 0.7  # stop first: the new route may bend sharply
+                self.events.append(
+                    {
+                        'what': 'replan',
+                        'v': v,
+                        'goal': nav.id,
+                        'pos': [round(c, 2) for c in p],
+                        't': time.time(),
+                    }
+                )
             nav.path = self.planner.plan(p, nav.goal, blocked, goal_ok=~self._thin(p))
             if nav.path is not None:
-                self.events.append({'what': 'path', 'v': v, 'goal': nav.id, 'path': [[round(c, 2) for c in q] for q in nav.path]})
+                self.events.append(
+                    {
+                        'what': 'path',
+                        'v': v,
+                        'goal': nav.id,
+                        'path': [[round(c, 2) for c in q] for q in nav.path],
+                    }
+                )
             if nav.path is None:
                 nav.state, nav.error = 'failed', 'no collision-free path in the live map'
-                self.events.append({'what': 'no_path', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p]})
+                self.events.append(
+                    {'what': 'no_path', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p]}
+                )
                 return self._velocity(v, 0, 0, vz, 0)
         nav.state = 'executing'
         if time.time() < nav.brake_until and speed > 0.15:
@@ -572,14 +685,26 @@ class AirSimWorld:
         nav.progress.append((time.time(), p[:2]))
         while nav.progress and time.time() - nav.progress[0][0] > 3.0:
             nav.progress.pop(0)
-        if (len(nav.progress) > 5 and time.time() - nav.progress[0][0] > 2.5 and math.dist(p[:2], nav.goal[:2]) > 0.3
-                and math.dist(nav.progress[0][1], p[:2]) < 0.1 and nav.extra_margin < 0.3):
+        if (
+            len(nav.progress) > 5
+            and time.time() - nav.progress[0][0] > 2.5
+            and math.dist(p[:2], nav.goal[:2]) > 0.3
+            and math.dist(nav.progress[0][1], p[:2]) < 0.1
+            and nav.extra_margin < 0.3
+        ):
             nav.extra_margin += 0.15
             nav.progress.clear()
             nav.path = self.planner.plan(p, nav.goal, self._slice(z_goal, nav.extra_margin))
-            self.events.append({'what': 'stuck_replan', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p],
-                                'margin': round(self.planner.radius + nav.extra_margin, 2)})
-            if nav.path is None:                            # no wider corridor: keep the normal margin and go on
+            self.events.append(
+                {
+                    'what': 'stuck_replan',
+                    'v': v,
+                    'goal': nav.id,
+                    'pos': [round(c, 2) for c in p],
+                    'margin': round(self.planner.radius + nav.extra_margin, 2),
+                }
+            )
+            if nav.path is None:  # no wider corridor: keep the normal margin and go on
                 nav.extra_margin = 0.0
                 nav.path = self.planner.plan(p, nav.goal, self._slice(z_goal))
                 if nav.path is None:
@@ -588,8 +713,12 @@ class AirSimWorld:
         while len(nav.path) > 1 and math.dist(p[:2], nav.path[0]) < 0.25:
             nav.path.pop(0)
         dist_goal = math.dist(p[:2], nav.goal[:2])
-        if dist_goal < 0.08 and abs(yaw_err) < math.radians(8) and speed < 0.12 and abs(nav.goal[2] - p[2]) < 0.08 + (
-                1.0 if self.ground_height is not None else 0.0):
+        if (
+            dist_goal < 0.08
+            and abs(yaw_err) < math.radians(8)
+            and speed < 0.12
+            and abs(nav.goal[2] - p[2]) < 0.08 + (1.0 if self.ground_height is not None else 0.0)
+        ):
             nav.state = 'arrived'
             return self._velocity(v, 0, 0, vz, 0)
         target = self._lookahead(p, nav.path, 0.4)
@@ -600,16 +729,18 @@ class AirSimWorld:
         # The velocity loop lags (~0.5-0.7 s): plan the profile from where the vehicle will be by then (its velocity
         # component toward the goal), otherwise it arrives at speed and overshoots by ~0.4 m
         gx, gy = nav.goal[0] - p[0], nav.goal[1] - p[1]
-        toward = (vel[0] * gx - vel[1] * gy) / max(dist_goal, 1e-6)       # NED velocity -> harness y is -vel[1]
+        toward = (vel[0] * gx - vel[1] * gy) / max(dist_goal, 1e-6)  # NED velocity -> harness y is -vel[1]
         ahead_d = max(0.0, dist_goal - max(0.0, toward) * self.lag_s)
         sp = min(self.max_speed, max(math.sqrt(2 * self.decel * max(0.0, ahead_d - 0.1)), 1.0 * ahead_d))
-        near = self.planner.grid(*((0.08, 0.75) if self.ground_height is not None else (p[2] - 0.3, p[2] + 0.3)),
-                                 radius=self.body_radius + 0.45)
+        near = self.planner.grid(
+            *((0.08, 0.75) if self.ground_height is not None else (p[2] - 0.3, p[2] + 0.3)),
+            radius=self.body_radius + 0.45,
+        )
         i, j = self.planner.ij(p)
         if 0 <= i < near.shape[0] and 0 <= j < near.shape[1] and near[i, j]:
-            sp = min(sp, 0.35)                              # within ~0.45 m of a seen surface: slow
+            sp = min(sp, 0.35)  # within ~0.45 m of a seen surface: slow
         if nav.replans:
-            sp = min(sp, 0.8)                               # an obstacle appeared on this goal's route
+            sp = min(sp, 0.8)  # an obstacle appeared on this goal's route
         vx, vy = (dx / d * sp, dy / d * sp) if d > 1e-3 else (0.0, 0.0)
         # safeguard like the SDK's trajectory check: if the next second of motion (current velocity and command)
         # meets the newest map, brake and re-plan instead of flying on
@@ -645,20 +776,28 @@ class AirSimWorld:
 
     def _slice(self, z: float, extra: float = 0.0) -> np.ndarray:
         radius = self.planner.radius + extra
-        if self.ground_height is not None:                  # whole body height: detours only
+        if self.ground_height is not None:  # whole body height: detours only
             return self.planner.grid(0.08, 0.75, radius=radius)
         return self.planner.grid(z - 0.3, z + 0.3, radius=radius)
 
     def _path_clear(self, p, path, blocked) -> bool:
         """The next 2 m of the remaining path, against the newest map (with a slightly smaller margin)."""
-        thin = self.planner.grid(*(((0.08, 0.75) if self.ground_height is not None else (p[2] - 0.3, p[2] + 0.3))),
-                                 radius=self.body_radius + 0.05)
+        thin = self.planner.grid(
+            *((0.08, 0.75) if self.ground_height is not None else (p[2] - 0.3, p[2] + 0.3)),
+            radius=self.body_radius + 0.05,
+        )
         travelled, prev = 0.0, p[:2]
         for q in path:
             seg = math.dist(prev, q)
             # skip the first 0.3 m: the robot itself may stand inside the margin of a nearby obstacle
-            start = prev if travelled >= 0.3 or seg < 1e-6 else (prev[0] + (q[0]-prev[0]) * min(1, (0.3-travelled)/seg),
-                                                                prev[1] + (q[1]-prev[1]) * min(1, (0.3-travelled)/seg))
+            start = (
+                prev
+                if travelled >= 0.3 or seg < 1e-6
+                else (
+                    prev[0] + (q[0] - prev[0]) * min(1, (0.3 - travelled) / seg),
+                    prev[1] + (q[1] - prev[1]) * min(1, (0.3 - travelled) / seg),
+                )
+            )
             if math.dist(start, q) > 0.05 and not self.planner.line_free(start, q, thin):
                 return False
             travelled += math.dist(prev, q)
@@ -674,7 +813,7 @@ class AirSimWorld:
             seg = math.dist(prev, q)
             if seg >= dist:
                 t = dist / seg
-                return prev[0] + t*(q[0]-prev[0]), prev[1] + t*(q[1]-prev[1])
+                return prev[0] + t * (q[0] - prev[0]), prev[1] + t * (q[1] - prev[1])
             dist -= seg
             prev = q
         return path[-1]
@@ -699,15 +838,26 @@ class AirSimRobot:
         phase = w.phase[self.v]
         nav = w.nav[self.v]
         vel = st.get('velocity') or [0, 0, 0]
-        return {'position': list(w.to_harness(st['position'])), 'heading': w.heading(st['orientation_xyzw']),
-                'velocity': [vel[0], -vel[1], -vel[2]], 'airborne': phase in ('takeoff', 'airborne', 'landing'),
-                'armed': phase in ('takeoff', 'airborne', 'landing'), 'grounded': phase in ('grounded', 'grounding'),
-                'battery_fraction': 0.9, 'localisation_ok': True, 'mode': 'OFFBOARD', 'backend': 'ego_planner',
-                'odom_epoch': 0, 'odom_frame': 'world', 'odom_stamp_s': time.time(),
-                'planner': {'ready': w.map is not None and w.map.scans > 0},
-                'navigation': {'id': nav.id, 'state': nav.state, 'error': nav.error} if nav else {},
-                'gimbal_pitch': -math.radians(w.pitch_deg[self.v]), 'has_collided': st.get('has_collided'),
-                'sim_time_s': w.obs.time_s}
+        return {
+            'position': list(w.to_harness(st['position'])),
+            'heading': w.heading(st['orientation_xyzw']),
+            'velocity': [vel[0], -vel[1], -vel[2]],
+            'airborne': phase in ('takeoff', 'airborne', 'landing'),
+            'armed': phase in ('takeoff', 'airborne', 'landing'),
+            'grounded': phase in ('grounded', 'grounding'),
+            'battery_fraction': 0.9,
+            'localisation_ok': True,
+            'mode': 'OFFBOARD',
+            'backend': 'ego_planner',
+            'odom_epoch': 0,
+            'odom_frame': 'world',
+            'odom_stamp_s': time.time(),
+            'planner': {'ready': w.map is not None and w.map.scans > 0},
+            'navigation': {'id': nav.id, 'state': nav.state, 'error': nav.error} if nav else {},
+            'gimbal_pitch': -math.radians(w.pitch_deg[self.v]),
+            'has_collided': st.get('has_collided'),
+            'sim_time_s': w.obs.time_s,
+        }
 
     async def camera(self) -> tuple[bytes, dict]:
         w = self.world
@@ -727,9 +877,19 @@ class AirSimRobot:
         p = w.to_harness(w.state_of(self.v)['position'])
         occupied = await asyncio.to_thread(w.map.occupied_points, p, 14.0, 60000)
         free = await asyncio.to_thread(w.map.free_points, p, 8.0)
-        return {'status': 'ready', 'frame_id': 'world', 'epoch': 0, 'stamp_s': w.map.stamp, 'voxel_m': w.map.cell,
-                'occupied': occupied, 'free': free, 'free_status': 'ready', 'free_voxel_m': 0.2,
-                'free_stamp_s': w.map.stamp, 'position': list(p)}
+        return {
+            'status': 'ready',
+            'frame_id': 'world',
+            'epoch': 0,
+            'stamp_s': w.map.stamp,
+            'voxel_m': w.map.cell,
+            'occupied': occupied,
+            'free': free,
+            'free_status': 'ready',
+            'free_voxel_m': 0.2,
+            'free_stamp_s': w.map.stamp,
+            'position': list(p),
+        }
 
     async def goal(self, position, yaw: float, *, turn_only: bool = False) -> dict:
         w = self.world
@@ -737,7 +897,9 @@ class AirSimRobot:
             raise SkillError('waypoint requires established flight')
         id_ = uuid.uuid4().hex[:12]
         current = w.to_harness(w.state_of(self.v)['position'])
-        w.nav[self.v] = Navigation(id_, tuple(current) if turn_only else tuple(position), yaw, turn_only=turn_only)
+        w.nav[self.v] = Navigation(
+            id_, tuple(current) if turn_only else tuple(position), yaw, turn_only=turn_only
+        )
         return {'id': id_, 'state': 'planning'}
 
     async def replace_goal(self, position, yaw, observation, expected_goal_id: str) -> dict:
@@ -764,10 +926,12 @@ class AirSimRobot:
             w.nav[self.v] = None
             w.phase[self.v] = 'landing'
         elif op == 'set_gimbal':
-            target = -math.degrees(float(params['pitch']))      # harness: positive pitch looks down
+            target = -math.degrees(float(params['pitch']))  # harness: positive pitch looks down
             delta = target - w.pitch_deg[self.v]
             if abs(delta) > 0.5:
-                result = await asyncio.to_thread(w.env.rotate_camera, self.v, 'up' if delta > 0 else 'down', abs(delta))
+                result = await asyncio.to_thread(
+                    w.env.rotate_camera, self.v, 'up' if delta > 0 else 'down', abs(delta)
+                )
                 w.pitch_deg[self.v] = result.get('pitch_deg', target)
             job.update(status='done', result={'pitch_deg': w.pitch_deg[self.v]})
         else:
@@ -784,13 +948,17 @@ class AirSimRobot:
         if nav is not None and nav.state in ('planning', 'executing'):
             current = w.to_harness(w.state_of(self.v)['position'])
             nav.state = 'cancelled'
-            w.nav[self.v] = Navigation(nav.id + '_hold', tuple(current), w.heading(w.state_of(self.v)['orientation_xyzw']),
-                                       state='arrived')
+            w.nav[self.v] = Navigation(
+                nav.id + '_hold',
+                tuple(current),
+                w.heading(w.state_of(self.v)['orientation_xyzw']),
+                state='arrived',
+            )
 
     async def velocity(self, vx, vy, vz, yaw_rate, duration) -> None:
         heading = self.world.heading(self.world.state_of(self.v)['orientation_xyzw'])
         c, s = math.cos(heading), math.sin(heading)
-        self.world.manual[self.v] = (c*vx - s*vy, s*vx + c*vy, vz, yaw_rate, time.time() + duration)
+        self.world.manual[self.v] = (c * vx - s * vy, s * vx + c * vy, vz, yaw_rate, time.time() + duration)
 
     async def teleop(self, keys) -> None:
         raise SkillError('teleop is not simulated')

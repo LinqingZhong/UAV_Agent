@@ -30,28 +30,47 @@ class FrontierSuccessorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.memory = MissionMemory(Path(temporary.name))
         self.addCleanup(self.memory.close)
-        mission = InstructionMission.parse({'instruction': 'Follow the frontiers',
-                                            'exploration': {'strategy': 'frontier'}})
+        mission = InstructionMission.parse(
+            {'instruction': 'Follow the frontiers', 'exploration': {'strategy': 'frontier'}}
+        )
         robot = RoomRobot(mission)
-        profile = RobotProfile('SIM', frozenset({'camera', 'waypoint', 'flight', 'map3d'}),
-                               frozenset({'room_sim'}))
+        profile = RobotProfile(
+            'SIM', frozenset({'camera', 'waypoint', 'flight', 'map3d'}), frozenset({'room_sim'})
+        )
         maps = MapSkills(robot, profile.id, Path(temporary.name))
         maps.capture = Capture(profile.id)
         self.addAsyncCleanup(maps.close)
-        self.agent = InstructionAgent(RobotSkills(robot, profile, mission, maps=maps), FixtureModel(),
-                                      PlanInbox(Assignment(1, 'execute')), self.memory)
+        self.agent = InstructionAgent(
+            RobotSkills(robot, profile, mission, maps=maps),
+            FixtureModel(),
+            PlanInbox(Assignment(1, 'execute')),
+            self.memory,
+        )
         self.agent.skills.frame = MissionFrame((0, 0, 0), 0, 1)
         self.agent._continuous_map_key = ('session:1', 0.2)
-        self.local_map = {'status': 'ready', 'free_status': 'ready', 'frame_id': 'world',
-                          'epoch': 'session:1', 'free_voxel_m': 0.2}
-        self.state = {'position': [0.10, 0, 0.75], 'heading': 0, 'odom_frame': 'world',
-                      'battery_fraction': 1, 'linear_velocity': [0.3, 0, 0]}
+        self.local_map = {
+            'status': 'ready',
+            'free_status': 'ready',
+            'frame_id': 'world',
+            'epoch': 'session:1',
+            'free_voxel_m': 0.2,
+        }
+        self.state = {
+            'position': [0.10, 0, 0.75],
+            'heading': 0,
+            'odom_frame': 'world',
+            'battery_fraction': 1,
+            'linear_velocity': [0.3, 0, 0],
+        }
 
     async def successor(self, views, *, state=None):
-        with patch.object(ExplorationMap, 'candidates', return_value=views), \
-                patch.object(self.agent.skills, 'read_map', AsyncMock(return_value=self.local_map)):
+        with (
+            patch.object(ExplorationMap, 'candidates', return_value=views),
+            patch.object(self.agent.skills, 'read_map', AsyncMock(return_value=self.local_map)),
+        ):
             return await self.agent._frontier_successor(
-                Waypoint('active', (1.0, 0, 0.75)), state or self.state, 0.75, 0.0)
+                Waypoint('active', (1.0, 0, 0.75)), state or self.state, 0.75, 0.0
+            )
 
     async def test_rejects_high_score_reverse_candidate_and_uses_forward_alternative(self):
         reverse = CandidateView(Waypoint('reverse', (0.35, 0, 0.75)), 0.65, 1.0, (1, 0))
@@ -77,7 +96,9 @@ class FrontierSuccessorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_low_speed_does_not_queue_a_successor(self):
         forward = CandidateView(Waypoint('forward', (1.65, 0, 0.75)), 0.65, 1.0, (3, 0))
-        self.assertIsNone(await self.successor([forward], state={**self.state, 'linear_velocity': [0.03, 0, 0]}))
+        self.assertIsNone(
+            await self.successor([forward], state={**self.state, 'linear_velocity': [0.03, 0, 0]})
+        )
 
     def test_blocked_snapshot_is_local_and_preserves_replay_evidence(self):
         self.agent.last_state = self.state
@@ -104,32 +125,51 @@ class FrontierSuccessorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FrontierFreshEvidenceRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def retry_scenario(self, *, failures=1, fresh=True, failure_type=UnconfirmedCorridor,
-                             clear_attempts=False):
+    async def retry_scenario(
+        self, *, failures=1, fresh=True, failure_type=UnconfirmedCorridor, clear_attempts=False
+    ):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         memory = MissionMemory(Path(temporary.name))
         self.addCleanup(memory.close)
-        mission = InstructionMission.parse({'instruction': 'Map this region',
-                                            'exploration': {'strategy': 'frontier'}})
+        mission = InstructionMission.parse(
+            {'instruction': 'Map this region', 'exploration': {'strategy': 'frontier'}}
+        )
         robot = RoomRobot(mission)
-        profile = RobotProfile('SIM', frozenset({'camera', 'waypoint', 'flight', 'map3d'}),
-                               frozenset({'room_sim'}))
+        profile = RobotProfile(
+            'SIM', frozenset({'camera', 'waypoint', 'flight', 'map3d'}), frozenset({'room_sim'})
+        )
         maps = MapSkills(robot, profile.id, Path(temporary.name))
         maps.capture = Capture(profile.id)
         self.addAsyncCleanup(maps.close)
-        agent = InstructionAgent(RobotSkills(robot, profile, mission, maps=maps), FixtureModel(),
-                                 PlanInbox(Assignment(1, 'execute')), memory)
+        agent = InstructionAgent(
+            RobotSkills(robot, profile, mission, maps=maps),
+            FixtureModel(),
+            PlanInbox(Assignment(1, 'execute')),
+            memory,
+        )
         agent.skills.frame = MissionFrame((0, 0, 0), 0, 1)
         agent.skills.flight_owned = True
         agent.map_area_call = {'bounds': 0}
         agent.deadline = asyncio.get_running_loop().time() + 10
-        state = {'position': [0, 0, 0.75], 'heading': 0, 'odom_frame': 'world', 'odom_epoch': 1,
-                 'battery_fraction': 1, 'localisation_ok': True}
+        state = {
+            'position': [0, 0, 0.75],
+            'heading': 0,
+            'odom_frame': 'world',
+            'odom_epoch': 1,
+            'battery_fraction': 1,
+            'localisation_ok': True,
+        }
         # Identical free/occupied geometry on every scan: the accumulated slice cannot grow.
-        local_map = {'status': 'ready', 'free_status': 'ready', 'frame_id': 'world',
-                     'epoch': 'session:1', 'free_voxel_m': 0.2, 'occupied': [],
-                     'free': [(0.1, 0.1, 0.7)]}
+        local_map = {
+            'status': 'ready',
+            'free_status': 'ready',
+            'frame_id': 'world',
+            'epoch': 'session:1',
+            'free_voxel_m': 0.2,
+            'occupied': [],
+            'free': [(0.1, 0.1, 0.7)],
+        }
         scans = 0
         attempts = 0
         succeeded = False
@@ -158,10 +198,12 @@ class FrontierFreshEvidenceRetryTests(unittest.IsolatedAsyncioTestCase):
                 raise failure_type('incomplete LiDAR free-space coverage 0.20 m along the corridor')
             succeeded = True
 
-        with patch.object(agent.skills, 'get_state', AsyncMock(return_value=state)), \
-                patch.object(agent.skills, 'read_exploration_map', side_effect=read_map), \
-                patch.object(agent.exploration, 'candidates', side_effect=candidates), \
-                patch.object(agent, '_navigate_waypoint', side_effect=navigate):
+        with (
+            patch.object(agent.skills, 'get_state', AsyncMock(return_value=state)),
+            patch.object(agent.skills, 'read_exploration_map', side_effect=read_map),
+            patch.object(agent.exploration, 'candidates', side_effect=candidates),
+            patch.object(agent, '_navigate_waypoint', side_effect=navigate),
+        ):
             result = await agent._explore_continuously(agent.inbox.current)
         return result, attempts, attempt_stamps
 
@@ -197,29 +239,40 @@ class ContinuousSurveyBudgetTests(unittest.IsolatedAsyncioTestCase):
         memory = MissionMemory(directory / 'run')
         self.addCleanup(memory.close)
         scene = RoomScene((-0.4, -0.4, 0), (11.7, 0.4, 1.4), (), None, map_radius_m=1.25)
-        mission = InstructionMission.parse({
-            'instruction': '开始建图，然后持续探索当前区域，然后保存地图为 budget。',
-            'timeout_s': 30, 'return_time_reserve_s': 10,
-            'bounds': {'min_m': scene.lower, 'max_m': scene.upper},
-            'takeoff_height_m': 0.95, 'exploration': {'strategy': 'frontier', 'max_leg_m': 0.85},
-        })
+        mission = InstructionMission.parse(
+            {
+                'instruction': '开始建图，然后持续探索当前区域，然后保存地图为 budget。',
+                'timeout_s': 30,
+                'return_time_reserve_s': 10,
+                'bounds': {'min_m': scene.lower, 'max_m': scene.upper},
+                'takeoff_height_m': 0.95,
+                'exploration': {'strategy': 'frontier', 'max_leg_m': 0.85},
+            }
+        )
         robot = ScanRobot(mission, scene=scene)
-        profile = RobotProfile('SIM', frozenset({'camera', 'flight', 'waypoint', 'map3d'}),
-                               frozenset({'room_sim'}))
+        profile = RobotProfile(
+            'SIM', frozenset({'camera', 'flight', 'waypoint', 'map3d'}), frozenset({'room_sim'})
+        )
         maps = MapSkills(robot, profile.id, directory)
         self.addAsyncCleanup(maps.close)
         model = FixtureModel()
         model.compile_instruction = InternVL('unused').compile_instruction
         model.warm_up = AsyncMock()
-        agent = InstructionAgent(RobotSkills(robot, profile, mission, maps=maps), model,
-                                 PlanInbox(Assignment(1, 'execute')), memory)
+        agent = InstructionAgent(
+            RobotSkills(robot, profile, mission, maps=maps),
+            model,
+            PlanInbox(Assignment(1, 'execute')),
+            memory,
+        )
         await prepare(agent)
         loop = asyncio.get_running_loop()
         clock = loop.time
         # Advance only the exploration budget after one real simulated waypoint.
         # Ten seconds remain on the unchanged hard mission deadline for the return.
-        with patch.object(loop, 'time', side_effect=lambda: clock() + (20.2 if robot.routes else 0)), \
-                patch.object(loop, 'slow_callback_duration', 100):
+        with (
+            patch.object(loop, 'time', side_effect=lambda: clock() + (20.2 if robot.routes else 0)),
+            patch.object(loop, 'slow_callback_duration', 100),
+        ):
             result = await asyncio.wait_for(agent.run(initialized=True), 45)
         self.assertEqual(result['status'], 'inconclusive', result)
         explored = result['results'][1]
@@ -228,11 +281,15 @@ class ContinuousSurveyBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(math.isfinite(agent.deadline))
         self.assertEqual(robot.position, robot.home)
         self.assertEqual(result['cleanup'], 'grounded')
-        self.assertEqual(next(step for step in result['results'] if step['skill'] == 'return_home')['status'],
-                         'completed')
+        self.assertEqual(
+            next(step for step in result['results'] if step['skill'] == 'return_home')['status'], 'completed'
+        )
         self.assertEqual(SavedMap.decode((directory / 'budget.uavmap').read_bytes()).source, 'SIM')
-        steps = [event['data'] for event in memory.context('SIM', 1000)['recent']
-                 if event['event'] == 'instruction_step']
+        steps = [
+            event['data']
+            for event in memory.context('SIM', 1000)['recent']
+            if event['event'] == 'instruction_step'
+        ]
         self.assertEqual([step['skill'] for step in steps[-2:]], ['land', 'save_map'])
         self.assertTrue(steps[-1]['partial_map'])
 

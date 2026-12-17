@@ -22,15 +22,17 @@ class GimbalFeedbackTest(unittest.TestCase):
 
     def sample(self, degrees=0, stamp=None):
         half = math.radians(degrees) / 2
-        return Msg(header=Msg(stamp=Msg(to_sec=lambda: time.time() if stamp is None else stamp)),
-                   orientation=Msg(x=0., y=math.sin(half), z=0., w=math.cos(half)))
+        return Msg(
+            header=Msg(stamp=Msg(to_sec=lambda: time.time() if stamp is None else stamp)),
+            orientation=Msg(x=0.0, y=math.sin(half), z=0.0, w=math.cos(half)),
+        )
 
     def test_past_vertical_is_visible_but_not_a_usable_view(self):
         # Recorded on OWL-01 at two boots. q and -q must yield the same angle.
-        stamp = time.time() - .1
-        for y, w, expected in ((.827256512, .561824406, 111.636), (-.892374918, -.451294811, 126.346)):
+        stamp = time.time() - 0.1
+        for y, w, expected in ((0.827256512, 0.561824406, 111.636), (-0.892374918, -0.451294811, 126.346)):
             sample = self.sample(stamp=stamp)
-            stamp += .05
+            stamp += 0.05
             sample.orientation.y, sample.orientation.w = y, w
             self.control._on_gimbal_imu(sample)
             status = self.control.gimbal_status()
@@ -56,15 +58,15 @@ class GimbalFeedbackTest(unittest.TestCase):
         self.assertAlmostEqual(self.control.gimbal_pitch, math.radians(68))
 
     def test_real_command_limits_and_zero_are_still_usable(self):
-        stamp = time.time() - .2
+        stamp = time.time() - 0.2
         for degrees in (-20, 0, 72, 90):
             self.control._on_gimbal_imu(self.sample(degrees, stamp))
-            stamp += .05
+            stamp += 0.05
             self.assertAlmostEqual(self.control.gimbal_pitch, math.radians(degrees))
 
     def test_queued_precommand_sample_does_not_confirm_new_command(self):
         # This sample is fresh enough for display but was produced before SET_ANGLE.
-        queued = self.sample(stamp=time.time() - .1)
+        queued = self.sample(stamp=time.time() - 0.1)
 
         def send(_):
             if self.publisher.publish.call_count == 1:
@@ -73,7 +75,7 @@ class GimbalFeedbackTest(unittest.TestCase):
                 self.control._on_gimbal_imu(self.sample())
 
         self.publisher.publish.side_effect = send
-        result = self.control.set_gimbal(0.)
+        result = self.control.set_gimbal(0.0)
         self.assertEqual(result['attempts'], 2)
         self.assertTrue(result['feedback_confirmed'])
 
@@ -88,7 +90,7 @@ class GimbalFeedbackTest(unittest.TestCase):
         sample.header.stamp.to_sec = lambda: stamp
         self.control._on_gimbal_imu(sample)
         first = self.control._gimbal_feedback
-        time.sleep(.01)
+        time.sleep(0.01)
         self.control._on_gimbal_imu(sample)
         self.assertEqual(self.control._gimbal_feedback, first)
 
@@ -96,20 +98,20 @@ class GimbalFeedbackTest(unittest.TestCase):
         self.control._gimbal_pitch = math.radians(72)
         self.publisher.publish.side_effect = lambda _: self.control._on_gimbal_imu(self.sample(72))
         with self.assertRaisesRegex(ControlError, 'attempts=3'):
-            self.control.set_gimbal(0.)
-        self.control._on_gimbal_imu(self.sample(72, time.time() - .1))
+            self.control.set_gimbal(0.0)
+        self.control._on_gimbal_imu(self.sample(72, time.time() - 0.1))
         status = self.control.gimbal_status()
-        self.assertEqual(status['commanded_pitch'], 0.)
+        self.assertEqual(status['commanded_pitch'], 0.0)
         self.assertAlmostEqual(status['measured_pitch'], math.radians(72))
         self.assertEqual(self.publisher.publish.call_count, 3)
         self.assertEqual(status['fault'], 'target_not_reached')
         self.assertIsNone(self.control.gimbal_pitch)
         self.control._on_gimbal_imu(self.sample(0))
         self.assertIsNone(self.control.gimbal_status()['fault'])
-        self.assertEqual(self.control.gimbal_pitch, 0.)
+        self.assertEqual(self.control.gimbal_pitch, 0.0)
 
     def test_nonfinite_and_future_source_stamps_are_rejected(self):
-        for stamp in (float('nan'), float('inf'), time.time() + 10, 0.):
+        for stamp in (float('nan'), float('inf'), time.time() + 10, 0.0):
             with self.subTest(stamp=stamp):
                 self.control._on_gimbal_imu(self.sample(stamp=stamp))
                 self.assertIsNone(self.control.gimbal_pitch)
@@ -117,18 +119,18 @@ class GimbalFeedbackTest(unittest.TestCase):
     def test_regressing_source_stamp_does_not_replace_latest_angle(self):
         stamp = time.time()
         self.control._on_gimbal_imu(self.sample(72, stamp))
-        self.control._on_gimbal_imu(self.sample(0, stamp - .01))
+        self.control._on_gimbal_imu(self.sample(0, stamp - 0.01))
         self.assertAlmostEqual(self.control.gimbal_pitch, math.radians(72))
         self.assertEqual(self.control.gimbal_status()['feedback_source_stamp_s'], stamp)
 
     def test_freshness_includes_transport_age_and_time_since_receipt(self):
-        self.control._on_gimbal_imu(self.sample(72, time.time() - .4))
+        self.control._on_gimbal_imu(self.sample(72, time.time() - 0.4))
         received = self.control._gimbal_feedback[0]
-        with patch('robot_sdk.owl.native.time.monotonic', return_value=received + .2):
+        with patch('robot_sdk.owl.native.time.monotonic', return_value=received + 0.2):
             self.assertIsNone(self.control.gimbal_pitch)
             self.assertFalse(self.control.gimbal_status()['feedback_fresh'])
             self.assertEqual(self.control.gimbal_status()['fault'], 'feedback_stale')
-            self.assertGreaterEqual(self.control.gimbal_status()['feedback_age_s'], .6 - .01)
+            self.assertGreaterEqual(self.control.gimbal_status()['feedback_age_s'], 0.6 - 0.01)
 
     def test_postcommand_feedback_from_another_thread_confirms(self):
         worker = None

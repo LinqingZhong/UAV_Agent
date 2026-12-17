@@ -166,7 +166,11 @@ class ExplorationMap:
                 check['reason'] = 'outside_view_bounds'
                 continue
             end = frame.to_world(offset)
-            issue = free_space.corridor_issue(start, end, clearance_m=self.mission.clearance_m) if free_space else None
+            issue = (
+                free_space.corridor_issue(start, end, clearance_m=self.mission.clearance_m)
+                if free_space
+                else None
+            )
             if issue:
                 check['reason'] = issue
                 continue

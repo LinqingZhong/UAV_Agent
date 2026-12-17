@@ -1,4 +1,5 @@
 """Bounded XY velocity feed-forward for fixed takeoff and EGO references."""
+
 import math
 import threading
 
@@ -6,13 +7,13 @@ from ..hover_velocity import HoverVelocity, _limit
 
 
 class HoverCompensation:
-    ENTRY_M = .10
-    EXIT_M = .12
-    POSITION_DEADBAND_M = .02
-    MIN_PROJECTION_M = .01
-    POSITION_GAIN = .6  # per second
-    MAX_RETURN_MPS = .04
-    HANDOVER_GRACE_S = .25
+    ENTRY_M = 0.10
+    EXIT_M = 0.12
+    POSITION_DEADBAND_M = 0.02
+    MIN_PROJECTION_M = 0.01
+    POSITION_GAIN = 0.6  # per second
+    MAX_RETURN_MPS = 0.04
+    HANDOVER_GRACE_S = 0.25
 
     def __init__(self, enabled=False):
         if type(enabled) is not bool:
@@ -25,10 +26,10 @@ class HoverCompensation:
         self._seen_airborne = False
         self._serial = 0
         self._since = None
-        self._output = (0., 0.)
+        self._output = (0.0, 0.0)
         self._output_stamp = None
-        self._return_target = self._return_allocated = (0., 0.)
-        self._bias = (0., 0.)
+        self._return_target = self._return_allocated = (0.0, 0.0)
+        self._bias = (0.0, 0.0)
         self._limit_mps = HoverVelocity.MAX_BIAS
         self._aligned_gap = None
         self._window_bias = self._window_velocity = None
@@ -38,10 +39,10 @@ class HoverCompensation:
     def _clear(self, reason, *, forget=False):
         self._observer = HoverVelocity()
         self._since = None
-        self._output = (0., 0.)
+        self._output = (0.0, 0.0)
         self._output_stamp = None
-        self._return_target = self._return_allocated = (0., 0.)
-        self._bias = (0., 0.)
+        self._return_target = self._return_allocated = (0.0, 0.0)
+        self._bias = (0.0, 0.0)
         self._limit_mps = HoverVelocity.MAX_BIAS
         self._aligned_gap = None
         self._window_bias = self._window_velocity = None
@@ -66,8 +67,12 @@ class HoverCompensation:
                 frame, epoch = state['odom_frame'], state['odom_epoch']
                 vision = state['vision_height']
                 points = (tuple(state['position'][:2]), tuple(vision['position'][:2]))
-                if (not frame or epoch is None or (frame, epoch) != (vision['frame'], vision['epoch'])
-                        or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in points)):
+                if (
+                    not frame
+                    or epoch is None
+                    or (frame, epoch) != (vision['frame'], vision['epoch'])
+                    or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in points)
+                ):
                     return
                 self._serial += 1
                 self._reference = (reference, frame, epoch, points)
@@ -108,13 +113,12 @@ class HoverCompensation:
 
     def _return_velocity(self, anchors, positions):
         """Only correct displacement corroborated by both sources, in world XY."""
-        errors = [tuple(a - b for a, b in zip(origin, end))
-                  for origin, (_, end) in zip(anchors, positions)]
+        errors = [tuple(a - b for a, b in zip(origin, end)) for origin, (_, end) in zip(anchors, positions)]
         norms = [math.hypot(*error) for error in errors]
         if min(norms) <= self.MIN_PROJECTION_M:
-            return (0., 0.)
-        if sum(a * b for a, b in zip(*errors)) < .8 * norms[0] * norms[1]:
-            return (0., 0.)
+            return (0.0, 0.0)
+        if sum(a * b for a, b in zip(*errors)) < 0.8 * norms[0] * norms[1]:
+            return (0.0, 0.0)
         direction = tuple(a + b for a, b in zip(*errors))
         length = math.hypot(*direction)
         unit = tuple(x / length for x in direction)
@@ -123,12 +127,14 @@ class HoverCompensation:
         near = min(sum(a * u for a, u in zip(error, unit)) for error in errors)
         distance = min(length / 2 - self.POSITION_DEADBAND_M, 2 * (near - self.MIN_PROJECTION_M))
         if distance <= 0:
-            return (0., 0.)
+            return (0.0, 0.0)
         # Ease off when either position stream already shows a return.
-        closing = max(sum((b - a) * u for a, b, u in zip(start, end, unit)) / HoverVelocity.WINDOW_S
-                      for start, end in positions)
+        closing = max(
+            sum((b - a) * u for a, b, u in zip(start, end, unit)) / HoverVelocity.WINDOW_S
+            for start, end in positions
+        )
         speed = self.POSITION_GAIN * distance
-        speed = max(0., min(self.MAX_RETURN_MPS, speed) - max(0., closing))
+        speed = max(0.0, min(self.MAX_RETURN_MPS, speed) - max(0.0, closing))
         return tuple(speed * u for u in unit)
 
     @staticmethod
@@ -142,24 +148,27 @@ class HoverCompensation:
         unit = tuple(r / length for r in requested)
         along = sum(b * u for b, u in zip(bias, unit))
         # Positive intersection of |bias + distance * unit| with the ceiling.
-        spare = max(0., ceiling ** 2 - math.hypot(*bias) ** 2)
-        distance = min(length, math.sqrt(along ** 2 + spare) - along)
+        spare = max(0.0, ceiling**2 - math.hypot(*bias) ** 2)
+        distance = min(length, math.sqrt(along**2 + spare) - along)
         return tuple(distance * u for u in unit)
 
     def _exit_hold(self, now, errors):
         """Stop learning on breach. Never bind to the displaced pose."""
         self._status = 'drift_limit'
-        self._return_target = self._return_allocated = (0., 0.)
+        self._return_target = self._return_allocated = (0.0, 0.0)
         self._window_velocity = self._window_bias = self._aligned_gap = None
         # Only bridge a previously issued correction that still points back
         # to BOTH anchors. Invalid telemetry never reaches this path.
-        if (self._output_stamp is None or now + .05 < self._trip_at
-                or any(sum(e * v for e, v in zip(error, self._output)) <= 0 for error in errors)):
+        if (
+            self._output_stamp is None
+            or now + 0.05 < self._trip_at
+            or any(sum(e * v for e, v in zip(error, self._output)) <= 0 for error in errors)
+        ):
             return self._clear('drift_limit', forget=True)
         # Allow one short OFFBOARD -> LAND handover, then decay even if the
         # mode request fails. A brief re-entry must not restart the timer.
         if now > self._decay_at:
-            dt = min(.20, now - self._decay_at)
+            dt = min(0.20, now - self._decay_at)
             self._decay_at = now
             step = _limit(self._output, HoverVelocity.MAX_RATE * dt)
             self._output = tuple(v - d for v, d in zip(self._output, step))
@@ -184,17 +193,24 @@ class HoverCompensation:
                 return self._clear('reference_changed', forget=True)
             try:
                 vision = s['vision_height']
-                if (s['odom_epoch'] != epoch or s['odom_frame'] != frame
-                        or (vision['frame'], vision['epoch']) != (frame, epoch)):
+                if (
+                    s['odom_epoch'] != epoch
+                    or s['odom_frame'] != frame
+                    or (vision['frame'], vision['epoch']) != (frame, epoch)
+                ):
                     return self._clear('coordinate_changed', forget=True)
                 if s['mode'] != 'OFFBOARD' or s['armed'] is not True:
                     return self._clear('inactive', forget=self._seen_airborne)
-                if (s.get('airborne') is not True or not s['height_reference']['ready']
-                        or not math.isfinite(s['height_reference']['height_m'])
-                        or s['height_reference']['height_m'] <= .20):
+                if (
+                    s.get('airborne') is not True
+                    or not s['height_reference']['ready']
+                    or not math.isfinite(s['height_reference']['height_m'])
+                    or s['height_reference']['height_m'] <= 0.20
+                ):
                     return self._clear('waiting_for_airborne')
-                if (s.get('jump_recent') is not False
-                        or any(s.get(k) is not True for k in ('odom_fresh', 'vision_fresh', 'localisation_ok'))):
+                if s.get('jump_recent') is not False or any(
+                    s.get(k) is not True for k in ('odom_fresh', 'vision_fresh', 'localisation_ok')
+                ):
                     return self._clear('localization')
                 self._seen_airborne = True
                 errors = []
@@ -206,11 +222,14 @@ class HoverCompensation:
                 self.check_drift(radius, now)
                 # t is the last odometry receipt, not the snapshot time. A
                 # newer vision frame can arrive between odometry callbacks.
-                now_source = s['t'] + s.get('odom_age_s', 0.)
+                now_source = s['t'] + s.get('odom_age_s', 0.0)
                 ot, vt = s['odom_stamp_s'], vision['stamp_s']
-                if (not all(math.isfinite(t) for t in (now, now_source, ot, vt))
-                        or not -.03 <= now_source - ot <= .15 or not -.03 <= now_source - vt <= .22
-                        or abs(ot - vt) > .22):
+                if (
+                    not all(math.isfinite(t) for t in (now, now_source, ot, vt))
+                    or not -0.03 <= now_source - ot <= 0.15
+                    or not -0.03 <= now_source - vt <= 0.22
+                    or abs(ot - vt) > 0.22
+                ):
                     return self._clear('source_age')
                 if self._trip_at is not None:
                     self._observer.track_handover(s)
@@ -220,9 +239,13 @@ class HoverCompensation:
                     self._status = 'handover'
                     return self._output
                 self._since = now if self._since is None else self._since
-                observed = dict(s, t=now_source, linear_velocity=s['velocity'], localization_session=str(self._serial))
+                observed = dict(
+                    s, t=now_source, linear_velocity=s['velocity'], localization_session=str(self._serial)
+                )
                 takeoff_hold = reference is self._takeoff_reference
-                result = self._observer.observe(observed, now - self._since, 'hold', takeoff_hold=takeoff_hold)
+                result = self._observer.observe(
+                    observed, now - self._since, 'hold', takeoff_hold=takeoff_hold
+                )
                 self._status = result['status']
                 # b = estimated velocity minus motion from position.
                 # PX4 subtracts its estimated velocity after adding this feed-forward.
@@ -231,23 +254,30 @@ class HoverCompensation:
                 self._window_velocity = result.get('window_velocity_xy_mps')
                 self._limit_mps = result.get('limit_mps', HoverVelocity.MAX_BIAS)
                 if result['status'] != 'observed':
-                    self._output = self._return_target = self._return_allocated = (0., 0.)
+                    self._output = self._return_target = self._return_allocated = (0.0, 0.0)
                     self._output_stamp = None
                     self._aligned_gap = None
                     return self._output
                 stamp = result['stamp_s']
                 if stamp == self._output_stamp:
                     return self._output
-                dt = .05 if self._output_stamp is None else min(.20, stamp - self._output_stamp)
+                dt = 0.05 if self._output_stamp is None else min(0.20, stamp - self._output_stamp)
                 self._output_stamp = stamp
-                px, lio = (tuple(b - a for a, b in zip(origin, end))
-                           for origin, (_, end) in zip(points, result['positions']))
+                px, lio = (
+                    tuple(b - a for a, b in zip(origin, end))
+                    for origin, (_, end) in zip(points, result['positions'])
+                )
                 self._aligned_gap = tuple(b - a for a, b in zip(px, lio))
-                self._return_target = (self._return_velocity(points, result['positions'])
-                                       if takeoff_hold else (0., 0.))
-                self._return_allocated = self._allocate_return(self._bias, self._return_target, self._limit_mps)
+                self._return_target = (
+                    self._return_velocity(points, result['positions']) if takeoff_hold else (0.0, 0.0)
+                )
+                self._return_allocated = self._allocate_return(
+                    self._bias, self._return_target, self._limit_mps
+                )
                 desired = tuple(b + r for b, r in zip(self._bias, self._return_allocated))
-                delta = _limit(tuple(a - b for a, b in zip(desired, self._output)), HoverVelocity.MAX_RATE * dt)
+                delta = _limit(
+                    tuple(a - b for a, b in zip(desired, self._output)), HoverVelocity.MAX_RATE * dt
+                )
                 self._output = tuple(a + b for a, b in zip(self._output, delta))
                 return self._output
             except (KeyError, TypeError, ValueError, ArithmeticError):
@@ -256,13 +286,20 @@ class HoverCompensation:
     def status(self):
         with self._lock:
             anchored = self._reference is not None and self._reference[0] is self._takeoff_reference
-            return dict(enabled=self.enabled, status=self._status, feedforward_xy_mps=list(self._output),
-                        return_target_xy_mps=list(self._return_target),
-                        return_allocated_xy_mps=list(self._return_allocated),
-                        bias_xy_mps=list(self._bias), stage_limit_mps=self._limit_mps,
-                        window_bias_xy_mps=self._window_bias, window_velocity_xy_mps=self._window_velocity,
-                        drift_trip_m=self._trip_radius,
-                        aligned_lio_minus_px4_m=self._aligned_gap, aligned_stamp_s=self._output_stamp,
-                        max_mps=(HoverVelocity.MAX_CONFIRMED_BIAS if anchored else HoverVelocity.MAX_BIAS),
-                        max_rate_mps2=HoverVelocity.MAX_RATE,
-                        reference_active=self._reference is not None)
+            return dict(
+                enabled=self.enabled,
+                status=self._status,
+                feedforward_xy_mps=list(self._output),
+                return_target_xy_mps=list(self._return_target),
+                return_allocated_xy_mps=list(self._return_allocated),
+                bias_xy_mps=list(self._bias),
+                stage_limit_mps=self._limit_mps,
+                window_bias_xy_mps=self._window_bias,
+                window_velocity_xy_mps=self._window_velocity,
+                drift_trip_m=self._trip_radius,
+                aligned_lio_minus_px4_m=self._aligned_gap,
+                aligned_stamp_s=self._output_stamp,
+                max_mps=(HoverVelocity.MAX_CONFIRMED_BIAS if anchored else HoverVelocity.MAX_BIAS),
+                max_rate_mps2=HoverVelocity.MAX_RATE,
+                reference_active=self._reference is not None,
+            )

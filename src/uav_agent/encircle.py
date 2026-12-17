@@ -14,6 +14,7 @@ Pipeline:
   6. hold: once the formation is inside the bands, stop requesting camera frames for a few seconds and hold the slots on
      the predicted track (an image request blocks the simulator loop for ~0.4 s per robot)
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -28,21 +29,29 @@ from PIL import Image
 from .cloud_vision import CloudVision
 from .mission import label
 
-PARSE = ('Read this multi-robot task and extract the encirclement parameters. Reply with one JSON object: '
-         '{"is_encirclement": <true|false>, "robots": <number of robots>, "target": <short description of the target>, '
-         '"marker": <description of any visual marker on the target, or null>, "radius_m": [<min>, <max>], '
-         '"min_angle_deg": <minimum angle between the robots seen from the target>, "height_m": [<min>, <max>], '
-         '"hold_s": <seconds the formation must be held>, "deadline_s": <time limit or null>}. Task: ')
+PARSE = (
+    'Read this multi-robot task and extract the encirclement parameters. Reply with one JSON object: '
+    '{"is_encirclement": <true|false>, "robots": <number of robots>, "target": <short description of the target>, '
+    '"marker": <description of any visual marker on the target, or null>, "radius_m": [<min>, <max>], '
+    '"min_angle_deg": <minimum angle between the robots seen from the target>, "height_m": [<min>, <max>], '
+    '"hold_s": <seconds the formation must be held>, "deadline_s": <time limit or null>}. Task: '
+)
 
 
 async def parse_task(cloud: CloudVision, task: str) -> dict:
     raw = await cloud.complete(PARSE + json.dumps(task, ensure_ascii=False), tokens=250)
     radius = raw.get('radius_m') or [1.5, 2.5]
     height = raw.get('height_m') or [1.2, 1.8]
-    return {'is_encirclement': bool(raw.get('is_encirclement')), 'target': label(str(raw.get('target') or 'target'), 'target'),
-            'marker': raw.get('marker'), 'radius_m': [float(radius[0]), float(radius[1])],
-            'min_angle_deg': float(raw.get('min_angle_deg') or 140), 'height_m': [float(height[0]), float(height[1])],
-            'hold_s': float(raw.get('hold_s') or 3), 'deadline_s': raw.get('deadline_s')}
+    return {
+        'is_encirclement': bool(raw.get('is_encirclement')),
+        'target': label(str(raw.get('target') or 'target'), 'target'),
+        'marker': raw.get('marker'),
+        'radius_m': [float(radius[0]), float(radius[1])],
+        'min_angle_deg': float(raw.get('min_angle_deg') or 140),
+        'height_m': [float(height[0]), float(height[1])],
+        'hold_s': float(raw.get('hold_s') or 3),
+        'deadline_s': raw.get('deadline_s'),
+    }
 
 
 class MarkerTracker:
@@ -50,10 +59,13 @@ class MarkerTracker:
 
     def __init__(self, fov_deg: float = 85.0):
         import cv2
+
         self.cv2 = cv2
         self.fov = math.radians(fov_deg)
-        self.detectors = [cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, name)))
-                          for name in ('DICT_4X4_50', 'DICT_5X5_50', 'DICT_6X6_50', 'DICT_APRILTAG_36h11')]
+        self.detectors = [
+            cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, name)))
+            for name in ('DICT_4X4_50', 'DICT_5X5_50', 'DICT_6X6_50', 'DICT_APRILTAG_36h11')
+        ]
         self.history: list[tuple[float, float, float]] = []
         self.seen: dict[str, float] = {}
         self.marker_id = None
@@ -74,7 +86,7 @@ class MarkerTracker:
                 if best is None or side > best[2]:
                     best = (q, int(ident), side)
             if best is not None:
-                self.detectors = [det]                       # keep the dictionary that fired
+                self.detectors = [det]  # keep the dictionary that fired
                 break
         return (best[0], best[1]) if best else None
 
@@ -87,7 +99,7 @@ class MarkerTracker:
         h, w = Image.open(io.BytesIO(jpeg)).size[::-1]
         u, vv = quad.mean(axis=0)
         full = meta.get('depth_full')
-        if full is not None:                                 # synchronised full-resolution depth: inside the marker
+        if full is not None:  # synchronised full-resolution depth: inside the marker
             fh, fw = full.shape
             mask = np.zeros((fh, fw), np.uint8)
             self.cv2.fillPoly(mask, [np.int32(np.round(quad * np.array([fw / w, fh / h])))], 1)
@@ -103,14 +115,14 @@ class MarkerTracker:
             grid = np.asarray(depth, float)
             gy, gx = grid.shape
             i, j = min(gy - 1, int(vv / h * gy)), min(gx - 1, int(u / w * gx))
-            patch = grid[max(0, i - 1):i + 2, max(0, j - 1):j + 2]
+            patch = grid[max(0, i - 1) : i + 2, max(0, j - 1) : j + 2]
             patch = patch[patch > 0]
             if not len(patch):
                 return None
-            rng = float(np.min(patch)) / 1000                # the marker is the nearest surface around its centre
+            rng = float(np.min(patch)) / 1000  # the marker is the nearest surface around its centre
         f = (w / 2) / math.tan(self.fov / 2)
-        az = math.atan((w / 2 - u) / f)                      # left positive
-        el = -pitch_rad - math.atan((vv - h / 2) / f)        # harness pitch is positive downward
+        az = math.atan((w / 2 - u) / f)  # left positive
+        el = -pitch_rad - math.atan((vv - h / 2) / f)  # harness pitch is positive downward
         pose = meta['capture_pose']
         horizontal = rng * math.cos(el)
         heading = pose['heading'] + az
@@ -119,7 +131,7 @@ class MarkerTracker:
         now = time.time()
         current = self.estimate() if self.history and now - self.history[-1][0] < 2.0 else None
         if current is not None and math.dist(current[0], (x, y)) > 1.5:
-            self.rejected += 1                               # depth through the marker edge hit the background
+            self.rejected += 1  # depth through the marker edge hit the background
             return None
         self.history = [p for p in self.history if now - p[0] < 3.0] + [(now, x, y)]
         self.seen[v] = now
@@ -153,7 +165,7 @@ class EncircleTeam:
     async def run(self, deadline_s: float) -> dict:
         t_end = time.time() + deadline_s
         height = sum(self.p['height_m']) / 2
-        for robot in self.robots.values():                  # both take off together
+        for robot in self.robots.values():  # both take off together
             await robot.command('takeoff', height_m=height)
         while any(self.world.phase[v] != 'airborne' for v in self.names) and time.time() < t_end:
             await asyncio.sleep(0.1)
@@ -172,12 +184,14 @@ class EncircleTeam:
             est = self.tracker.estimate(0.6)
             if est is None or time.time() - self.tracker.history[-1][0] > 6:
                 phase = 'search'
-                for v in self.names:                         # turn in place in 60-degree steps
+                for v in self.names:  # turn in place in 60-degree steps
                     st = await self.robots[v].state()
                     nav = st['navigation']
                     if not nav or nav.get('state') in ('arrived', 'failed', 'cancelled'):
                         turn[v] += 1
-                        await self.robots[v].goal(st['position'], st['heading'] + math.radians(60), turn_only=True)
+                        await self.robots[v].goal(
+                            st['position'], st['heading'] + math.radians(60), turn_only=True
+                        )
                 await asyncio.sleep(0.2)
                 continue
             if phase == 'search':
@@ -187,17 +201,27 @@ class EncircleTeam:
             if time.time() - getattr(self, '_t_log', 0) > 2.0:
                 self._t_log = time.time()
                 ps = [self.world.to_harness(self.world.state_of(v)['position']) for v in self.names]
-                self.log({'what': 'tick', 'target': [round(c, 2) for c in est[0]], 'vel': [round(c, 2) for c in est[1]],
-                          'drones': [[round(c, 2) for c in p] for p in ps], 'axis': [round(c, 2) for c in self.axis],
-                          'radii': [round(math.dist(p[:2], est[0]), 2) for p in ps], 'rejected': self.tracker.rejected,
-                          'seen_age': {v: round(time.time() - self.tracker.seen.get(v, -99), 1) for v in self.names}})
+                self.log(
+                    {
+                        'what': 'tick',
+                        'target': [round(c, 2) for c in est[0]],
+                        'vel': [round(c, 2) for c in est[1]],
+                        'drones': [[round(c, 2) for c in p] for p in ps],
+                        'axis': [round(c, 2) for c in self.axis],
+                        'radii': [round(math.dist(p[:2], est[0]), 2) for p in ps],
+                        'rejected': self.tracker.rejected,
+                        'seen_age': {
+                            v: round(time.time() - self.tracker.seen.get(v, -99), 1) for v in self.names
+                        },
+                    }
+                )
             await asyncio.sleep(0.05)
         return {'phase': phase, 'track_points': len(self.tracker.history)}
 
     async def _frame(self, v):
         try:
             return await self.robots[v].camera()
-        except Exception:                                   # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return None
 
     def _slots(self, centre, r):
@@ -209,7 +233,10 @@ class EncircleTeam:
         blocked = self.world._slice(sum(self.p['height_m']) / 2)
         for da in [0.0] + [k * s for k in (0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.57) for s in (1, -1)]:
             n = (math.cos(a0 + da), math.sin(a0 + da))
-            slots = [(centre[0] + r * n[0], centre[1] + r * n[1]), (centre[0] - r * n[0], centre[1] - r * n[1])]
+            slots = [
+                (centre[0] + r * n[0], centre[1] + r * n[1]),
+                (centre[0] - r * n[0], centre[1] - r * n[1]),
+            ]
             if all(self._free(blocked, q) for q in slots):
                 self.axis = n
                 return slots
@@ -244,13 +271,23 @@ class EncircleTeam:
         lo, hi = self.p['radius_m']
         hlo, hhi = self.p['height_m']
         fresh = all(time.time() - self.tracker.seen.get(v, -9) < 1.5 for v in self.names)
-        ok = (all(lo + 0.2 <= x <= hi - 0.2 for x in radii) and angle >= self.p['min_angle_deg'] + 15
-              and all(hlo + 0.1 <= p[2] <= hhi - 0.1 for p in ps) and fresh)
+        ok = (
+            all(lo + 0.2 <= x <= hi - 0.2 for x in radii)
+            and angle >= self.p['min_angle_deg'] + 15
+            and all(hlo + 0.1 <= p[2] <= hhi - 0.1 for p in ps)
+            and fresh
+        )
         if ok and time.time() - self.hold_until > 2.0:
             self.world.blind_until = time.time() + self.p['hold_s'] + 1.5
             self.hold_until = self.world.blind_until
-            self.log({'what': 'formation_hold', 'radii': [round(x, 2) for x in radii], 'angle': round(angle),
-                      'heights': [round(p[2], 2) for p in ps]})
+            self.log(
+                {
+                    'what': 'formation_hold',
+                    'radii': [round(x, 2) for x in radii],
+                    'angle': round(angle),
+                    'heights': [round(p[2], 2) for p in ps],
+                }
+            )
 
     async def _hold_step(self, height) -> None:
         est = self.tracker.estimate(0.6)

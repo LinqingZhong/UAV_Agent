@@ -4,6 +4,7 @@ path, and the LiDAR occupancy slice at flight height, written next to the agent'
 The recorder takes its own camera frames from the benchmark observation (it never touches the frames the agent asked
 for), every `period_s`; render them with `python -m uav_agent.airsim_video ROUND_MEMORY_DIR`.
 """
+
 from __future__ import annotations
 
 import io
@@ -36,19 +37,27 @@ class Recorder:
         if world.floor_ned is None or now - self.last_line < 0.2:
             return
         st = world.state_of(v)
-        rec = {'t': round(now, 3), 'sim_s': round(world.obs.time_s, 2),
-               'pose': [round(c, 3) for c in world.to_harness(st['position'])],
-               'heading': round(world.heading(st['orientation_xyzw']), 4), 'pitch_deg': round(world.pitch_deg[v], 1),
-               'phase': world.phase[v], 'velocity': [round(c, 2) for c in (st.get('velocity') or [0, 0, 0])]}
-        new = world.events[self.seen_events:]
+        rec = {
+            't': round(now, 3),
+            'sim_s': round(world.obs.time_s, 2),
+            'pose': [round(c, 3) for c in world.to_harness(st['position'])],
+            'heading': round(world.heading(st['orientation_xyzw']), 4),
+            'pitch_deg': round(world.pitch_deg[v], 1),
+            'phase': world.phase[v],
+            'velocity': [round(c, 2) for c in (st.get('velocity') or [0, 0, 0])],
+        }
+        new = world.events[self.seen_events :]
         self.seen_events = len(world.events)
         flight = [e['what'] for e in new if e['what'] in ('replan', 'brake', 'stuck_replan', 'no_path')]
         if flight:
             rec['flight_events'] = flight
         nav = world.nav.get(v)
         if nav is not None:
-            rec.update(goal=[round(c, 2) for c in nav.goal], nav_state=nav.state,
-                       path=[[round(c, 2) for c in q[:2]] for q in (nav.path or [])])
+            rec.update(
+                goal=[round(c, 2) for c in nav.goal],
+                nav_state=nav.state,
+                path=[[round(c, 2) for c in q[:2]] for q in (nav.path or [])],
+            )
         images = world.obs.vehicles[v].get('images') or {}
         if images:
             raw = next(iter(images.values()))
@@ -62,13 +71,20 @@ class Recorder:
         if world.map is not None and now - self.last_map >= self.map_period:
             occupied, seen = world.map.blocked_2d(*self.band)
             name = f'{int(now * 1000)}.npz'
-            np.savez_compressed(self.dir / 'maps' / name, occupied=np.packbits(occupied), seen=np.packbits(seen),
-                                shape=np.array(occupied.shape))
+            np.savez_compressed(
+                self.dir / 'maps' / name,
+                occupied=np.packbits(occupied),
+                seen=np.packbits(seen),
+                shape=np.array(occupied.shape),
+            )
             rec['map'] = name
             self.last_map = now
             if not self.meta_written:
-                (self.dir / 'map_meta.json').write_text(json.dumps({'origin': world.map.origin.tolist(),
-                                                                    'cell': world.map.cell, 'band_m': self.band}))
+                (self.dir / 'map_meta.json').write_text(
+                    json.dumps(
+                        {'origin': world.map.origin.tolist(), 'cell': world.map.cell, 'band_m': self.band}
+                    )
+                )
                 self.meta_written = True
         self.log.write(json.dumps(rec) + '\n')
         self.log.flush()

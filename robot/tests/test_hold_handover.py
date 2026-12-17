@@ -1,4 +1,5 @@
 """No ROS, publishers or hardware. Exercise actual goal checks and PositionTarget construction."""
+
 import math
 import sys
 import threading
@@ -24,24 +25,43 @@ class Message:
         self.acceleration_or_force = SimpleNamespace()
 
 
-def transition(case='hold', frames=4, drift=(.064796, .020606), ground=-.0944601583, bias=-.038):
+def transition(case='hold', frames=4, drift=(0.064796, 0.020606), ground=-0.0944601583, bias=-0.038):
     robot = OwlRobot(backend='ego_planner', flight_height_reference='vision')
     c = robot.ctrl
-    clock = SimpleNamespace(t=1., armed=None, mode='POSCTL', epoch=0, x=0., y=0., bias=0.)
+    clock = SimpleNamespace(t=1.0, armed=None, mode='POSCTL', epoch=0, x=0.0, y=0.0, bias=0.0)
     flags = dict(localisation_ok=True, odom_fresh=True, jump_recent=False, vision_epoch=1, frame='world')
     sent, modes, refused = [], [], []
 
     def state():
         armed = clock.armed is not None
-        height = min(.75, .30 * (clock.t - clock.armed)) if armed else 0.
-        return dict(position=(clock.x, clock.y, max(.09, height)), velocity=(0., 0., clock.bias),
-                    mode=clock.mode, armed=armed, grounded=not armed, airborne=height > .3,
-                    heading=0., yaw=0., t=clock.t, in_air=height > .3, odom_stamp_s=clock.t,
-                    odom_epoch=clock.epoch, odom_frame=flags['frame'], odom_fresh=flags['odom_fresh'],
-                    localisation_ok=flags['localisation_ok'], jump_recent=flags['jump_recent'],
-                    vision_fresh=True, vision_height=dict(
-                        stamp_s=clock.t, frame='world', epoch=flags['vision_epoch'],
-                        stable_z=ground, z=ground + height, vz_mps=0.))
+        height = min(0.75, 0.30 * (clock.t - clock.armed)) if armed else 0.0
+        return dict(
+            position=(clock.x, clock.y, max(0.09, height)),
+            velocity=(0.0, 0.0, clock.bias),
+            mode=clock.mode,
+            armed=armed,
+            grounded=not armed,
+            airborne=height > 0.3,
+            heading=0.0,
+            yaw=0.0,
+            t=clock.t,
+            in_air=height > 0.3,
+            odom_stamp_s=clock.t,
+            odom_epoch=clock.epoch,
+            odom_frame=flags['frame'],
+            odom_fresh=flags['odom_fresh'],
+            localisation_ok=flags['localisation_ok'],
+            jump_recent=flags['jump_recent'],
+            vision_fresh=True,
+            vision_height=dict(
+                stamp_s=clock.t,
+                frame='world',
+                epoch=flags['vision_epoch'],
+                stable_z=ground,
+                z=ground + height,
+                vz_mps=0.0,
+            ),
+        )
 
     def publish(msg):
         assert msg.type_mask == 2048 and msg.coordinate_frame == 1
@@ -49,7 +69,7 @@ def transition(case='hold', frames=4, drift=(.064796, .020606), ground=-.0944601
         sent.append([p.y, -p.x, p.z, v.y, -v.x, v.z])
 
     def tick():
-        clock.t += .05
+        clock.t += 0.05
         c._tick()
 
     def set_mode(name, **kwargs):
@@ -122,7 +142,7 @@ def transition(case='hold', frames=4, drift=(.064796, .020606), ground=-.0944601
 
     c.goto = checked_goto
     with patch.object(native, 'time', SimpleNamespace(monotonic=lambda: clock.t, sleep=sleep)):
-        c.takeoff(.75, timeout_s=16.)
+        c.takeoff(0.75, timeout_s=16.0)
         clock.x, clock.y = drift
         clock.bias = bias
         for _ in range(150):
@@ -132,7 +152,7 @@ def transition(case='hold', frames=4, drift=(.064796, .020606), ground=-.0944601
         if case == 'changed':
             clock.epoch += 1
         if case == 'moving':
-            c._vel = dict(vx=.1, vy=0., vz=0., yaw_rate=0., deadline=None)
+            c._vel = dict(vx=0.1, vy=0.0, vz=0.0, yaw_rate=0.0, deadline=None)
         op = OperatorControl(SimpleNamespace(robot=robot, motion_lock=threading.Lock()))
         op.intent = 'stop' if case == 'stop' else 'land'
         op._interrupt()
@@ -146,7 +166,7 @@ def transition(case='hold', frames=4, drift=(.064796, .020606), ground=-.0944601
             assert op.phase == 'grounded', op.error
             assert modes == ['OFFBOARD'] + ['AUTO.LAND'] * (2 if case == 'retry' else 1)
             expected = 'height reference' if case == 'gap_epoch' else 'supported goal height'
-            assert len(refused) == len(modes)-1 and expected in refused[0]
+            assert len(refused) == len(modes) - 1 and expected in refused[0]
     return dict(modes=modes, output=sent[149:], rejected=refused, phase=op.phase)
 
 
@@ -155,29 +175,29 @@ class HoldHandoverTest(unittest.TestCase):
         for case in ('gap_epoch', 'gap_loss', 'gap_stale'):
             with self.subTest(case=case):
                 rows = transition(case)['output']
-                expected = [.064796, .020606, .75] if case == 'gap_epoch' else rows[0][:3]
+                expected = [0.064796, 0.020606, 0.75] if case == 'gap_epoch' else rows[0][:3]
                 for row in rows[1:]:
                     self.assertEqual(row[:3], expected)
-                    self.assertEqual(row[5], 0.)
+                    self.assertEqual(row[5], 0.0)
 
     def test_failed_mode_ack_retries_without_recapturing(self):
         pending = transition('retry')['output']
         for row in pending[1:-1]:
             self.assertEqual(row[:3], pending[0][:3])
-            self.assertLess(row[5], -.035)
+            self.assertLess(row[5], -0.035)
 
     def test_timing_and_feed_forward(self):
         for frames in (0, 1, 4, 7, 15):
             with self.subTest(frames=frames):
                 rows = transition(frames=frames)['output']
                 self.assertEqual(len(rows), frames + 2)
-                self.assertLess(rows[0][5], -.035)
+                self.assertLess(rows[0][5], -0.035)
                 for row in rows[:-1]:
-                    self.assertEqual(row[:2], [0., 0.])
+                    self.assertEqual(row[:2], [0.0, 0.0])
                     self.assertEqual(row[2], rows[0][2])
-                    self.assertLess(abs(row[2] - .75), .001)
-                    self.assertLess(abs(row[5] - rows[0][5]), .001)
-                self.assertEqual(rows[-1][5], 0.)
+                    self.assertLess(abs(row[2] - 0.75), 0.001)
+                    self.assertLess(abs(row[5] - rows[0][5]), 0.001)
+                self.assertEqual(rows[-1][5], 0.0)
 
     def test_loss_during_pending_never_uses_vision_as_controller_z(self):
         for case in ('epoch', 'vision', 'loss', 'stale', 'yaw', 'frame', 'jump'):
@@ -185,22 +205,22 @@ class HoldHandoverTest(unittest.TestCase):
                 rows = transition(case)['output']
                 reset = case in ('epoch', 'frame', 'jump')
                 for row in rows[1:]:
-                    self.assertEqual(row[2], .75 if reset else rows[0][2])
-                    self.assertEqual(row[5], 0.)
+                    self.assertEqual(row[2], 0.75 if reset else rows[0][2])
+                    self.assertEqual(row[5], 0.0)
                     self.assertTrue(all(math.isfinite(v) for v in row))
                 if reset:
-                    self.assertEqual(rows[1][:2], [.064796, .020606])
+                    self.assertEqual(rows[1][:2], [0.064796, 0.020606])
 
     def test_explicit_stop_or_new_reference_does_not_reuse_takeoff_xy(self):
         for case in ('explicit', 'stop', 'moving', 'changed'):
             with self.subTest(case=case):
                 out = transition(case)
-                self.assertEqual(out['output'][1][:2], [.064796, .020606])
+                self.assertEqual(out['output'][1][:2], [0.064796, 0.020606])
                 if case == 'stop':
                     self.assertEqual(out['modes'], ['OFFBOARD'])
                 else:
                     for row in out['output'][1:]:
-                        self.assertEqual(row[2], .75)
+                        self.assertEqual(row[2], 0.75)
 
 
 if __name__ == '__main__':

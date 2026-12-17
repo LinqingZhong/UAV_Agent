@@ -5,6 +5,7 @@ Layout: drone camera top-left, the agent's decisions (from its event log) bottom
 the robot built in flight (top-down slice at flight height, north up) with its track, the planner's current path and
 goal, the camera field of view, cloud sightings, rejected look-alikes and the photographed subject.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,6 +27,7 @@ FOV_DEG = 85.0
 
 class Text:
     """Mixed-script text: Latin runs in DejaVu, the rest in Droid Sans Fallback."""
+
     def __init__(self):
         self.cache = {}
 
@@ -37,7 +39,7 @@ class Text:
     def runs(self, s):
         out = []
         for ch in s:
-            lat = ord(ch) < 0x2000 or 0x2190 <= ord(ch) < 0x2700     # arrows, maths, stars: DejaVu has them
+            lat = ord(ch) < 0x2000 or 0x2190 <= ord(ch) < 0x2700  # arrows, maths, stars: DejaVu has them
             if out and out[-1][0] == lat:
                 out[-1][1] += ch
             else:
@@ -71,7 +73,7 @@ def _parts(parts: dict) -> str:
     out = []
     for part, info in (parts or {}).items():
         visible = info.get('visible') in (True, 'true')
-        out.append(f"{names.get(part, part)}{info.get('value') if visible else '不可见'}")
+        out.append(f'{names.get(part, part)}{info.get("value") if visible else "不可见"}')
     return '，'.join(out)
 
 
@@ -87,9 +89,15 @@ def _located(e: dict):
 
 def caption(kind: str, e: dict) -> str | None:
     if kind == 'mission_started':
-        return f"任务（云端改写后）：{e.get('instruction', '')}"
+        return f'任务（云端改写后）：{e.get("instruction", "")}'
     if kind == 'instruction_planned':
-        names = {'takeoff': '起飞', 'map_area': '建图', 'photograph_object': '找到并拍照', 'find': '寻找', 'land': '降落'}
+        names = {
+            'takeoff': '起飞',
+            'map_area': '建图',
+            'photograph_object': '找到并拍照',
+            'find': '寻找',
+            'land': '降落',
+        }
         return '步骤：' + ' → '.join(names.get(s['skill'], s['skill']) for s in e.get('steps', []))
     if kind == 'takeoff_completed':
         return '起飞完成，开始用 LiDAR 点云建图'
@@ -97,30 +105,30 @@ def caption(kind: str, e: dict) -> str | None:
         return '关键帧 → 云端普查（框出所有相似工具箱，逐部件报颜色）'
     if kind == 'survey_detection':
         verdict = {True: '符合', False: '不符', None: '关键部件看不到'}[e.get('match')]
-        return f"云端普查：工具箱（{_parts(e.get('parts'))}）→ {verdict}"
+        return f'云端普查：工具箱（{_parts(e.get("parts"))}）→ {verdict}'
     if kind == 'candidate_rejected':
-        return f"排除干扰物 @({e['xy'][0]:.1f}, {e['xy'][1]:.1f})，之后不再追它"
+        return f'排除干扰物 @({e["xy"][0]:.1f}, {e["xy"][1]:.1f})，之后不再追它'
     if kind == 'rejected_candidate_skipped':
         return '检测落在已排除的干扰物位置 → 跳过'
     if kind == 'object_view':
-        return f"近看家具 @({e['center'][0]:.1f}, {e['center'][1]:.1f})（远处看不清桌上小物）"
+        return f'近看家具 @({e["center"][0]:.1f}, {e["center"][1]:.1f})（远处看不清桌上小物）'
     if kind == 'area_mapped':
-        return f"建图完成：关键帧 {e.get('keyframes')}，云端调用 {e.get('cloud_calls')}"
+        return f'建图完成：关键帧 {e.get("keyframes")}，云端调用 {e.get("cloud_calls")}'
     if kind == 'target_recalled':
         return '回到看到目标的视点'
     if kind == 'direct_subject_approach':
-        return f"深度测得目标 {e['depth_m']:.1f} m → 规划器直飞 {e['leg_m']:.1f} m 到拍照位"
+        return f'深度测得目标 {e["depth_m"]:.1f} m → 规划器直飞 {e["leg_m"]:.1f} m 到拍照位'
     if kind == 'closeup_checked':
         verdict = {True: '通过', False: '不符', None: '未确认'}[e.get('match')]
-        return f"近距复核：{_parts(e.get('parts'))} → {verdict}"
+        return f'近距复核：{_parts(e.get("parts"))} → {verdict}'
     if kind == 'final_closeup_checked':
-        return f"拍照前最终复核：{_parts(e.get('parts'))} → {'通过' if e.get('match') else '未通过'}"
+        return f'拍照前最终复核：{_parts(e.get("parts"))} → {"通过" if e.get("match") else "未通过"}'
     if kind == 'photo_distance_checked':
         est = (e.get('estimate') or {}).get('estimate_m')
         if est is None:
             return None
         hi = e['target_interval_m'][1]
-        return f"深度测距 {est:.2f} m（要求 ≤ {hi:.2f} m）→ {'合格，完整入画 → 拍照' if e.get('accepted') else '需靠近'}"
+        return f'深度测距 {est:.2f} m（要求 ≤ {hi:.2f} m）→ {"合格，完整入画 → 拍照" if e.get("accepted") else "需靠近"}'
     if kind == 'photo_saved':
         return '拍照'
     if kind == 'mission_finished':
@@ -145,7 +153,10 @@ def main(argv=None) -> int:
         if data.get('memory') == str(a.round):
             result = data
     db = sqlite3.connect(a.round / 'events.sqlite3')
-    events = [(t, k, json.loads(p)) for t, k, p in db.execute('select timestamp, kind, payload from events order by seq')]
+    events = [
+        (t, k, json.loads(p))
+        for t, k, p in db.execute('select timestamp, kind, payload from events order by seq')
+    ]
     t0 = next((t for t, k, _ in events if k == 'mission_started'), frames[0]['t'])
 
     # map crop: everything the robot saw plus its track, 1 m margin
@@ -153,7 +164,7 @@ def main(argv=None) -> int:
     last_map = next(f['map'] for f in reversed(frames) if f.get('map'))
     with np.load(rec_dir / 'maps' / last_map) as m:
         shape = tuple(m['shape'])
-        seen = np.unpackbits(m['seen'])[:shape[0] * shape[1]].reshape(shape).astype(bool)
+        seen = np.unpackbits(m['seen'])[: shape[0] * shape[1]].reshape(shape).astype(bool)
     ii, jj = np.nonzero(seen)
     xs = np.concatenate([origin[0] + (ii + 0.5) * cell, [f['pose'][0] for f in frames]])
     ys = np.concatenate([origin[1] + (jj + 0.5) * cell, [f['pose'][1] for f in frames]])
@@ -163,7 +174,7 @@ def main(argv=None) -> int:
     mx0 = LW + (480 - (y_hi - y_lo) * scale) / 2
     my0 = 34
 
-    def px(x, y):                                           # north (x) up, west (y) left
+    def px(x, y):  # north (x) up, west (y) left
         return mx0 + (y_hi - y) * scale, my0 + (x_hi - x) * scale
 
     def map_image(name):
@@ -176,9 +187,11 @@ def main(argv=None) -> int:
         img[occ] = (30, 30, 34)
         i0, i1 = int((x_lo - origin[0]) / cell), int((x_hi - origin[0]) / cell)
         j0, j1 = int((y_lo - origin[1]) / cell), int((y_hi - origin[1]) / cell)
-        crop = img[max(0, i0):i1, max(0, j0):j1][::-1, ::-1]        # rows: north up; cols: west left
+        crop = img[max(0, i0) : i1, max(0, j0) : j1][::-1, ::-1]  # rows: north up; cols: west left
         pil = Image.fromarray(np.ascontiguousarray(crop))
-        return pil.resize((max(1, round(pil.width * cell * scale)), max(1, round(pil.height * cell * scale))), Image.NEAREST)
+        return pil.resize(
+            (max(1, round(pil.width * cell * scale)), max(1, round(pil.height * cell * scale))), Image.NEAREST
+        )
 
     T = Text()
     out = a.out or a.round / 'review.mp4'
@@ -220,23 +233,33 @@ def main(argv=None) -> int:
         if camera is not None:
             cv_.paste(camera, (0, 0))
         d.rectangle([0, 0, 250, 28], fill=(0, 0, 0))
-        T.draw(d, (8, 4), f"无人机相机  云台俯仰 {fr['pitch_deg']:.0f}°", 17, (255, 255, 255))
+        T.draw(d, (8, 4), f'无人机相机  云台俯仰 {fr["pitch_deg"]:.0f}°', 17, (255, 255, 255))
         if photo is not None:
             d.rectangle([4, 4, LW - 4, 446], outline=(40, 220, 90), width=5)
         # decisions
         y = 458
         t_rel = fr['t'] - t0
         speed = math.hypot(*fr['velocity'][:2])
-        T.draw(d, (10, y), f"{a.title}    t = {max(0.0, t_rel):5.0f} s    速度 {speed:.2f} m/s    ×{a.speed:g} 回放", 19,
-               (255, 255, 255))
+        T.draw(
+            d,
+            (10, y),
+            f'{a.title}    t = {max(0.0, t_rel):5.0f} s    速度 {speed:.2f} m/s    ×{a.speed:g} 回放',
+            19,
+            (255, 255, 255),
+        )
         y += 28
         lines = []
         for t, text, kind in log[-8:]:
-            colour = (120, 230, 140) if kind in ('photo_saved', 'final_closeup_checked') else \
-                     (255, 140, 120) if kind in ('candidate_rejected', 'rejected_candidate_skipped') else (205, 205, 205)
-            for k, line in enumerate(T.wrap(f"{t:5.0f}s  {text}", 15, LW - 24)[:2]):
+            colour = (
+                (120, 230, 140)
+                if kind in ('photo_saved', 'final_closeup_checked')
+                else (255, 140, 120)
+                if kind in ('candidate_rejected', 'rejected_candidate_skipped')
+                else (205, 205, 205)
+            )
+            for k, line in enumerate(T.wrap(f'{t:5.0f}s  {text}', 15, LW - 24)[:2]):
                 lines.append((line, colour))
-        for line, colour in lines[-((H - y - 6) // 19):]:
+        for line, colour in lines[-((H - y - 6) // 19) :]:
             T.draw(d, (10, y), line, 15, colour)
             y += 19
         # map
@@ -246,8 +269,10 @@ def main(argv=None) -> int:
         heading = fr['heading']
         u, w_ = px(*fr['pose'][:2])
         span = math.radians(FOV_DEG / 2)
-        wedge = [(u, w_)] + [px(fr['pose'][0] + 2.5 * math.cos(heading + s), fr['pose'][1] + 2.5 * math.sin(heading + s))
-                             for s in np.linspace(-span, span, 9)]
+        wedge = [(u, w_)] + [
+            px(fr['pose'][0] + 2.5 * math.cos(heading + s), fr['pose'][1] + 2.5 * math.sin(heading + s))
+            for s in np.linspace(-span, span, 9)
+        ]
         overlay = Image.new('RGBA', (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(overlay).polygon(wedge, fill=(255, 210, 60, 70))
         cv_.paste(overlay, (0, 0), overlay)
@@ -268,30 +293,54 @@ def main(argv=None) -> int:
             d.line([ru - 6, rw + 6, ru + 6, rw - 6], fill=(230, 50, 40), width=3)
         if photo is not None:
             pu, pw = px(*photo)
-            star = [(pu + r * math.sin(k * math.pi / 5), pw - r * math.cos(k * math.pi / 5))
-                    for k, r in zip(range(10), [10, 4] * 5)]
+            star = [
+                (pu + r * math.sin(k * math.pi / 5), pw - r * math.cos(k * math.pi / 5))
+                for k, r in zip(range(10), [10, 4] * 5)
+            ]
             d.polygon(star, fill=(255, 215, 0), outline=(0, 0, 0))
-        d.polygon([(u + 9 * math.cos(-heading - math.pi / 2 + s), w_ + 9 * math.sin(-heading - math.pi / 2 + s))
-                   for s in (0, 2.4, -2.4)], fill=(40, 110, 240), outline=(255, 255, 255))
+        d.polygon(
+            [
+                (u + 9 * math.cos(-heading - math.pi / 2 + s), w_ + 9 * math.sin(-heading - math.pi / 2 + s))
+                for s in (0, 2.4, -2.4)
+            ],
+            fill=(40, 110, 240),
+            outline=(255, 255, 255),
+        )
         # legend + status
         ly = H - 80
-        items = [((40, 110, 240), '航迹'), ((30, 190, 80), '规划路径 / 云端认定目标'), ((230, 50, 40), '× 已排除干扰物'),
-                 ((255, 215, 0), '★ 拍照目标')]
+        items = [
+            ((40, 110, 240), '航迹'),
+            ((30, 190, 80), '规划路径 / 云端认定目标'),
+            ((230, 50, 40), '× 已排除干扰物'),
+            ((255, 215, 0), '★ 拍照目标'),
+        ]
         for k, (colour, text) in enumerate(items):
             x = LW + 10 + (k % 2) * 235
             yy = ly + (k // 2) * 22
             d.rectangle([x, yy + 5, x + 12, yy + 15], fill=colour)
             T.draw(d, (x + 18, yy), text, 14, (220, 220, 220))
-        T.draw(d, (LW + 10, H - 34), f"刹车 {brakes} 次 · 重规划 {replans} 次（实时点云避障）", 14, (180, 180, 180))
+        T.draw(
+            d,
+            (LW + 10, H - 34),
+            f'刹车 {brakes} 次 · 重规划 {replans} 次（实时点云避障）',
+            14,
+            (180, 180, 180),
+        )
         last = n == len(frames) - 1
         if last and result:
             ok = result.get('success')
             d.rectangle([0, H - 44, LW, H], fill=(20, 120, 50) if ok else (150, 30, 30))
-            T.draw(d, (12, H - 36), f"评测结果：{'成功' if ok else '失败'}   用时 {result.get('sim_time_s')} s", 22, (255, 255, 255))
+            T.draw(
+                d,
+                (12, H - 36),
+                f'评测结果：{"成功" if ok else "失败"}   用时 {result.get("sim_time_s")} s',
+                22,
+                (255, 255, 255),
+            )
         nxt = frames[n + 1]['t'] if n + 1 < len(frames) else fr['t'] + 4.0 * a.speed
         repeat = max(1, round((nxt - fr['t']) * a.fps / a.speed))
         if end_hold:
-            repeat += 2 * a.fps                             # linger on the photo
+            repeat += 2 * a.fps  # linger on the photo
             end_hold = 0
         frame = cv2.cvtColor(np.asarray(cv_), cv2.COLOR_RGB2BGR)
         for _ in range(repeat):

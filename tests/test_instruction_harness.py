@@ -54,10 +54,17 @@ def mission(scene=ROOM, *, budget=28):
 class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
     async def test_navigation_control_failure_is_not_a_retryable_waypoint_failure(self):
         agent, _ = self.agent([{'skill': 'land'}])
-        state = {'airborne': True, 'navigation': {
-            'id': 'goal', 'state': 'failed', 'error': 'height boundary exceeded',
-            'failure_reason': 'trajectory_bounds_violation',
-        }, 'position': [0, 0, 1], 'heading': 0}
+        state = {
+            'airborne': True,
+            'navigation': {
+                'id': 'goal',
+                'state': 'failed',
+                'error': 'height boundary exceeded',
+                'failure_reason': 'trajectory_bounds_violation',
+            },
+            'position': [0, 0, 1],
+            'heading': 0,
+        }
         with patch.object(agent.skills, '_localized', AsyncMock(return_value=state)):
             with self.assertRaises(RobotUnavailable) as error:
                 await agent.skills.wait_waypoint({'id': 'goal'}, (0, 0, 1), 0)
@@ -88,16 +95,21 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
     def test_initial_search_scan_defaults_on_and_requires_boolean_configuration(self):
         self.assertTrue(InstructionMission.parse({'instruction': 'Find a tree'}).initial_search_scan)
         with self.assertRaisesRegex(ValueError, 'initial_search_scan'):
-            InstructionMission.parse({'instruction': 'Find a tree',
-                                      'exploration': {'initial_search_scan': 'yes'}})
+            InstructionMission.parse(
+                {'instruction': 'Find a tree', 'exploration': {'initial_search_scan': 'yes'}}
+            )
 
     async def test_failed_camera_cannot_supply_an_observation_or_start_flight(self):
         agent, robot = self.agent([{'skill': 'inspect'}])
         state = await robot.state()
-        state.update(camera_source='gimbal', gimbal=dict(
-            fault='pitch_out_of_range', feedback_fresh=True, measured_pitch=math.radians(126.3)))
-        with patch.object(robot, 'state', AsyncMock(return_value=state)), \
-                patch.object(robot, 'command', AsyncMock()) as command:
+        state.update(
+            camera_source='gimbal',
+            gimbal=dict(fault='pitch_out_of_range', feedback_fresh=True, measured_pitch=math.radians(126.3)),
+        )
+        with (
+            patch.object(robot, 'state', AsyncMock(return_value=state)),
+            patch.object(robot, 'command', AsyncMock()) as command,
+        ):
             with self.assertRaisesRegex(RobotUnavailable, '云台角度越界.*126.3'):
                 await agent.skills.initialize()
             state['camera_source'] = 'stereo'
@@ -166,9 +178,7 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(route['direct_m'] == 0 for route in robot.routes))
 
     async def test_initial_scan_turn_failure_aborts_without_translating(self):
-        agent, robot = self.agent(
-            [{'skill': 'photograph_object', 'object': 'green tree'}], initial_scan=True
-        )
+        agent, robot = self.agent([{'skill': 'photograph_object', 'object': 'green tree'}], initial_scan=True)
         goal = robot.goal
         agent.model.frame_object = AsyncMock(return_value=Detection(False))
 
@@ -194,8 +204,12 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'found')
         self.assertEqual(result['cleanup'], 'grounded')
         self.assertEqual(robot.position, robot.home)
-        self.assertTrue(any(event['data'].get('waypoint', '').startswith('home_leg_')
-                            for event in self.memory.context('SIM', 1000)['recent']))
+        self.assertTrue(
+            any(
+                event['data'].get('waypoint', '').startswith('home_leg_')
+                for event in self.memory.context('SIM', 1000)['recent']
+            )
+        )
         self.assertEqual(robot.metrics()['clearance_violations'], 0)
         checked = [
             event['data']['waypoint']
@@ -236,31 +250,40 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         agent.skills.flight_owned = True
         agent.skills.height_reference = {'source': 'vision'}
         agent.last_state = {'backend': 'ego_planner'}
-        back = Step('move', offset=(-1., 0., 0.))
-        agent.steps = (Step('move', offset=(1., 0., 0.)), back)
-        agent._step_origins[0] = (0., 0.)
-        agent._step_waypoints[0] = Waypoint('move_1', (1., 0., .9))
-        current, relative = (1.011, -.011, .902), (.011, -.018, .9)
-        self.assertEqual(agent._reverse_destination(1, back, current, relative), (0., 0., .9))
-        for other in (replace(back, transit=True), replace(back, yaw_deg=30.),
-                      replace(back, offset=(-.95, 0., 0.))):
+        back = Step('move', offset=(-1.0, 0.0, 0.0))
+        agent.steps = (Step('move', offset=(1.0, 0.0, 0.0)), back)
+        agent._step_origins[0] = (0.0, 0.0)
+        agent._step_waypoints[0] = Waypoint('move_1', (1.0, 0.0, 0.9))
+        current, relative = (1.011, -0.011, 0.902), (0.011, -0.018, 0.9)
+        self.assertEqual(agent._reverse_destination(1, back, current, relative), (0.0, 0.0, 0.9))
+        for other in (
+            replace(back, transit=True),
+            replace(back, yaw_deg=30.0),
+            replace(back, offset=(-0.95, 0.0, 0.0)),
+        ):
             self.assertEqual(agent._reverse_destination(1, other, current, relative), relative)
-        self.assertEqual(agent._reverse_destination(1, back, (1.05, 0., .9), (.05, 0., .9)), (0., 0., .9))
-        self.assertEqual(agent._reverse_destination(1, back, (1.07, 0., .9), relative), relative)
-        self.assertEqual(agent._reverse_destination(1, back, current, (.07, 0., .9)), (.07, 0., .9))
+        self.assertEqual(
+            agent._reverse_destination(1, back, (1.05, 0.0, 0.9), (0.05, 0.0, 0.9)), (0.0, 0.0, 0.9)
+        )
+        self.assertEqual(agent._reverse_destination(1, back, (1.07, 0.0, 0.9), relative), relative)
+        self.assertEqual(agent._reverse_destination(1, back, current, (0.07, 0.0, 0.9)), (0.07, 0.0, 0.9))
 
     def test_level_return_preserves_commanded_vision_height(self):
-        agent, _ = self.agent([], replace(mission(), takeoff_height=.90))
+        agent, _ = self.agent([], replace(mission(), takeoff_height=0.90))
         agent.skills.flight_owned = True
         agent.skills.height_reference = {'source': 'vision'}
-        agent.steps = [Step('takeoff'), Step('wait'), Step('move', offset=(1., 0., 0.)),
-                       Step('move', offset=(-1., 0., 0.))]
-        self.assertEqual(agent._level_height(2, .90034), .90)
-        agent._step_waypoints[2] = Waypoint('move_3', (1., 0., .90))
-        self.assertEqual(agent._level_height(3, .9241), .90)
-        self.assertEqual(agent._level_height(3, .95), .90)
-        self.assertEqual(agent._level_height(3, .97), .97)
-        agent._step_waypoints[2] = Waypoint('move_3', (1., 0., 1.05))
+        agent.steps = [
+            Step('takeoff'),
+            Step('wait'),
+            Step('move', offset=(1.0, 0.0, 0.0)),
+            Step('move', offset=(-1.0, 0.0, 0.0)),
+        ]
+        self.assertEqual(agent._level_height(2, 0.90034), 0.90)
+        agent._step_waypoints[2] = Waypoint('move_3', (1.0, 0.0, 0.90))
+        self.assertEqual(agent._level_height(3, 0.9241), 0.90)
+        self.assertEqual(agent._level_height(3, 0.95), 0.90)
+        self.assertEqual(agent._level_height(3, 0.97), 0.97)
+        agent._step_waypoints[2] = Waypoint('move_3', (1.0, 0.0, 1.05))
         self.assertEqual(agent._level_height(3, 1.07), 1.05)
         agent.skills.height_reference = None
         self.assertEqual(agent._level_height(3, 1.07), 1.07)
@@ -316,13 +339,22 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         read_state, command = robot.state, robot.command
 
         def reference():
-            return dict(source='vision', ready=True, frame='world', epoch=1,
-                        ground_z_m=robot.home[2], height_m=robot.position[2] - robot.home[2])
+            return dict(
+                source='vision',
+                ready=True,
+                frame='world',
+                epoch=1,
+                ground_z_m=robot.home[2],
+                height_m=robot.position[2] - robot.home[2],
+            )
 
         async def biased_state():
             state = await read_state()
-            return {**state, 'position': [*state['position'][:2], state['position'][2] + 0.20],
-                    'height_reference': reference()}
+            return {
+                **state,
+                'position': [*state['position'][:2], state['position'][2] + 0.20],
+                'height_reference': reference(),
+            }
 
         async def run_command(op, **params):
             job = await command(op, **params)
@@ -755,15 +787,22 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             await agent.skills.takeoff()
             agent.deadline = asyncio.get_running_loop().time() + 5
             await agent._navigate_waypoint(
-                agent.inbox.current, Waypoint('frontier_a', (0.65, 0, 0.95)),
-                transit=True, lookahead=lookahead, on_handover=lambda _, s: passed.append(s['position']),
+                agent.inbox.current,
+                Waypoint('frontier_a', (0.65, 0, 0.95)),
+                transit=True,
+                lookahead=lookahead,
+                on_handover=lambda _, s: passed.append(s['position']),
             )
             self.assertEqual(passed, [[0.51, 0, 0.95]])
             self.assertEqual(agent.last_state['position'], [1.20, 0, 0.95])
             self.assertEqual(agent._return_route[-1], (1.20, 0, 0.95))
             events = self.memory.context('SIM', 20)['recent']
-            self.assertEqual([e['data']['waypoint'] for e in events if e['event'] == 'waypoint_passed'], ['frontier_a'])
-            self.assertEqual([e['data']['waypoint'] for e in events if e['event'] == 'waypoint_arrived'], ['frontier_b'])
+            self.assertEqual(
+                [e['data']['waypoint'] for e in events if e['event'] == 'waypoint_passed'], ['frontier_a']
+            )
+            self.assertEqual(
+                [e['data']['waypoint'] for e in events if e['event'] == 'waypoint_arrived'], ['frontier_b']
+            )
         finally:
             await agent.skills.land()
 
@@ -774,8 +813,9 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         await agent.skills.initialize()
         await agent.skills.takeoff()
         measured_state, submit = robot.state, robot.goal
-        reference = dict(source='vision', ready=True, frame='world', epoch=agent.skills.frame.epoch,
-                         ground_z_m=0.0)
+        reference = dict(
+            source='vision', ready=True, frame='world', epoch=agent.skills.frame.epoch, ground_z_m=0.0
+        )
         agent.skills.height_reference = reference
 
         async def biased_state():
@@ -804,11 +844,13 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_continuous_transit_candidates_leave_tracking_margin_at_the_task_boundary(self):
         scene = RoomScene((-0.6, -1, 0), (3.4, 1, 1.4), (), None, map_radius_m=2.5)
-        spec = InstructionMission.parse({
-            'instruction': 'Follow the frontiers',
-            'bounds': {'min_m': [-0.4, -0.6, 0], 'max_m': [2.6, 0.6, 1.4]},
-            'exploration': {'strategy': 'frontier'},
-        })
+        spec = InstructionMission.parse(
+            {
+                'instruction': 'Follow the frontiers',
+                'bounds': {'min_m': [-0.4, -0.6, 0], 'max_m': [2.6, 0.6, 1.4]},
+                'exploration': {'strategy': 'frontier'},
+            }
+        )
         robot = RoomRobot(spec, scene=scene)
         robot.position = (1.95, 0, 0.95)
         frame = MissionFrame((0, 0, 0), 0, 1)
@@ -878,13 +920,20 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('rear_view_requested', [event['event'] for event in events])
 
     async def test_confirmed_target_with_no_approach_never_resumes_general_exploration(self):
-        agent, robot = self.agent([
-            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
-            {'skill': 'return_home'}, {'skill': 'land'},
-        ])
+        agent, robot = self.agent(
+            [
+                {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+                {'skill': 'return_home'},
+                {'skill': 'land'},
+            ]
+        )
         agent.model.frame_object = AsyncMock(return_value=Detection(True, (420, 200, 580, 700)))
-        with patch.object(ExplorationMap, 'subject_view', return_value=None) as approach, \
-                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('lost target lock')) as views:
+        with (
+            patch.object(ExplorationMap, 'subject_view', return_value=None) as approach,
+            patch.object(
+                ExplorationMap, 'candidates', side_effect=AssertionError('lost target lock')
+            ) as views,
+        ):
             result = await asyncio.wait_for(agent.run(), 10)
         self.assertEqual(approach.call_count, 3)
         views.assert_not_called()
@@ -895,22 +944,31 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_target_retries_temporary_path_rejection_before_photograph(self):
         scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
-        agent, robot = self.agent([
-            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
-            {'skill': 'return_home'},
-        ], scene=scene)
+        agent, robot = self.agent(
+            [
+                {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+                {'skill': 'return_home'},
+            ],
+            scene=scene,
+        )
+
         async def detect(_target, observation, **kwargs):
-            box = (410, 225, 590, 635) if observation.pose[0] >= .55 else (460, 330, 540, 610)
+            box = (410, 225, 590, 635) if observation.pose[0] >= 0.55 else (460, 330, 540, 610)
             return Detection(True, box)
+
         agent.model.frame_object = detect
         original = ExplorationMap.subject_view
         attempts = 0
+
         def temporary_rejection(exploration, *args, **kwargs):
             nonlocal attempts
             attempts += 1
             return None if attempts <= 2 else original(exploration, *args, **kwargs)
-        with patch.object(ExplorationMap, 'subject_view', temporary_rejection), \
-                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
+
+        with (
+            patch.object(ExplorationMap, 'subject_view', temporary_rejection),
+            patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')),
+        ):
             result = await asyncio.wait_for(agent.run(), 10)
         self.assertEqual(result['status'], 'completed', result)
         self.assertEqual(len(result['captures']), 1)
@@ -918,13 +976,21 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_target_navigation_rejections_do_not_fall_back_to_frontiers(self):
         scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
-        agent, robot = self.agent([
-            {'skill': 'find', 'object': 'green tree', 'approach': True},
-            {'skill': 'return_home'}, {'skill': 'land'},
-        ], scene=scene)
+        agent, robot = self.agent(
+            [
+                {'skill': 'find', 'object': 'green tree', 'approach': True},
+                {'skill': 'return_home'},
+                {'skill': 'land'},
+            ],
+            scene=scene,
+        )
         agent.model.detect = AsyncMock(return_value=Detection(True, (420, 200, 580, 700)))
-        with patch.object(agent, '_navigate_view', AsyncMock(side_effect=UnconfirmedCorridor('fresh scan gap'))) as nav, \
-                patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
+        with (
+            patch.object(
+                agent, '_navigate_view', AsyncMock(side_effect=UnconfirmedCorridor('fresh scan gap'))
+            ) as nav,
+            patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')),
+        ):
             result = await asyncio.wait_for(agent.run(), 10)
         self.assertEqual(nav.await_count, 3)
         self.assertEqual(result['results'][0]['reason'], 'confirmed_target_approach_unavailable')
@@ -932,12 +998,20 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_target_lost_after_motion_only_rechecks_in_place_then_returns(self):
         scene = RoomScene((-1.5, -1.5, 0), (2, 1.5, 1.4), (), None, map_radius_m=2.5)
-        agent, robot = self.agent([
-            {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
-            {'skill': 'return_home'}, {'skill': 'land'},
-        ], scene=scene)
+        agent, robot = self.agent(
+            [
+                {'skill': 'photograph_object', 'object': 'green tree', 'approach': True},
+                {'skill': 'return_home'},
+                {'skill': 'land'},
+            ],
+            scene=scene,
+        )
+
         async def detect(_target, observation, **kwargs):
-            return Detection(observation.pose[0] < .2, (460, 330, 540, 610) if observation.pose[0] < .2 else None)
+            return Detection(
+                observation.pose[0] < 0.2, (460, 330, 540, 610) if observation.pose[0] < 0.2 else None
+            )
+
         agent.model.frame_object = detect
         with patch.object(ExplorationMap, 'candidates', side_effect=AssertionError('unrelated view')):
             result = await asyncio.wait_for(agent.run(), 10)
@@ -945,20 +1019,23 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         events = self.memory.context('SIM', 1000)['recent']
         self.assertEqual(sum(e['event'] == 'approach_target_reacquire' for e in events), 2)
         submitted = [e['data']['waypoint'] for e in events if e['event'] == 'waypoint_submitted']
-        self.assertTrue(all(p.startswith(('photo_approach_', 'target_recheck_', 'home_')) for p in submitted), submitted)
+        self.assertTrue(
+            all(p.startswith(('photo_approach_', 'target_recheck_', 'home_')) for p in submitted), submitted
+        )
         self.assertEqual(robot.position, robot.home)
         self.assertFalse(robot.armed)
 
     def test_subject_approach_reports_clearance_rejection_without_reducing_margin(self):
-        spec = replace(mission(), clearance_m=.70, require_observed_free=False)
+        spec = replace(mission(), clearance_m=0.70, require_observed_free=False)
         frame = MissionFrame((0, 0, 0), 0, 0)
-        state = {'position': [0, 0, .95], 'odom_frame': 'world'}
-        local = {'status': 'ready', 'frame_id': 'world', 'occupied': [[.65, 0, .95]]}
+        state = {'position': [0, 0, 0.95], 'odom_frame': 'world'}
+        local = {'status': 'ready', 'frame_id': 'world', 'occupied': [[0.65, 0, 0.95]]}
         checks = {}
-        view = ExplorationMap(spec).subject_view(frame, state, local, 0, retreat=False,
-                                                 waypoint_id='approach', height_m=.95, diagnostics=checks)
+        view = ExplorationMap(spec).subject_view(
+            frame, state, local, 0, retreat=False, waypoint_id='approach', height_m=0.95, diagnostics=checks
+        )
         self.assertIsNone(view)
-        self.assertEqual(checks['clearance_m'], .70)
+        self.assertEqual(checks['clearance_m'], 0.70)
         self.assertTrue(checks['candidates'])
         self.assertTrue(all(c['reason'] == 'occupied_clearance' for c in checks['candidates']))
 
@@ -1207,21 +1284,41 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         for row in (16, 18, 20):
             for col in (30, 31, 32):
                 grid[row][col] = 2200
-        meta = dict(aligned_depth_mm=grid, depth_source='stereo', depth_status='ready',
-                    width=1280, height=720, depth_rgb_intrinsics=[700, 700, 640, 360])
+        meta = dict(
+            aligned_depth_mm=grid,
+            depth_source='stereo',
+            depth_status='ready',
+            width=1280,
+            height=720,
+            depth_rgb_intrinsics=[700, 700, 640, 360],
+        )
         obs = Observation(b'', meta, (0, 0, 1), 0, 1, 0)
         box = (420, 350, 580, 650)
         self.assertEqual(obs.subject_depth_m(box), 2.2)
-        base = dict(observer_pose_m=obs.pose, heading_rad=0, odom_epoch=1, observed_at_s=1,
-                    box_1000=box, image='first', subject_depth_m=obs.subject_depth_m(box),
-                    depth_source='stereo')
+        base = dict(
+            observer_pose_m=obs.pose,
+            heading_rad=0,
+            odom_epoch=1,
+            observed_at_s=1,
+            box_1000=box,
+            image='first',
+            subject_depth_m=obs.subject_depth_m(box),
+            depth_source='stereo',
+        )
         agent.evidence = [base]
         self.assertTrue(agent._subject_is_ready(agent.inbox.current, step, 0))
         self.assertEqual(agent._photo_ranges[0].source, 'stereo')
         meta['depth_status'] = 'no_capture_pitch'
         self.assertIsNone(obs.subject_depth_m(box))
-        agent.evidence = [{**base, 'image': 'later', 'observer_pose_m': (.6, 0, 1),
-                           'box_1000': (390, 290, 610, 710), 'subject_depth_m': None}]
+        agent.evidence = [
+            {
+                **base,
+                'image': 'later',
+                'observer_pose_m': (0.6, 0, 1),
+                'box_1000': (390, 290, 610, 710),
+                'subject_depth_m': None,
+            }
+        ]
         self.assertTrue(agent._subject_is_ready(agent.inbox.current, step, 0))
         self.assertEqual(agent._photo_ranges[0].source, 'visual_estimate')
 
@@ -1569,9 +1666,12 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fixed_camera_reframes_cut_tree_then_checks_depth_on_new_image(self):
         spec = replace(mission(), photo_range_source='auto', require_observed_free=True)
-        agent, robot = self.agent([{'skill': 'photograph_object', 'object': 'green tree', 'approach': True}],
-                                  spec=spec)
-        agent.skills.profile = replace(agent.skills.profile, capabilities=agent.skills.profile.capabilities | {'gimbal'})
+        agent, robot = self.agent(
+            [{'skill': 'photograph_object', 'object': 'green tree', 'approach': True}], spec=spec
+        )
+        agent.skills.profile = replace(
+            agent.skills.profile, capabilities=agent.skills.profile.capabilities | {'gimbal'}
+        )
         state, camera = robot.state, robot.camera
 
         async def fixed_state():
@@ -1580,9 +1680,16 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         async def stereo():
             image, meta = await camera()
             depth = 2179 if robot.position[2] < spec.takeoff_height + 0.09 else 2250
-            return image, dict(meta, depth_source='stereo', depth_projection='fixed_mount', depth_status='ready',
-                               aligned_depth_mm=[[depth] * 64 for _ in range(36)], width=1280, height=720,
-                               depth_rgb_intrinsics=[700, 700, 640, 360])
+            return image, dict(
+                meta,
+                depth_source='stereo',
+                depth_projection='fixed_mount',
+                depth_status='ready',
+                aligned_depth_mm=[[depth] * 64 for _ in range(36)],
+                width=1280,
+                height=720,
+                depth_rgb_intrinsics=[700, 700, 640, 360],
+            )
 
         async def tree(target, observation, **kwargs):
             if observation.pose[2] < spec.takeoff_height + 0.09:
@@ -1593,7 +1700,7 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(agent.skills, 'aim_camera', side_effect=AssertionError('fixed camera')):
             result = await asyncio.wait_for(agent.run(), 10)
         self.assertEqual(result['status'], 'completed', result)
-        photo, = result['captures']
+        (photo,) = result['captures']
         self.assertEqual(photo['approach_range_source'], 'stereo')
         self.assertEqual(photo['subject_depth_m'], 2.25)
         self.assertGreater(photo['observer_pose_m'][2], spec.takeoff_height)
@@ -1898,8 +2005,10 @@ class ExplorationMemoryTests(unittest.TestCase):
 
     def test_hold_before_forward_and_reverse(self):
         model = InternVL('unused')
-        for text in ('起飞到0.9米的高度，悬停3秒，前进1米。后退1米，然后降落。',
-                     '起飞到0.9米，原地悬停3秒，前进1米，后退1米，然后降落。'):
+        for text in (
+            '起飞到0.9米的高度，悬停3秒，前进1米。后退1米，然后降落。',
+            '起飞到0.9米，原地悬停3秒，前进1米，后退1米，然后降落。',
+        ):
             steps = model._compile_instruction(text)['steps']
             self.assertEqual([s['skill'] for s in steps], ['takeoff', 'wait', 'move', 'move', 'land'])
             self.assertEqual(steps[1]['seconds'], 3)

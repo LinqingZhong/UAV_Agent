@@ -270,7 +270,9 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 )
             if method == 'POST' and path == '/operator':
-                return self._json(self.svc.operator.request(owner, body.get('action'), sequence=body.get('sequence')))
+                return self._json(
+                    self.svc.operator.request(owner, body.get('action'), sequence=body.get('sequence'))
+                )
             if method == 'GET' and path == '/state':
                 return self._json(
                     {

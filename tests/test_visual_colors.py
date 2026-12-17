@@ -18,8 +18,9 @@ class VisualColorTest(unittest.TestCase):
 
     def photo(self, target, observed):
         self.model._generate = Mock(side_effect=['Yes', observed])
-        return self.model._frame_object(target, self.observation, '', False,
-                                        self.box, require_full_outline=False)
+        return self.model._frame_object(
+            target, self.observation, '', False, self.box, require_full_outline=False
+        )
 
     def test_photo_rejects_wrong_or_unverified_color_despite_positive_subject_answer(self):
         for observed in ('Red, pink', 'Unknown', 'Not green; red'):
@@ -31,8 +32,11 @@ class VisualColorTest(unittest.TestCase):
                 self.assertEqual(result.box, self.box)
 
     def test_explicit_color_requires_independent_matching_evidence(self):
-        for target, observed in (('绿色树', 'Green and brown'), ('red tree', 'Red, pink'),
-                                 ('grey box', 'Gray')):
+        for target, observed in (
+            ('绿色树', 'Green and brown'),
+            ('red tree', 'Red, pink'),
+            ('grey box', 'Gray'),
+        ):
             with self.subTest(target=target):
                 self.assertTrue(self.photo(target, observed).confirmed)
                 prompt = self.model._generate.call_args.args[0]
@@ -40,8 +44,9 @@ class VisualColorTest(unittest.TestCase):
 
     def test_unqualified_target_does_not_require_a_color(self):
         self.model._generate = Mock(return_value='Yes')
-        result = self.model._frame_object('tree', self.observation, '', False,
-                                          self.box, require_full_outline=False)
+        result = self.model._frame_object(
+            'tree', self.observation, '', False, self.box, require_full_outline=False
+        )
         self.assertTrue(result.confirmed)
         self.model._generate.assert_called_once()
         self.assertEqual(color_names('redwood tree in a greenhouse'), set())
@@ -54,7 +59,9 @@ class VisualColorTest(unittest.TestCase):
 
     def test_tree_color_checks_foliage_with_context_without_suggesting_the_color(self):
         self.model._generate = Mock(return_value='Green.')
-        self.assertIsNone(self.model._color_issue('绿色树', Image.new('RGB', (1000, 1000)), (570, 316, 660, 912)))
+        self.assertIsNone(
+            self.model._color_issue('绿色树', Image.new('RGB', (1000, 1000)), (570, 316, 660, 912))
+        )
         prompt, _, crop = self.model._generate.call_args.args
         self.assertIn('leaves', prompt)
         self.assertNotIn('green', prompt.lower())

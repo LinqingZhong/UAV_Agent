@@ -16,20 +16,30 @@ from .robot import Observation
 BOX = re.compile(r'\[\[?\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]')
 YES = re.compile(r'^\s*yes\b', re.IGNORECASE)
 COLOR_ALIASES = {
-    'red': '红色', 'green': '绿色', 'blue': '蓝色', 'yellow': '黄色',
-    'orange': '橙色', 'purple': '紫色', 'pink': '粉色', 'brown': '棕色',
-    'black': '黑色', 'white': '白色', 'gray': '灰色',
+    'red': '红色',
+    'green': '绿色',
+    'blue': '蓝色',
+    'yellow': '黄色',
+    'orange': '橙色',
+    'purple': '紫色',
+    'pink': '粉色',
+    'brown': '棕色',
+    'black': '黑色',
+    'white': '白色',
+    'gray': '灰色',
 }
 COLOR_WORD = re.compile(
-    r'\b(?:' + '|'.join((*COLOR_ALIASES, 'grey')) + r')\b|'
-    + '|'.join(COLOR_ALIASES.values()), re.I,
+    r'\b(?:' + '|'.join((*COLOR_ALIASES, 'grey')) + r')\b|' + '|'.join(COLOR_ALIASES.values()),
+    re.I,
 )
 
 
 def color_names(text: str) -> set[str]:
     aliases = {value: key for key, value in COLOR_ALIASES.items()}
-    return {aliases.get(word, 'gray' if word == 'grey' else word)
-            for word in (m[0].lower() for m in COLOR_WORD.finditer(text))}
+    return {
+        aliases.get(word, 'gray' if word == 'grey' else word)
+        for word in (m[0].lower() for m in COLOR_WORD.finditer(text))
+    }
 
 
 @dataclass(frozen=True)
@@ -64,7 +74,7 @@ class InternVL:
 
     def __init__(self, path: str, device: str = 'cuda:0'):
         self.path, self.device = path, device
-        self.frame_margin = 25                               # 0-1000 units a complete subject keeps from the image edge
+        self.frame_margin = 25  # 0-1000 units a complete subject keeps from the image edge
         self._lock = threading.Lock()
         self.model = None
 
@@ -143,16 +153,24 @@ class InternVL:
             return None
         width, height = image.size
         x1, y1, x2, y2 = box
-        crop = image.crop((max(0, x1-55)*width//1000, max(0, y1-55)*height//1000,
-                           min(1000, x2+55)*width//1000, min(1000, y2+55)*height//1000))
+        crop = image.crop(
+            (
+                max(0, x1 - 55) * width // 1000,
+                max(0, y1 - 55) * height // 1000,
+                min(1000, x2 + 55) * width // 1000,
+                min(1000, y2 + 55) * height // 1000,
+            )
+        )
         # Do not repeat the desired color: a yes/no question about the complete
         # target previously accepted a red tree as a green tree on the real camera.
         # Foliage, rather than the trunk/pot or the crop's largest background region,
         # defines a tree's color. Keep the desired color out of this independent check.
         foliage = bool(re.search(r'树|植物|盆栽|\b(?:tree|plant|foliage)\b', target, re.I))
-        prompt = ('What color are the leaves of the tree or plant in this crop? '
-                  'Ignore the trunk and background. '
-                  if foliage else 'List the visible colors of the main object in this crop. Ignore the background. ')
+        prompt = (
+            'What color are the leaves of the tree or plant in this crop? Ignore the trunk and background. '
+            if foliage
+            else 'List the visible colors of the main object in this crop. Ignore the background. '
+        )
         observed = self._generate(prompt + 'Reply only with color names, or unknown if unclear.', 16, crop)
         remainder = COLOR_WORD.sub('', observed.lower())
         remainder = re.sub(r'\band\b|[\s,，;；/、.&]+', '', remainder)

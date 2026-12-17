@@ -3,6 +3,7 @@
 All vectors use the SDK world frame. Nothing here sends setpoints or alters the
 raw state consumed by the hover envelope, the controller or the flight log.
 """
+
 import math
 from collections import deque
 
@@ -26,7 +27,7 @@ def _at(rows, stamp):
 
 
 def _limit(xy, maximum):
-    scale = max(1., math.hypot(*xy) / maximum)
+    scale = max(1.0, math.hypot(*xy) / maximum)
     return tuple(x / scale for x in xy)
 
 
@@ -34,14 +35,14 @@ class HoverVelocity:
     """Compare two displacements with PX4 velocity integrated over the same window."""
 
     WINDOW_S = 1.2
-    MAX_BIAS = .04
-    ANCHORED_MAX_BIAS = .06
-    PERSISTENT_MAX_BIAS = .08
-    MAX_CONFIRMED_BIAS = .12  # m/s, only with persistent velocity evidence
-    MAX_RATE_DISAGREEMENT = .03
-    MAX_HOLD_SPEED = .05
-    MAX_RATE = .04
-    DEAD_ZONE = .012
+    MAX_BIAS = 0.04
+    ANCHORED_MAX_BIAS = 0.06
+    PERSISTENT_MAX_BIAS = 0.08
+    MAX_CONFIRMED_BIAS = 0.12  # m/s, only with persistent velocity evidence
+    MAX_RATE_DISAGREEMENT = 0.03
+    MAX_HOLD_SPEED = 0.05
+    MAX_RATE = 0.04
+    DEAD_ZONE = 0.012
 
     def __init__(self):
         self._odom = deque(maxlen=100)
@@ -53,7 +54,7 @@ class HoverVelocity:
         self._vision.clear()
         self._context = self._elapsed = self._updated = None
         self._progress = (None, None)
-        self._bias = (0., 0.)
+        self._bias = (0.0, 0.0)
         self._limit_mps = self.MAX_BIAS
         self._aligned_positions = None
         self._window_bias = self._window_velocity = None
@@ -66,7 +67,7 @@ class HoverVelocity:
             if row == rows[-1]:
                 return
             dt = row[0] - rows[-1][0]
-            if not 0 < dt <= .32 or math.dist(row[1:3], rows[-1][1:3]) > .025 + .5 * dt:
+            if not 0 < dt <= 0.32 or math.dist(row[1:3], rows[-1][1:3]) > 0.025 + 0.5 * dt:
                 raise ValueError('source gap or jump')
         rows.append(row)
 
@@ -86,22 +87,29 @@ class HoverVelocity:
     def _bias_limit(self, target, end, takeoff_hold):
         """Qualify the speed residual without using distance to a goal or commands."""
         magnitude = math.hypot(*target)
-        rates = [tuple((b - a) / self.WINDOW_S for a, b in zip(start, finish))
-                 for start, finish in self._aligned_positions]
-        if (not takeoff_hold or magnitude <= self.MAX_BIAS
-                or math.dist(*rates) > self.MAX_RATE_DISAGREEMENT
-                or any(math.hypot(*rate) > self.MAX_HOLD_SPEED for rate in rates)):
+        rates = [
+            tuple((b - a) / self.WINDOW_S for a, b in zip(start, finish))
+            for start, finish in self._aligned_positions
+        ]
+        if (
+            not takeoff_hold
+            or magnitude <= self.MAX_BIAS
+            or math.dist(*rates) > self.MAX_RATE_DISAGREEMENT
+            or any(math.hypot(*rate) > self.MAX_HOLD_SPEED for rate in rates)
+        ):
             self._supported_since = self._support_direction = None
             return self.MAX_BIAS
 
         direction = tuple(v / magnitude for v in target)
-        if (self._support_direction is None
-                or sum(a * b for a, b in zip(direction, self._support_direction)) < .8):
+        if (
+            self._support_direction is None
+            or sum(a * b for a, b in zip(direction, self._support_direction)) < 0.8
+        ):
             self._supported_since, self._support_direction = end, direction
         duration = end - self._supported_since
-        if duration < .4:
+        if duration < 0.4:
             return self.MAX_BIAS
-        if duration < .9:
+        if duration < 0.9:
             return self.ANCHORED_MAX_BIAS
         return min(self.MAX_CONFIRMED_BIAS, max(self.PERSISTENT_MAX_BIAS, magnitude))
 
@@ -113,29 +121,39 @@ class HoverVelocity:
                 return self._reset('inactive')
         elif s['mode'] != 'OFFBOARD' or s['armed'] is not True or s['airborne'] is not True:
             return self._reset('inactive')
-        if not _finite(elapsed) or elapsed < 0 or (
-            self._elapsed is not None and not 0 < elapsed - self._elapsed <= .32
+        if (
+            not _finite(elapsed)
+            or elapsed < 0
+            or (self._elapsed is not None and not 0 < elapsed - self._elapsed <= 0.32)
         ):
             return self._reset('clock_gap')
         v = s['vision_height']
         context = (s['localization_session'], s['odom_epoch'], s['odom_frame'], phase == 'ground')
-        if (not context[0] or context[1] is None or not context[2]
-                or (v['epoch'], v['frame']) != context[1:3]
-                or s['jump_recent'] is not False
-                or any(s[key] is not True for key in ('odom_fresh', 'vision_fresh', 'localisation_ok'))):
+        if (
+            not context[0]
+            or context[1] is None
+            or not context[2]
+            or (v['epoch'], v['frame']) != context[1:3]
+            or s['jump_recent'] is not False
+            or any(s[key] is not True for key in ('odom_fresh', 'vision_fresh', 'localisation_ok'))
+        ):
             return self._reset('localization')
         if self._context is not None and context != self._context:
             return self._reset('context_changed')
         ot, vt, now = s['odom_stamp_s'], v['stamp_s'], s['t']
-        if (not all(map(_finite, (now, ot, vt))) or not -.03 <= now - ot <= .15
-                or not -.03 <= now - vt <= .22 or abs(ot - vt) > .22):
+        if (
+            not all(map(_finite, (now, ot, vt)))
+            or not -0.03 <= now - ot <= 0.15
+            or not -0.03 <= now - vt <= 0.22
+            or abs(ot - vt) > 0.22
+        ):
             return self._reset('source_age')
         velocity = _xy(s['linear_velocity'])
         progress = []
         for stream, stamp, changed in zip((self._odom, self._vision), (ot, vt), self._progress):
             if not stream or stream[-1][0] != stamp:
                 changed = elapsed
-            if elapsed - changed > .25:
+            if elapsed - changed > 0.25:
                 return self._reset('frozen')
             progress.append(changed)
         self._progress = tuple(progress)
@@ -165,28 +183,34 @@ class HoverVelocity:
                 local = (displacement - end_o[axis] + start_o[axis]) / self.WINDOW_S
                 visual = (displacement - end_v[axis] + start_v[axis]) / self.WINDOW_S
                 # Retain only the component supported by both position streams.
-                shared = min(abs(local), abs(visual)) if local * visual > 0 else 0.
+                shared = min(abs(local), abs(visual)) if local * visual > 0 else 0.0
                 measured.append(math.copysign(shared, local))
                 mean_velocity.append(displacement / self.WINDOW_S)
-                target.append(math.copysign(max(0., shared - self.DEAD_ZONE), local))
+                target.append(math.copysign(max(0.0, shared - self.DEAD_ZONE), local))
             # Keep the physical observation independent of the command limiter.
             # Do not subtract a window average from an instantaneous velocity.
             self._window_bias = tuple(measured)
             self._window_velocity = tuple(v - b for v, b in zip(mean_velocity, measured))
-            dt = .05 if self._updated is None else min(.20, end - self._updated)
+            dt = 0.05 if self._updated is None else min(0.20, end - self._updated)
             if dt <= 0:
                 return self._reset('clock_gap')
             self._updated = end
             limit = self._bias_limit(target, end, takeoff_hold and phase == 'hold')
             self._limit_mps = limit
-            alpha = -math.expm1(-dt / .50)
+            alpha = -math.expm1(-dt / 0.50)
             delta = _limit(tuple(alpha * (a - b) for a, b in zip(target, self._bias)), self.MAX_RATE * dt)
             candidate = _limit(tuple(x + d for x, d in zip(self._bias, delta)), limit)
             # Ramp down at the same rate if agreement disappears. Invalid
             # localization goes through _reset and still clears immediately.
             step = _limit(tuple(x - b for x, b in zip(candidate, self._bias)), self.MAX_RATE * dt)
             self._bias = tuple(b + d for b, d in zip(self._bias, step))
-        return dict(status='observed', stamp_s=end, bias_xy_mps=self._bias, positions=self._aligned_positions,
-                    limit_mps=self._limit_mps,
-                    window_bias_xy_mps=self._window_bias, window_velocity_xy_mps=self._window_velocity,
-                    estimate_xy_mps=tuple(x - b for x, b in zip(velocity, self._bias)))
+        return dict(
+            status='observed',
+            stamp_s=end,
+            bias_xy_mps=self._bias,
+            positions=self._aligned_positions,
+            limit_mps=self._limit_mps,
+            window_bias_xy_mps=self._window_bias,
+            window_velocity_xy_mps=self._window_velocity,
+            estimate_xy_mps=tuple(x - b for x, b in zip(velocity, self._bias)),
+        )

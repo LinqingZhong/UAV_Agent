@@ -92,13 +92,16 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': .9,
-            'vz_mps': .02, 'stamp_s': stamp,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 0.9,
+            'vz_mps': 0.02,
+            'stamp_s': stamp,
         }
         message = Msg(
             header=Msg(frame_id=state['odom_frame'], stamp=Msg(to_sec=lambda: stamp)),
             pose=Msg(pose=Msg(position=Msg(x=1, y=2, z=1.1))),
-            twist=Msg(twist=Msg(linear=Msg(x=.3, y=.4, z=.5))),
+            twist=Msg(twist=Msg(linear=Msg(x=0.3, y=0.4, z=0.5))),
         )
         self.ctrl._height_odom_topic = '/robot_sdk/ego_height_odometry'
         self.ctrl._height_odom_pub = Mock()
@@ -107,14 +110,14 @@ class EgoTest(unittest.TestCase):
             self.ctrl._on_height_odometry(message)
             adapted = self.ctrl._height_odom_pub.publish.call_args.args[0]
             self.assertEqual((adapted.pose.pose.position.x, adapted.pose.pose.position.y), (1, 2))
-            self.assertEqual(adapted.pose.pose.position.z, .9)
-            self.assertEqual(adapted.twist.twist.linear.z, .02)
-            self.assertEqual(adapted.twist.twist.linear.x, .3)
+            self.assertEqual(adapted.pose.pose.position.z, 0.9)
+            self.assertEqual(adapted.twist.twist.linear.z, 0.02)
+            self.assertEqual(adapted.twist.twist.linear.x, 0.3)
             self.assertEqual(message.pose.pose.position.z, 1.1)
             self.assertTrue(self.ctrl._planner_ready(state, time.time(), time.monotonic()))
-            self.ctrl._height_odom_updated -= .26
+            self.ctrl._height_odom_updated -= 0.26
             self.assertFalse(self.ctrl._planner_ready(state, time.time(), time.monotonic()))
-            state['vision_height']['stamp_s'] -= .26
+            state['vision_height']['stamp_s'] -= 0.26
             self.ctrl._on_height_odometry(message)
             state['vision_height'] = None
             self.ctrl._on_height_odometry(message)
@@ -148,18 +151,17 @@ class EgoTest(unittest.TestCase):
     def test_global_curve_reserves_tracking_room_inside_both_hard_height_limits(self):
         # Flight regression: world reference .798 m was legal in [.50, .80],
         # but a small tracking overshoot then crossed the hard .80 m limit.
-        bounds = dict(origin=[0, 0, -.1], heading=0,
-                      min_m=[None, None, .60], max_m=[None, None, .90])
-        for excursion in (.148, -.148):
+        bounds = dict(origin=[0, 0, -0.1], heading=0, min_m=[None, None, 0.60], max_m=[None, None, 0.90])
+        for excursion in (0.148, -0.148):
             with self.subTest(excursion=excursion):
-                self.pose(0, 0, z=.65)
-                self.robot.set_goal(.5, 0, .65, trajectory_bounds=bounds)
-                accepted = trajectory(1, time.time() - .01, 0, vx=.25)
-                accepted.coef_z[-1] = .65
+                self.pose(0, 0, z=0.65)
+                self.robot.set_goal(0.5, 0, 0.65, trajectory_bounds=bounds)
+                accepted = trajectory(1, time.time() - 0.01, 0, vx=0.25)
+                accepted.coef_z[-1] = 0.65
                 active = self.ctrl._active = Polynomial(accepted)
                 self.ctrl._request.state = 'executing'
-                candidate = trajectory(2, self.new_trajectory_time(), 0, vx=.25)
-                candidate.coef_z = [0, 0, 0, -excursion, 2 * excursion, .65]
+                candidate = trajectory(2, self.new_trajectory_time(), 0, vx=0.25)
+                candidate.coef_z = [0, 0, 0, -excursion, 2 * excursion, 0.65]
                 self.assertTrue(TrajectoryBounds.parse(bounds).contains_polynomial(Polynomial(candidate)))
                 self.send(candidate)
                 self.assertIsNone(self.ctrl._pending)
@@ -168,11 +170,11 @@ class EgoTest(unittest.TestCase):
                 self.assertIn('tracking reserve', self.ctrl._request.rejection)
 
                 # A genuinely inset replan remains eligible; do not flatten its Z curve.
-                safe = trajectory(3, self.new_trajectory_time(), 0, vx=.25)
-                safe.coef_z = [0, 0, 0, -.09, .18, .65]
+                safe = trajectory(3, self.new_trajectory_time(), 0, vx=0.25)
+                safe.coef_z = [0, 0, 0, -0.09, 0.18, 0.65]
                 self.send(safe)
                 self.assertIsNotNone(self.ctrl._pending)
-                self.assertAlmostEqual(self.ctrl._pending.sample(safe.start_time.to_sec() + 1)[0][2], .74)
+                self.assertAlmostEqual(self.ctrl._pending.sample(safe.start_time.to_sec() + 1)[0][2], 0.74)
 
     def test_motion_failure_names_the_exceeded_limit_and_logs_sample_values(self):
         self.ctrl.max_vel = 0.6
@@ -309,8 +311,10 @@ class EgoTest(unittest.TestCase):
         self.robot.set_goal(0.5, 0, 1.0)
         request = self.ctrl._request
         request.state = 'executing'
-        for i, x in enumerate([.439] * 6 + [.499] + [.441] * 6):
-            state = dict(position=(x, 0., 1.), heading=0., velocity=(0., 0., 0.), odom_stamp_s=1. + i / 10.)
+        for i, x in enumerate([0.439] * 6 + [0.499] + [0.441] * 6):
+            state = dict(
+                position=(x, 0.0, 1.0), heading=0.0, velocity=(0.0, 0.0, 0.0), odom_stamp_s=1.0 + i / 10.0
+            )
             self.ctrl._check_arrival(request, state)
             self.assertEqual(request.state, 'arrived' if i == 12 else 'executing')
 
@@ -321,21 +325,26 @@ class EgoTest(unittest.TestCase):
                 request = self.ctrl._request
                 request.state = 'executing'
                 for stamp in (1.0, 1.08, 1.22):
-                    state = {'position': (0.42, 0, 1), 'heading': 0, 'velocity': (0, 0, 0), 'odom_stamp_s': stamp}
+                    state = {
+                        'position': (0.42, 0, 1),
+                        'heading': 0,
+                        'velocity': (0, 0, 0),
+                        'odom_stamp_s': stamp,
+                    }
                     self.ctrl._check_arrival(request, state)
                 self.assertEqual(request.state, 'arrived' if mode == 'transit' else 'executing')
 
     def test_discontinuous_replan_keeps_valid_active_samples_but_cannot_extend_an_incomplete_plan(self):
-        self.robot.set_goal(.8, 0, 1.)
-        self.send(trajectory(1, self.new_trajectory_time(), 0., .1))
+        self.robot.set_goal(0.8, 0, 1.0)
+        self.send(trajectory(1, self.new_trajectory_time(), 0.0, 0.1))
         self.ctrl._tick()
-        self.send(trajectory(2, self.new_trajectory_time(), .4, -.4))
+        self.send(trajectory(2, self.new_trajectory_time(), 0.4, -0.4))
         self.ctrl._tick()
         self.assertEqual(self.ctrl._active.id, 1)
         self.assertEqual(self.ctrl._request.state, 'executing')
-        self.assertLess(self.spy.last('/mavros/setpoint_raw/local').position.y, .05)
+        self.assertLess(self.spy.last('/mavros/setpoint_raw/local').position.y, 0.05)
         self.assertIn('continuous', self.ctrl._request.rejection)
-        self.ctrl._active = Polynomial(trajectory(1, time.time() - 3., 0., .1))
+        self.ctrl._active = Polynomial(trajectory(1, time.time() - 3.0, 0.0, 0.1))
         self.ctrl._tick()
         self.assertEqual(self.ctrl.navigation_status()['state'], 'failed')
 
@@ -347,10 +356,18 @@ class EgoTest(unittest.TestCase):
         self.ctrl._tick()
         active = self.ctrl._request
         state = self.robot.state()
-        context = dict(session=state['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch'])
+        context = dict(
+            session=state['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch']
+        )
         queued = self.robot.set_goal(
-            0.5 + 0.25, 0.0, 1.0, arrival_mode='transit', queue_successor=True,
-            expected_goal_id=first['id'], map_context=context, trajectory_bounds=bounds,
+            0.5 + 0.25,
+            0.0,
+            1.0,
+            arrival_mode='transit',
+            queue_successor=True,
+            expected_goal_id=first['id'],
+            map_context=context,
+            trajectory_bounds=bounds,
         )
         self.assertEqual(self.ctrl.current_goal()['id'], first['id'])
 
@@ -377,10 +394,17 @@ class EgoTest(unittest.TestCase):
         self.send(trajectory(1, self.new_trajectory_time(), 0.2, vx=0.15))
         self.ctrl._tick()
         state = self.robot.state()
-        context = dict(session=state['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch'])
+        context = dict(
+            session=state['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch']
+        )
         self.robot.set_goal(
-            0.75, 0.0, 1.0, arrival_mode='transit', queue_successor=True,
-            expected_goal_id=first['id'], map_context=context,
+            0.75,
+            0.0,
+            1.0,
+            arrival_mode='transit',
+            queue_successor=True,
+            expected_goal_id=first['id'],
+            map_context=context,
         )
         self.ctrl._successor.plan_by = time.monotonic() - 0.01
         self.ctrl._tick()
@@ -397,37 +421,48 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         self.ctrl._flight_height_offset = 0.6
-        state['vision_height'] = dict(frame=state['odom_frame'], epoch=state['odom_epoch'], z=1., vz_mps=0.)
+        state['vision_height'] = dict(frame=state['odom_frame'], epoch=state['odom_epoch'], z=1.0, vz_mps=0.0)
         with patch.object(self.robot.tele, 'snapshot', side_effect=lambda: dict(state)):
-            first = self.robot.set_goal(.5, 0, 1., arrival_mode='transit')
-            self.send(trajectory(1, self.new_trajectory_time(), .2, vx=.15))
+            first = self.robot.set_goal(0.5, 0, 1.0, arrival_mode='transit')
+            self.send(trajectory(1, self.new_trajectory_time(), 0.2, vx=0.15))
             self.ctrl._tick()
             live = self.robot.state()
-            context = dict(session=live['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch'])
-            successor = self.robot.set_goal(.75, 0, 1., arrival_mode='transit', queue_successor=True,
-                                            expected_goal_id=first['id'], map_context=context)
-            stamp = max(self.new_trajectory_time(), self.ctrl._successor.issued+.00001)
+            context = dict(
+                session=live['localization_session'], frame=state['odom_frame'], epoch=state['odom_epoch']
+            )
+            successor = self.robot.set_goal(
+                0.75,
+                0,
+                1.0,
+                arrival_mode='transit',
+                queue_successor=True,
+                expected_goal_id=first['id'],
+                map_context=context,
+            )
+            stamp = max(self.new_trajectory_time(), self.ctrl._successor.issued + 0.00001)
             p, v, a = self.ctrl._active.sample(stamp)
-            self.send(trajectory(2, stamp, p[0], v[0], a[0], duration=(.75-p[0])/v[0]))
-            with (patch.object(self.ctrl, '_sweep_issue', return_value=None) as sweep,
-                  patch.object(self.ctrl._ros.Time, 'now', return_value=Msg(to_sec=lambda: stamp+.001))):
+            self.send(trajectory(2, stamp, p[0], v[0], a[0], duration=(0.75 - p[0]) / v[0]))
+            with (
+                patch.object(self.ctrl, '_sweep_issue', return_value=None) as sweep,
+                patch.object(self.ctrl._ros.Time, 'now', return_value=Msg(to_sec=lambda: stamp + 0.001)),
+            ):
                 self.ctrl._tick()
             self.assertEqual(self.ctrl.current_goal()['id'], successor['id'])
             self.assertTrue(sweep.called)
             for call in sweep.call_args_list:
-                self.assertAlmostEqual(call.args[0][0][2], 1.)
+                self.assertAlmostEqual(call.args[0][0][2], 1.0)
 
     def test_successor_rejection_names_failed_guards_without_replacing_active_goal(self):
-        self.pose(.2, 0., vx=.15)
-        first = self.robot.set_goal(.5, 0., 1., arrival_mode='transit')
-        self.send(trajectory(1, self.new_trajectory_time(), .2, vx=.15))
+        self.pose(0.2, 0.0, vx=0.15)
+        first = self.robot.set_goal(0.5, 0.0, 1.0, arrival_mode='transit')
+        self.send(trajectory(1, self.new_trajectory_time(), 0.2, vx=0.15))
         self.ctrl._tick()
         active_request, active_trajectory = self.ctrl._request, self.ctrl._active
         state = self.robot.tele.snapshot()
         context = (state['odom_frame'], state['odom_epoch'])
         cases = (
-            ('insufficient_speed', {'velocity': (0., 0., 0.)}, {}),
-            ('outside_handover_area', {'position': (-.1, 0., 1.)}, {}),
+            ('insufficient_speed', {'velocity': (0.0, 0.0, 0.0)}, {}),
+            ('outside_handover_area', {'position': (-0.1, 0.0, 1.0)}, {}),
             ('not_executing', {}, {'state': 'planning'}),
             ('not_transit', {}, {'arrival_mode': 'precise'}),
         )
@@ -436,13 +471,29 @@ class EgoTest(unittest.TestCase):
                 for key, value in request_changes.items():
                     setattr(active_request, key, value)
                 try:
-                    with patch.object(self.robot.tele, 'snapshot', return_value={**state, **snapshot_changes}):
+                    with patch.object(
+                        self.robot.tele, 'snapshot', return_value={**state, **snapshot_changes}
+                    ):
                         with self.assertRaisesRegex(RuntimeError, rf'\[{reason}\]') as caught:
-                            self.ctrl._submit(.75, 0., 1., 0., 'world', None, None, 30.,
-                                              arrival_mode='transit', queue_successor=True,
-                                              expected_goal_id=first['id'], expected_localization=context)
-                    self.assertTrue(str(caught.exception).startswith(
-                        'successor requires the active moving transit goal, current map context and matching bounds'))
+                            self.ctrl._submit(
+                                0.75,
+                                0.0,
+                                1.0,
+                                0.0,
+                                'world',
+                                None,
+                                None,
+                                30.0,
+                                arrival_mode='transit',
+                                queue_successor=True,
+                                expected_goal_id=first['id'],
+                                expected_localization=context,
+                            )
+                    self.assertTrue(
+                        str(caught.exception).startswith(
+                            'successor requires the active moving transit goal, current map context and matching bounds'
+                        )
+                    )
                     self.assertIn('handover_distance_m=', str(caught.exception))
                     self.assertIn('horizontal_speed_mps=', str(caught.exception))
                     self.assertIs(self.ctrl._request, active_request)
@@ -520,7 +571,7 @@ class EgoTest(unittest.TestCase):
     def test_gimbal_stale_feedback_is_not_replaced_by_commanded_angle(self):
         self.ctrl._pub_gimbal_angle = Mock()
         self.ctrl._gimbal_pitch = 0
-        self.ctrl._gimbal_feedback = time.monotonic()-1, math.radians(72)
+        self.ctrl._gimbal_feedback = time.monotonic() - 1, math.radians(72)
         state = self.robot.state()
         self.assertIsNone(state['gimbal_pitch'])
         self.assertFalse(state['gimbal']['feedback_fresh'])
@@ -531,7 +582,7 @@ class EgoTest(unittest.TestCase):
         control._GimbalAngle = type('Angle', (Msg,), {'SET_ANGLE': 0})
         control._pub_gimbal_angle = Mock()
         control._pub_gimbal_angle.get_num_connections.return_value = 1
-        control._gimbal_feedback = time.monotonic()-1, 0
+        control._gimbal_feedback = time.monotonic() - 1, 0
 
         def send(_message):
             if control._pub_gimbal_angle.publish.call_count == 2:
@@ -599,8 +650,11 @@ class EgoTest(unittest.TestCase):
         state = self.robot.tele.snapshot()
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], -0.2)
         state['vision_height'] = {
-            'z': 0.82, 'frame': state['odom_frame'], 'epoch': state['odom_epoch'],
-            'stamp_s': state['odom_stamp_s'], 'vz_mps': 0.0,
+            'z': 0.82,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'stamp_s': state['odom_stamp_s'],
+            'vz_mps': 0.0,
         }
         for z in (0.90, 0.94):
             state['position'] = (0.0, 0.0, z)
@@ -623,25 +677,35 @@ class EgoTest(unittest.TestCase):
         c._horizontal_compensation.enabled = True
         state = self.robot.tele.snapshot()
         frame, epoch = state['odom_frame'], state['odom_epoch']
-        c._vision_ground = (frame, epoch, 0.)
-        c._z_lock = 1.
-        ref = c._hold = dict(x=0., y=0., z=1., yaw=0.)
+        c._vision_ground = (frame, epoch, 0.0)
+        c._z_lock = 1.0
+        ref = c._hold = dict(x=0.0, y=0.0, z=1.0, yaw=0.0)
         c._settled_hold = (ref, epoch, frame)
-        state.update(vision_fresh=True, position=(.054, 0., 1.), vision_height=dict(
-            z=1., frame=frame, epoch=epoch, stamp_s=state['odom_stamp_s'], vz_mps=0., position=(.054, 0., 1.)))
+        state.update(
+            vision_fresh=True,
+            position=(0.054, 0.0, 1.0),
+            vision_height=dict(
+                z=1.0,
+                frame=frame,
+                epoch=epoch,
+                stamp_s=state['odom_stamp_s'],
+                vz_mps=0.0,
+                position=(0.054, 0.0, 1.0),
+            ),
+        )
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
-            self.robot.set_goal(.054, 0, 1, yaw=math.pi / 4, turn_only=True)
+            self.robot.set_goal(0.054, 0, 1, yaw=math.pi / 4, turn_only=True)
             self.assertIs(c._hold, ref)
-            self.assertEqual(c._request.xyz, (0., 0., 1.))
-            for x, paused in ((.083, True), (.061, True), (.045, False)):
-                state['position'] = (x, 0., 1.)
-                c._last_out = time.monotonic() - .05
+            self.assertEqual(c._request.xyz, (0.0, 0.0, 1.0))
+            for x, paused in ((0.083, True), (0.061, True), (0.045, False)):
+                state['position'] = (x, 0.0, 1.0)
+                c._last_out = time.monotonic() - 0.05
                 c._tick()
                 self.assertEqual(c._request.turn_paused, paused)
-                self.assertEqual(c._hold['yaw'] == 0., paused)
-                self.assertEqual(c._hold['x'], 0.)
+                self.assertEqual(c._hold['yaw'] == 0.0, paused)
+                self.assertEqual(c._hold['x'], 0.0)
             # Only 7 cm from the hold, but 12.4 cm from the actual turn start.
-            state['position'] = (-.07, 0., 1.)
+            state['position'] = (-0.07, 0.0, 1.0)
             c._tick()
             self.assertIn('horizontal drift limit', c.navigation_status()['error'])
 
@@ -673,7 +737,7 @@ class EgoTest(unittest.TestCase):
         self.pose(0.07, 0)
         self.robot.hover()
         self.robot.set_goal(0.07, 0, 1, yaw=math.pi, turn_only=True)
-        self.assertAlmostEqual(self.ctrl._request.xyz[0], .07)
+        self.assertAlmostEqual(self.ctrl._request.xyz[0], 0.07)
 
     def test_in_place_turn_runs_altitude_compensation_without_moving_hold_anchor(self):
         self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
@@ -705,7 +769,10 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.12, 'vz_mps': 0.13,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 1.12,
+            'vz_mps': 0.13,
         }
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
             self.ctrl._tick()
@@ -724,7 +791,10 @@ class EgoTest(unittest.TestCase):
         self.ctrl._flight_height_offset = 0.09
         state['position'] = (0, 0, 1.18)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.0, 'vz_mps': 0.0,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 1.0,
+            'vz_mps': 0.0,
         }
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
             self.ctrl._tick()
@@ -739,27 +809,30 @@ class EgoTest(unittest.TestCase):
         state = self.robot.tele.snapshot()
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
-        state['velocity'] = (0, 0, -.10)
-        state['vision_height'] = dict(frame=state['odom_frame'], epoch=state['odom_epoch'],
-                                      z=1., vz_mps=.07)
-        hold = dict(x=.3, y=.2, z=1., yaw=0.)
-        now = 0.
+        state['velocity'] = (0, 0, -0.10)
+        state['vision_height'] = dict(
+            frame=state['odom_frame'], epoch=state['odom_epoch'], z=1.0, vz_mps=0.07
+        )
+        hold = dict(x=0.3, y=0.2, z=1.0, yaw=0.0)
+        now = 0.0
         with patch('robot_sdk.owl.native.time.monotonic', side_effect=lambda: now):
             # Allow the slow bias estimator to settle; planner feed-forward
             # and the acceleration command must survive the adapter unchanged.
             for _ in range(240):
-                self.ctrl._publish(hold, velocity=(.2, .1, .07), acceleration=(.01, .02, -.03), s=state)
-                now += .05
+                self.ctrl._publish(hold, velocity=(0.2, 0.1, 0.07), acceleration=(0.01, 0.02, -0.03), s=state)
+                now += 0.05
             command = self.spy.last('/mavros/setpoint_raw/local')
             self.assertEqual(command.type_mask, command.IGNORE_YAW_RATE)
-            self.assertAlmostEqual(command.velocity.z, -.10, delta=.0001)
-            self.assertAlmostEqual(command.velocity.x, -.1)
-            self.assertAlmostEqual(command.velocity.y, .2)
-            self.assertAlmostEqual(command.acceleration_or_force.z, -.03)
+            self.assertAlmostEqual(command.velocity.z, -0.10, delta=0.0001)
+            self.assertAlmostEqual(command.velocity.x, -0.1)
+            self.assertAlmostEqual(command.velocity.y, 0.2)
+            self.assertAlmostEqual(command.acceleration_or_force.z, -0.03)
             self.ctrl._publish(hold, s=state)
-            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').velocity.z, -.17, delta=.0001)
-            self.ctrl._publish(hold, velocity=(.2, .1, .07), s=state)
-            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').velocity.z, .07)
+            self.assertAlmostEqual(
+                self.spy.last('/mavros/setpoint_raw/local').velocity.z, -0.17, delta=0.0001
+            )
+            self.ctrl._publish(hold, velocity=(0.2, 0.1, 0.07), s=state)
+            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').velocity.z, 0.07)
 
     def test_height_bounds_use_map_datum_for_compensated_commands(self):
         self.pose(0, 0, z=1.10)
@@ -767,14 +840,17 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.0, 'vz_mps': 0.0,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 1.0,
+            'vz_mps': 0.0,
         }
-        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
-            self.robot.set_goal(.6, 0, 1, trajectory_bounds=bounds)
-            self.ctrl._active = Polynomial(trajectory(1, time.time() - .25, 0, vx=.3))
+            self.robot.set_goal(0.6, 0, 1, trajectory_bounds=bounds)
+            self.ctrl._active = Polynomial(trajectory(1, time.time() - 0.25, 0, vx=0.3))
             self.ctrl._request.state = 'executing'
-            self.ctrl._z_trim = .17
+            self.ctrl._z_trim = 0.17
             self.ctrl._tick()
             self.assertEqual(self.ctrl._request.state, 'executing')
             self.assertGreater(self.spy.last('/mavros/setpoint_raw/local').position.z, 1.15)
@@ -798,12 +874,15 @@ class EgoTest(unittest.TestCase):
                 self.ctrl._global_height_difference_action = 'record'
                 state['position'] = (0, 0, 1.2)
                 state['vision_height'] = {
-                    'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.0, 'vz_mps': 0.0,
+                    'frame': state['odom_frame'],
+                    'epoch': state['odom_epoch'],
+                    'z': 1.0,
+                    'vz_mps': 0.0,
                 }
-                bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
+                bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
                 with patch.object(self.robot.tele, 'snapshot', return_value=state):
-                    self.robot.set_goal(.6, 0, 1, trajectory_bounds=bounds)
-                    self.ctrl._active = Polynomial(trajectory(1, time.time() - .25, 0, vx=.3))
+                    self.robot.set_goal(0.6, 0, 1, trajectory_bounds=bounds)
+                    self.ctrl._active = Polynomial(trajectory(1, time.time() - 0.25, 0, vx=0.3))
                     self.ctrl._request.state = 'executing'
                     with self.assertLogs('rosout.robot_sdk.ego', level='WARNING') as logs:
                         self.ctrl._tick()
@@ -811,7 +890,7 @@ class EgoTest(unittest.TestCase):
                     status = self.ctrl.navigation_status()
                     self.assertEqual(status['state'], 'executing')
                     self.assertTrue(status['height_difference']['exceeded'])
-                    self.assertAlmostEqual(status['height_difference']['max_abs_deviation_m'], .2)
+                    self.assertAlmostEqual(status['height_difference']['max_abs_deviation_m'], 0.2)
                     if failure == 'stale':
                         state['vision_height'] = None
                     else:
@@ -821,7 +900,7 @@ class EgoTest(unittest.TestCase):
                 self.assertEqual(self.ctrl.navigation_status()['failure_reason'], expected)
 
     def test_global_record_policy_does_not_change_local_or_unbounded_navigation(self):
-        for bounds in (None, dict(origin=[0, 0, 0], heading=0, min_m=[-1, -1, .5], max_m=[2, 2, 1.5])):
+        for bounds in (None, dict(origin=[0, 0, 0], heading=0, min_m=[-1, -1, 0.5], max_m=[2, 2, 1.5])):
             with self.subTest(bounds=bounds):
                 state = self.robot.tele.snapshot()
                 self.ctrl.flight_height_reference = 'vision'
@@ -829,10 +908,13 @@ class EgoTest(unittest.TestCase):
                 self.ctrl._global_height_difference_action = 'record'
                 state['position'] = (0, 0, 1.2)
                 state['vision_height'] = {
-                    'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.0, 'vz_mps': 0.0,
+                    'frame': state['odom_frame'],
+                    'epoch': state['odom_epoch'],
+                    'z': 1.0,
+                    'vz_mps': 0.0,
                 }
                 with patch.object(self.robot.tele, 'snapshot', return_value=state):
-                    self.robot.set_goal(.6, 0, 1, trajectory_bounds=bounds)
+                    self.robot.set_goal(0.6, 0, 1, trajectory_bounds=bounds)
                     self.ctrl._tick()
                 status = self.ctrl.navigation_status()
                 self.assertEqual(status['failure_reason'], 'localization_unavailable')
@@ -850,63 +932,65 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         self.ctrl._global_height_difference_action = 'record'
-        state['position'] = (0, 0, .25)
-        state['vision_height'] = dict(frame=state['odom_frame'], epoch=state['odom_epoch'],
-                                      z=1., vz_mps=0.)
-        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
+        state['position'] = (0, 0, 0.25)
+        state['vision_height'] = dict(frame=state['odom_frame'], epoch=state['odom_epoch'], z=1.0, vz_mps=0.0)
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
-            self.robot.set_goal(.6, 0, 1., trajectory_bounds=bounds)
-            self.ctrl._active = Polynomial(trajectory(1, time.time() - .25, 0, vx=.3))
+            self.robot.set_goal(0.6, 0, 1.0, trajectory_bounds=bounds)
+            self.ctrl._active = Polynomial(trajectory(1, time.time() - 0.25, 0, vx=0.3))
             self.ctrl._request.state = 'executing'
             self.ctrl._tick()
             self.assertEqual(self.ctrl._request.state, 'executing')
-            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').position.z, .25)
-            self.assertAlmostEqual(self.ctrl._z_trim, 0.)
-            state['vision_height']['z'] = .84
+            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').position.z, 0.25)
+            self.assertAlmostEqual(self.ctrl._z_trim, 0.0)
+            state['vision_height']['z'] = 0.84
             self.ctrl._tick()
         self.assertEqual(self.ctrl.navigation_status()['failure_reason'], 'trajectory_bounds_violation')
 
     def test_height_bounds_reject_legacy_compensated_command_outside_band(self):
-        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
-        self.robot.set_goal(.3, 0, 1, trajectory_bounds=bounds)
-        self.ctrl._active = Polynomial(trajectory(1, time.time() - 1, .3, duration=.5))
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
+        self.robot.set_goal(0.3, 0, 1, trajectory_bounds=bounds)
+        self.ctrl._active = Polynomial(trajectory(1, time.time() - 1, 0.3, duration=0.5))
         self.ctrl._request.state = 'executing'
-        self.pose(.3, 0)
-        self.ctrl._z_trim = .17
+        self.pose(0.3, 0)
+        self.ctrl._z_trim = 0.17
         self.ctrl._tick()
         self.assertEqual(self.ctrl.navigation_status()['failure_reason'], 'trajectory_bounds_violation')
 
     def test_height_bounds_limit_compensation_and_unwind_integral(self):
-        self.pose(0, 0, z=.90)
+        self.pose(0, 0, z=0.90)
         state = self.robot.tele.snapshot()
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.0, 'vz_mps': 0.0,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 1.0,
+            'vz_mps': 0.0,
         }
-        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
-            self.robot.set_goal(.6, 0, 1, trajectory_bounds=bounds)
-            self.ctrl._active = Polynomial(trajectory(1, time.time() - .25, 0, vx=.3))
+            self.robot.set_goal(0.6, 0, 1, trajectory_bounds=bounds)
+            self.ctrl._active = Polynomial(trajectory(1, time.time() - 0.25, 0, vx=0.3))
             self.ctrl._request.state = 'executing'
-            self.ctrl._z_trim = .17
+            self.ctrl._z_trim = 0.17
             self.ctrl._tick()
             self.assertEqual(self.ctrl._request.state, 'executing')
             self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').position.z, 1.05)
-            self.assertAlmostEqual(self.ctrl._z_trim, .15)
+            self.assertAlmostEqual(self.ctrl._z_trim, 0.15)
 
             # Reproduce a negative takeoff trim carried into the first global survey leg.
-            state['position'] = (0, 0, .97)
-            self.ctrl._z_trim = -.18
+            state['position'] = (0, 0, 0.97)
+            self.ctrl._z_trim = -0.18
             self.ctrl._tick()
             self.assertEqual(self.ctrl._request.state, 'executing')
-            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').position.z, .82)
+            self.assertAlmostEqual(self.spy.last('/mavros/setpoint_raw/local').position.z, 0.82)
 
             # The next cycle must recover instead of retaining a saturated integral.
-            state['vision_height']['z'] = .95
-            state['position'] = (0, 0, .92)
+            state['vision_height']['z'] = 0.95
+            state['position'] = (0, 0, 0.92)
             self.ctrl._tick()
-            self.assertGreater(self.spy.last('/mavros/setpoint_raw/local').position.z, .82)
+            self.assertGreater(self.spy.last('/mavros/setpoint_raw/local').position.z, 0.82)
 
             # Never clip an out-of-bounds trajectory into an apparently valid command.
             self.ctrl._active = None
@@ -920,11 +1004,14 @@ class EgoTest(unittest.TestCase):
         self.ctrl.flight_height_reference = 'vision'
         self.ctrl._vision_ground = (state['odom_frame'], state['odom_epoch'], 0.0)
         state['vision_height'] = {
-            'frame': state['odom_frame'], 'epoch': state['odom_epoch'], 'z': 1.10, 'vz_mps': 0.0,
+            'frame': state['odom_frame'],
+            'epoch': state['odom_epoch'],
+            'z': 1.10,
+            'vz_mps': 0.0,
         }
-        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, .85], max_m=[None, None, 1.15])
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
-            self.robot.set_goal(.6, 0, 1.10, trajectory_bounds=bounds)
+            self.robot.set_goal(0.6, 0, 1.10, trajectory_bounds=bounds)
             self.ctrl._z_lock = None
             self.ctrl.hover()
         self.assertAlmostEqual(self.ctrl._hold['z'], 1.10)

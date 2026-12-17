@@ -102,8 +102,10 @@ class _TakeoffXY:
     @staticmethod
     def _points(s):
         points = (tuple(s['position'][:2]), tuple((s['vision_height'].get('position') or ())[:2]))
-        if any(len(p) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in p)
-               for p in points):
+        if any(
+            len(p) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in p)
+            for p in points
+        ):
             raise SafetyError('invalid takeoff horizontal position')
         return points
 
@@ -112,15 +114,16 @@ class _TakeoffXY:
         # displacement in a rolling window, advancing only on fresh timestamps.
         points = self._points(s)
         stamps = (s['odom_stamp_s'], s['vision_height']['stamp_s'])
-        self.displacements = tuple(tuple(b - a for a, b in zip(origin, point))
-                                   for origin, point in zip(self.origins, points))
+        self.displacements = tuple(
+            tuple(b - a for a, b in zip(origin, point)) for origin, point in zip(self.origins, points)
+        )
         self.radius = max(math.hypot(*delta) for delta in self.displacements)
         rows = self.samples
         if not all(t and math.isfinite(t) for t in stamps):
             rows.clear()
             self.spread = 0.0
             return False
-        if rows and any(not 0 <= t - prev <= .25 for t, prev in zip(stamps, rows[-1][0])):
+        if rows and any(not 0 <= t - prev <= 0.25 for t, prev in zip(stamps, rows[-1][0])):
             rows.clear()
         if not rows or stamps != rows[-1][0]:
             rows.append((stamps, points, self.radius))
@@ -128,8 +131,10 @@ class _TakeoffXY:
             rows.popleft()
         self.spread = self._spread(rows)
         inside = all(radius <= TAKEOFF_XY_RADIUS_M for _, _, radius in rows)
-        return inside and self.spread <= TAKEOFF_XY_SPREAD_M and all(
-            t - old >= TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0])
+        return (
+            inside
+            and self.spread <= TAKEOFF_XY_SPREAD_M
+            and all(t - old >= TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0]))
         )
 
     @staticmethod
@@ -146,11 +151,14 @@ class _TakeoffXY:
             return False
         stamps = rows[-1][0]
         aligned = correction['aligned_stamp_s']
-        if (aligned is None or not all(abs(stamp - aligned) <= .22 for stamp in stamps)
-                or not math.hypot(*correction['aligned_lio_minus_px4_m']) <= TAKEOFF_XY_SPREAD_M
-                or math.dist(*self.displacements) > TAKEOFF_XY_SPREAD_M
-                or any(t - old < TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0]))
-                or any(radius >= TAKEOFF_XY_RECOVERY_LIMIT_M for _, _, radius in rows)):
+        if (
+            aligned is None
+            or not all(abs(stamp - aligned) <= 0.22 for stamp in stamps)
+            or not math.hypot(*correction['aligned_lio_minus_px4_m']) <= TAKEOFF_XY_SPREAD_M
+            or math.dist(*self.displacements) > TAKEOFF_XY_SPREAD_M
+            or any(t - old < TAKEOFF_XY_WINDOW_S for t, old in zip(stamps, rows[0][0]))
+            or any(radius >= TAKEOFF_XY_RECOVERY_LIMIT_M for _, _, radius in rows)
+        ):
             return False
         recent = []
         for row in reversed(rows):
@@ -163,7 +171,7 @@ class _TakeoffXY:
             all(len({r[0][i] for r in recent}) >= 5 for i in (0, 1))
             and all(math.hypot(radius, height_error) <= TAKEOFF_XY_RADIUS_M for _, _, radius in recent)
             and self._spread(recent) <= TAKEOFF_XY_SPREAD_M / 2
-            and all(math.dist(a, b) <= .01 for a, b in zip(recent[0][1], recent[-1][1]))
+            and all(math.dist(a, b) <= 0.01 for a, b in zip(recent[0][1], recent[-1][1]))
         )
 
 
@@ -423,8 +431,7 @@ class NativeControl:
             pubs, _, _ = rosgraph.Master('/robot_sdk').getSystemState()
             topic = getattr(self._pub, 'resolved_name', topics.t('setpoint_raw'))
             self._conflicts = {
-                name for path, names in pubs if path == topic
-                for name in names if name in VENDOR_CONTROLLERS
+                name for path, names in pubs if path == topic for name in names if name in VENDOR_CONTROLLERS
             }
         except Exception as exc:
             if required:
@@ -436,7 +443,8 @@ class NativeControl:
         self._scan_conflicts(required=True)
         if self._conflicts:
             raise SafetyError(
-                'takeoff: conflicting setpoint publishers: ' + ', '.join(sorted(self._conflicts))
+                'takeoff: conflicting setpoint publishers: '
+                + ', '.join(sorted(self._conflicts))
                 + '; restart the SDK on the ground after vendor startup completes'
             )
 
@@ -724,7 +732,10 @@ class NativeControl:
                 z = self._trim_altitude(hold['z'], s['position'][2], dt)
             else:
                 z = self._physical_altitude_command(
-                    hold['z'], s.get('vision_height'), dt, controller_z=s['position'][2],
+                    hold['z'],
+                    s.get('vision_height'),
+                    dt,
+                    controller_z=s['position'][2],
                 )
             hold = dict(hold, z=z)
             if self._settled_hold_valid(s):
@@ -754,7 +765,9 @@ class NativeControl:
         self._z_trim = max(-limit, min(limit, self._z_trim + ALT_TRIM_K * error * dt))
         return reference_z + self._z_trim
 
-    def _physical_altitude_command(self, reference_z, vision, dt, *, command_z_limits=None, controller_z=None):
+    def _physical_altitude_command(
+        self, reference_z, vision, dt, *, command_z_limits=None, controller_z=None
+    ):
         offset = controller_z - vision['z'] if vision is not None and controller_z is not None else 0.0
         controller_reference = reference_z + offset
         correction = self._z_trim
@@ -795,20 +808,29 @@ class NativeControl:
         reference = self.height_reference_status(s) if s is not None else None
         vision = s.get('vision_height') if s is not None else None
         if not (
-            position_control and reference and reference['ready']
-            and s['armed'] and s['mode'] == 'OFFBOARD' and s.get('odom_fresh')
+            position_control
+            and reference
+            and reference['ready']
+            and s['armed']
+            and s['mode'] == 'OFFBOARD'
+            and s.get('odom_fresh')
             and (
                 (not self._landing and self._landing_hold is None)
                 or (self._landing_hold == 'active' and self._settled_hold_valid(s))
             )
             and vision['vz_mps'] is not None
-            and math.isfinite(vision['vz_mps']) and math.isfinite(s['velocity'][2])
+            and math.isfinite(vision['vz_mps'])
+            and math.isfinite(s['velocity'][2])
         ):
             self._height_velocity_bias = 0.0
             self._height_velocity_at = None
             return 0.0
         now = time.monotonic()
-        dt = min(0.1, max(0.0, now - self._height_velocity_at)) if self._height_velocity_at is not None else 0.0
+        dt = (
+            min(0.1, max(0.0, now - self._height_velocity_at))
+            if self._height_velocity_at is not None
+            else 0.0
+        )
         self._height_velocity_at = now
         # Fade in after leaving the floor; do not react to rotor vibration on the ground.
         blend = max(0.0, min(1.0, (reference['height_m'] - 0.1) / 0.2))
@@ -818,20 +840,31 @@ class NativeControl:
         # back to the original slow path, never to instantaneous cancellation.
         matched = vision.get('window_vz_mps')
         visual = vision.get('window_vision_vz_mps', vision['vz_mps'])
-        aligned = (matched is not None and math.isfinite(matched)
-                   and visual is not None and math.isfinite(visual))
+        aligned = (
+            matched is not None and math.isfinite(matched) and visual is not None and math.isfinite(visual)
+        )
         residual = matched - visual if aligned else difference
         tau = ALIGNED_VZ_BIAS_TAU_S if aligned else PHYSICAL_VZ_BIAS_TAU_S
         target = blend * residual
         # Follow a changing bias earlier only when the matched interval shows
         # motion away from a stationary height lock and the bias update would
         # oppose that motion. Do not increase gain on a climb or a handover.
-        if (aligned and not self._landing and self._landing_hold is None
-                and self._settled_hold_valid(s) and getattr(self, '_request', None) is None):
+        if (
+            aligned
+            and not self._landing
+            and self._landing_hold is None
+            and self._settled_hold_valid(s)
+            and getattr(self, '_request', None) is None
+        ):
             error = vision['z'] - self._z_lock
             change = target - self._height_velocity_bias
-            if (.012 <= abs(error) <= .06 and abs(visual) >= .01 and error * visual > 0
-                    and abs(change) >= .015 and change * error < 0):
+            if (
+                0.012 <= abs(error) <= 0.06
+                and abs(visual) >= 0.01
+                and error * visual > 0
+                and abs(change) >= 0.015
+                and change * error < 0
+            ):
                 tau = HOLD_VZ_BIAS_TAU_S
         step = PHYSICAL_VZ_BIAS_RATE_MPS2 * dt
         delta = -math.expm1(-dt / tau) * (target - self._height_velocity_bias)
@@ -844,9 +877,15 @@ class NativeControl:
                 'height_velocity controller_vz_mps=%.3f vision_vz_mps=%.3f '
                 'difference_mps=%.3f correction_mps=%.3f height_m=%.3f aligned=%s residual_mps=%.3f '
                 'tau_s=%.2f remaining_mps=%.3f',
-                s['velocity'][2], vision['vz_mps'], difference,
-                self._height_velocity_bias, reference['height_m'], aligned, residual,
-                tau, residual - self._height_velocity_bias,
+                s['velocity'][2],
+                vision['vz_mps'],
+                difference,
+                self._height_velocity_bias,
+                reference['height_m'],
+                aligned,
+                residual,
+                tau,
+                residual - self._height_velocity_bias,
             )
             self._height_velocity_log_at = now + 0.5
         return self._height_velocity_bias
@@ -891,17 +930,24 @@ class NativeControl:
             vx, vy, vz = world_to_map(*velocity)
             m.velocity.x, m.velocity.y, m.velocity.z = vx, vy, vz
         m.velocity.z += self._height_velocity_correction(
-            s, position_control=velocity is None or acceleration is not None,
+            s,
+            position_control=velocity is None or acceleration is not None,
         )
         horizontal = self._horizontal_compensation.update(
             dict(s, height_reference=self.height_reference_status(s)) if s is not None else {},
-            time.monotonic(), self._hold,
-            allowed=(velocity is None and acceleration is None and self._goal is None
-                     and self._vel is None and not self.yaw_runaway
-                     and self.flight_height_reference == 'vision'),
+            time.monotonic(),
+            self._hold,
+            allowed=(
+                velocity is None
+                and acceleration is None
+                and self._goal is None
+                and self._vel is None
+                and not self.yaw_runaway
+                and self.flight_height_reference == 'vision'
+            ),
             handing_over=self._landing or self._landing_hold is not None,
         )
-        hx, hy, _ = world_to_map(*horizontal, 0.)
+        hx, hy, _ = world_to_map(*horizontal, 0.0)
         m.velocity.x += hx
         m.velocity.y += hy
         ax, ay, az = world_to_map(*acceleration) if acceleration is not None else (0.0, 0.0, 0.0)
@@ -1089,7 +1135,9 @@ class NativeControl:
                 raise ControlError('takeoff interrupted by a flight mode or arming change')
             if not s['localisation_ok']:
                 if reference is not None:
-                    self._abort_takeoff_with_land(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)})')
+                    self._abort_takeoff_with_land(
+                        f'takeoff: localisation lost ({Telemetry.why_not_localised(s)})'
+                    )
                 self.hover()
                 raise SafetyError(f'takeoff: localisation lost ({Telemetry.why_not_localised(s)}), holding')
             measured_z, sample_stamp = s['position'][2], s.get('odom_stamp_s') or s['t']
@@ -1109,7 +1157,8 @@ class NativeControl:
                 # the bounded velocity correction saturated before the height limit.
                 # Require persistence to tolerate the trailing LiDAR derivative.
                 disagreement = (
-                    measured_z - z0 > 0.2 and measured_vz is not None
+                    measured_z - z0 > 0.2
+                    and measured_vz is not None
                     and abs(s['velocity'][2] - measured_vz) > TAKEOFF_VZ_DISAGREEMENT_MPS
                 )
                 if disagreement:
@@ -1143,9 +1192,11 @@ class NativeControl:
                     self._abort_takeoff_with_land(str(exc))
                 if xy_deadline is None:
                     xy_ready = False
-                diagnostic = (f'xy_radius_m={xy.radius:.3f} xy_spread_m={xy.spread:.3f} '
-                              f'xy_action={xy_action} '
-                              f'xy_ready={xy_ready} {diagnostic}')
+                diagnostic = (
+                    f'xy_radius_m={xy.radius:.3f} xy_spread_m={xy.spread:.3f} '
+                    f'xy_action={xy_action} '
+                    f'xy_ready={xy_ready} {diagnostic}'
+                )
                 # The publisher and the takeoff loop sample independently. A
                 # single over-limit frame seen by either must survive the next
                 # in-bounds frame and preempt the settle/warning timeout.
@@ -1158,15 +1209,23 @@ class NativeControl:
                     )
                 if now >= next_height_log or (xy_deadline is not None and now >= xy_deadline):
                     correction = self._horizontal_compensation.status()
-                    LOGGER.info('takeoff_xy px4_delta_m=%s lio_delta_m=%s status=%s return_mps=%s output_mps=%s '
-                                'aligned_gap_m=%s px4_vxy_mps=%s bias_mps=%s stage_mps=%.3f skew_s=%.3f '
-                                'window_bias_mps=%s corrected_window_vxy_mps=%s return_allocated_mps=%s',
-                                *xy.displacements, correction['status'], correction['return_target_xy_mps'],
-                                correction['feedforward_xy_mps'], correction['aligned_lio_minus_px4_m'],
-                                s['velocity'][:2], correction['bias_xy_mps'], correction['stage_limit_mps'],
-                                (s['odom_stamp_s'] or math.nan) - sample_stamp,
-                                correction['window_bias_xy_mps'], correction['window_velocity_xy_mps'],
-                                correction['return_allocated_xy_mps'])
+                    LOGGER.info(
+                        'takeoff_xy px4_delta_m=%s lio_delta_m=%s status=%s return_mps=%s output_mps=%s '
+                        'aligned_gap_m=%s px4_vxy_mps=%s bias_mps=%s stage_mps=%.3f skew_s=%.3f '
+                        'window_bias_mps=%s corrected_window_vxy_mps=%s return_allocated_mps=%s',
+                        *xy.displacements,
+                        correction['status'],
+                        correction['return_target_xy_mps'],
+                        correction['feedforward_xy_mps'],
+                        correction['aligned_lio_minus_px4_m'],
+                        s['velocity'][:2],
+                        correction['bias_xy_mps'],
+                        correction['stage_limit_mps'],
+                        (s['odom_stamp_s'] or math.nan) - sample_stamp,
+                        correction['window_bias_xy_mps'],
+                        correction['window_velocity_xy_mps'],
+                        correction['return_allocated_xy_mps'],
+                    )
             if now >= next_height_log:
                 LOGGER.info('takeoff_height %s', diagnostic)
                 next_height_log = now + 0.5
@@ -1196,7 +1255,10 @@ class NativeControl:
                     rising = measured_vz is None or measured_vz > TAKEOFF_CORRECTION_SPEED_MPS
                     trim_dt = 0.05 if error_m >= 0 or not rising else 0.0
                     corrected_z = self._physical_altitude_command(
-                        target_z, s['vision_height'], trim_dt, controller_z=s['position'][2],
+                        target_z,
+                        s['vision_height'],
+                        trim_dt,
+                        controller_z=s['position'][2],
                     )
                     if rising:
                         corrected_z = min(target_z + offset_z, corrected_z)
@@ -1204,7 +1266,8 @@ class NativeControl:
                     h['z'] = min(corrected_z, previous_command_z + correction_speed * 0.05)
             settled = (
                 measured_z - z0 > 0.3
-                and measured_vz is not None and abs(measured_vz) < 0.1
+                and measured_vz is not None
+                and abs(measured_vz) < 0.1
                 and climb_z >= target_z - 1e-6
                 and abs(error_m) <= TAKEOFF_SETTLE_M
                 and (reference is None or abs(offset_z) <= PHYSICAL_ALT_TRIM_M)
@@ -1226,8 +1289,13 @@ class NativeControl:
                         f'px4_delta_m={xy.displacements[0]} lio_delta_m={xy.displacements[1]}'
                     )
                     LOGGER.warning('%s', xy_warning)
-                if (vertical_ready and not xy_ready and xy_action == 'abort'
-                        and xy_deadline is not None and now >= xy_deadline):
+                if (
+                    vertical_ready
+                    and not xy_ready
+                    and xy_action == 'abort'
+                    and xy_deadline is not None
+                    and now >= xy_deadline
+                ):
                     if xy.recovered(correction, error_m):
                         xy_warning = 'horizontal hold recovered over the last 0.5 s of the 1 s window'
                         LOGGER.warning('takeoff_xy %s: %s', xy_warning, diagnostic)
@@ -1271,8 +1339,16 @@ class NativeControl:
             'height_m': round(measured_z - z0, 2),
             'mode': s['mode'],
             'backend': 'native',
-            **({'xy_radius_m': xy.radius, 'xy_spread_m': xy.spread,
-                'xy_stability_action': xy_action, 'xy_stability_ready': xy_ready} if xy else {}),
+            **(
+                {
+                    'xy_radius_m': xy.radius,
+                    'xy_spread_m': xy.spread,
+                    'xy_stability_action': xy_action,
+                    'xy_stability_ready': xy_ready,
+                }
+                if xy
+                else {}
+            ),
             **({'xy_warning': xy_warning} if xy_warning else {}),
             **({'height_reference': live_reference} if reference is not None else {}),
         }
@@ -1327,9 +1403,7 @@ class NativeControl:
             reference = self.height_reference_status(s)
             if reference is not None and reference['ready']:
                 z = s['vision_height']['z']
-            self._hold = dict(
-                x=s['position'][0], y=s['position'][1], z=self._hold_z(z), yaw=s['heading']
-            )
+            self._hold = dict(x=s['position'][0], y=s['position'][1], z=self._hold_z(z), yaw=s['heading'])
             if self.flight_height_reference == 'vision' and s['armed'] and s['mode'] == 'OFFBOARD':
                 # An interrupted manoeuvre must brake at the current XY. The
                 # height lock can still be in vision coordinates at this point.
@@ -1539,20 +1613,30 @@ class NativeControl:
                             self._pub_gimbal_angle.publish(
                                 self._GimbalAngle(cmd=self._GimbalAngle.SET_ANGLE, pitch=math.degrees(pitch))
                             )
-                            self._gimbal_pitch = pitch  # Last published target, even if confirmation times out.
+                            self._gimbal_pitch = (
+                                pitch  # Last published target, even if confirmation times out.
+                            )
                             self._gimbal_command_sent = True
                             attempts += 1
-                            LOGGER.info('gimbal_command target_rad=%.4f attempt=%d source_stamp_s=%s',
-                                        pitch, attempts, sent_source)
+                            LOGGER.info(
+                                'gimbal_command target_rad=%.4f attempt=%d source_stamp_s=%s',
+                                pitch,
+                                attempts,
+                                sent_source,
+                            )
                             next_send = now + 0.6
                         feedback = self._gimbal_feedback
                         source_stamp = self._gimbal_feedback_source_stamp
                         source_after_command = source_stamp is None or (
                             sent_source is not None and source_stamp >= sent_source
                         )
-                        if (feedback and feedback[0] >= sent and source_after_command
-                                and self.gimbal_status()['feedback_fresh']
-                                and abs(feedback[1] - pitch) <= GIMBAL_TOL_RAD):
+                        if (
+                            feedback
+                            and feedback[0] >= sent
+                            and source_after_command
+                            and self.gimbal_status()['feedback_fresh']
+                            and abs(feedback[1] - pitch) <= GIMBAL_TOL_RAD
+                        ):
                             measured = feedback[1]
                             self._gimbal_timed_out = False
                             break
@@ -1560,17 +1644,26 @@ class NativeControl:
                         if remaining <= 0:
                             self._gimbal_timed_out = True
                             status = self.gimbal_status()
-                            LOGGER.error('gimbal_timeout target_rad=%.4f attempts=%d status=%s',
-                                         pitch, attempts, status)
+                            LOGGER.error(
+                                'gimbal_timeout target_rad=%.4f attempts=%d status=%s',
+                                pitch,
+                                attempts,
+                                status,
+                            )
                             raise ControlError(
                                 f'gimbal did not reach the requested pitch: target={pitch:.4f} rad, '
                                 f'measured={status["measured_pitch"]}, feedback_age_s={status["feedback_age_s"]}, '
                                 f'fault={status["fault"]}, attempts={attempts}'
                             )
-                        self._gimbal_condition.wait(min(remaining, max(0.01, next_send-time.monotonic()))
-                                                    if attempts < 3 else remaining)
+                        self._gimbal_condition.wait(
+                            min(remaining, max(0.01, next_send - time.monotonic()))
+                            if attempts < 3
+                            else remaining
+                        )
                 self._gimbal_pitch = pitch
-                LOGGER.info('gimbal_reached target_rad=%.4f measured_rad=%.4f attempts=%d', pitch, measured, attempts)
+                LOGGER.info(
+                    'gimbal_reached target_rad=%.4f measured_rad=%.4f attempts=%d', pitch, measured, attempts
+                )
                 return {
                     'ok': True,
                     'pitch': pitch,

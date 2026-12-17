@@ -337,8 +337,11 @@ class Telemetry:
                 dt = upper[2] - lower[2]
                 if lower[2] <= stamp_s <= upper[2] and 0 < dt <= 0.12:
                     z = lower[4] + (upper[4] - lower[4]) * (stamp_s - lower[2]) / dt
-                    return dict(pose, position=(*pose['position'][:2], z),
-                                velocity=(*pose['velocity'][:2], (upper[4] - lower[4]) / dt))
+                    return dict(
+                        pose,
+                        position=(*pose['position'][:2], z),
+                        velocity=(*pose['velocity'][:2], (upper[4] - lower[4]) / dt),
+                    )
         return None
 
     def _window_vz(self, start, end):
@@ -350,13 +353,13 @@ class Telemetry:
         if not self._odom_history or self._odom_history[-1]['stamp_s'] < end:
             return None
         newer = None
-        integral = 0.
+        integral = 0.0
         for row in reversed(self._odom_history):
             t, v = row['stamp_s'], row['velocity'][2]
             if newer is not None and t < end:
                 right, w = newer
                 dt = right - t
-                if not 0 < dt <= .12 or not (math.isfinite(v) and math.isfinite(w)):
+                if not 0 < dt <= 0.12 or not (math.isfinite(v) and math.isfinite(w)):
                     return None
                 lo, hi = max(t, start), min(right, end)
                 mean = v + (w - v) * ((lo - t) + (hi - t)) / (2 * dt)
@@ -377,7 +380,7 @@ class Telemetry:
             # Interpolate only inside the last complete scan interval. Do
             # not extend a stale odometry stream or shorten below 200 ms.
             prev, z_prev = recent[-2]
-            if not (prev <= latest and 0 < end - prev <= .12 and latest - start >= .20):
+            if not (prev <= latest and 0 < end - prev <= 0.12 and latest - start >= 0.20):
                 return None
             z1 = z_prev + (z1 - z_prev) * ((latest - prev) / (end - prev))
             end = latest
@@ -413,11 +416,20 @@ class Telemetry:
                 ):
                     recent = [(ts, v) for _, _, ts, _, v in self._vision_heights if stamp - ts <= 0.6]
                     values = [v for _, v in recent]
-                    ground = median(values) if len(values) >= 4 and max(values) - min(values) <= 0.035 else None
+                    ground = (
+                        median(values) if len(values) >= 4 and max(values) - min(values) <= 0.035 else None
+                    )
                     earlier = next(((ts, v) for ts, v in recent if 0.2 <= stamp - ts <= 0.4), None)
                     vz = (z - earlier[1]) / (stamp - earlier[0]) if earlier is not None else None
-                    height = dict(z=z, stamp_s=stamp, frame=frame, epoch=epoch, stable_z=ground, vz_mps=vz,
-                                  position=self._vision_position)
+                    height = dict(
+                        z=z,
+                        stamp_s=stamp,
+                        frame=frame,
+                        epoch=epoch,
+                        stable_z=ground,
+                        vz_mps=vz,
+                        position=self._vision_position,
+                    )
                     if earlier is not None:
                         pair = self._matched_vz(recent, earlier)
                         height['window_vz_mps'] = pair[0] if pair is not None else None

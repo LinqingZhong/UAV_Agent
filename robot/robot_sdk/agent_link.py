@@ -1,4 +1,5 @@
 """Onboard, per-owner deadline for browser-originated Agent heartbeats."""
+
 import threading
 import time
 
@@ -13,7 +14,7 @@ class AgentLinkWatch:
         self.sequence = -1
         self.expired = self.finished = self.pending = False
         self.attempts = 0
-        self.next_retry = 0.
+        self.next_retry = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True, name='agent-link-watch')
 
     def renew(self, sequence, now=None):
@@ -29,9 +30,14 @@ class AgentLinkWatch:
         return True
 
     def view(self):
-        return dict(timeout_s=self.TIMEOUT, expired=self.expired, sequence=self.sequence,
-                    age_s=max(0., time.monotonic() - self.beat),
-                    finished=self.finished, attempts=self.attempts)
+        return dict(
+            timeout_s=self.TIMEOUT,
+            expired=self.expired,
+            sequence=self.sequence,
+            age_s=max(0.0, time.monotonic() - self.beat),
+            finished=self.finished,
+            attempts=self.attempts,
+        )
 
     def tick(self, now, state):
         op = self.operator
@@ -55,7 +61,7 @@ class AgentLinkWatch:
             if (state and state.get('armed') is not True) or self.pending or now < self.next_retry:
                 return
             self.pending = True
-            self.next_retry = now + 1.
+            self.next_retry = now + 1.0
             self.attempts += 1
             threading.Thread(target=self._land, daemon=True, name='agent-link-land').start()
 
@@ -74,7 +80,7 @@ class AgentLinkWatch:
                 self.pending = False
 
     def _run(self):
-        while not self.stop.wait(.1):
+        while not self.stop.wait(0.1):
             try:
                 state = self.operator.service.robot.state()
                 self.tick(time.monotonic(), state)

@@ -19,34 +19,44 @@ from .robot import Observation
 
 # Prompts carried over from the WRP indoor search. The survey never asks the model whether an object "is the target":
 # naming the attributes of each look-alike and matching them here is far less biased than a yes/no question.
-PARSE = ('Split the object description into the object category and the attributes that tell it apart from similar '
-         'objects. Reply with one JSON object: {"category": <English noun phrase, e.g. "toolbox">, "attributes": '
-         '{<part, e.g. "body" or "handle">: <one English word, e.g. a colour>}}. Use an empty attributes object when '
-         'the description names none. Description: ')
-SURVEY = ('Find every {category} in this photo, including ones that only resemble the description. Things of other '
-          'kinds do not count. For each one report, for each of these parts: {parts}, whether the part itself is '
-          'clearly visible and its value exactly as seen. A part that is hidden, cut off or too small is not visible; '
-          'do not guess it. Reply with one JSON object: {{"objects": [{{"bbox_2d": [x1, y1, x2, y2], "parts": '
-          '{{<part>: {{"visible": <true|false>, "value": <one word or "unknown">}}}}}}]}}. bbox_2d uses coordinates '
-          'normalised to 0-1000 on both axes. Reply {{"objects": []}} if there is none.')
-NORMALIZE = ('Rewrite this robot task as a short sequence of steps that a simple command parser understands. Use only '
-             'these step forms, in English, joined by ", then ": "Take off", "Find <object>", "Fly to <object> and take a '
-             'photo", "Hover for <N> seconds", "Return to the starting point", "Land". Describe each object with every '
-             'attribute the task uses to tell it apart (colours of its parts and so on). Leave out advice, explanations and '
-             'anything the task says is not needed. Do not add a separate "Find" step for an object that a later "Fly to ... '
-             'and take a photo" step already covers. Reply with one JSON object: {"instruction": <the steps>, '
-             '"photo_max_distance_m": <the closest-approach limit in metres if the task gives one, else null>}. Task: ')
-CLOSEUP = ('This is a close-up crop around a possible {category} seen by a drone camera. Is the main object in the middle a '
-           '{category}? If yes, for each of these parts: {parts}, say whether the part itself is clearly visible in this '
-           'crop and its value exactly as seen. A part that is hidden (for example under a table or behind something), cut '
-           'off, in shadow or too small is not visible; edges, trim or shadows are not the part. Do not guess. Reply with one '
-           'JSON object: {{"is_item": <true|false>, "parts": {{<part>: {{"visible": <true|false>, "value": <one word or '
-           '"unknown">}}}}}}.')
-SURVEY_COMPACT = ('Find every {category} in this photo, including ones that only resemble the description; things of other '
-                  'kinds do not count. For each one give its box and, for each of these parts in order: {parts}, the colour '
-                  'exactly as seen, or "-" if that part itself is hidden, cut off or too small (do not guess). Reply with one '
-                  'JSON object: {{"o": [[x1, y1, x2, y2, <colour or "-">, ...], ...]}} with box coordinates normalised to '
-                  '0-1000. Reply {{"o": []}} if there is none.')
+PARSE = (
+    'Split the object description into the object category and the attributes that tell it apart from similar '
+    'objects. Reply with one JSON object: {"category": <English noun phrase, e.g. "toolbox">, "attributes": '
+    '{<part, e.g. "body" or "handle">: <one English word, e.g. a colour>}}. Use an empty attributes object when '
+    'the description names none. Description: '
+)
+SURVEY = (
+    'Find every {category} in this photo, including ones that only resemble the description. Things of other '
+    'kinds do not count. For each one report, for each of these parts: {parts}, whether the part itself is '
+    'clearly visible and its value exactly as seen. A part that is hidden, cut off or too small is not visible; '
+    'do not guess it. Reply with one JSON object: {{"objects": [{{"bbox_2d": [x1, y1, x2, y2], "parts": '
+    '{{<part>: {{"visible": <true|false>, "value": <one word or "unknown">}}}}}}]}}. bbox_2d uses coordinates '
+    'normalised to 0-1000 on both axes. Reply {{"objects": []}} if there is none.'
+)
+NORMALIZE = (
+    'Rewrite this robot task as a short sequence of steps that a simple command parser understands. Use only '
+    'these step forms, in English, joined by ", then ": "Take off", "Find <object>", "Fly to <object> and take a '
+    'photo", "Hover for <N> seconds", "Return to the starting point", "Land". Describe each object with every '
+    'attribute the task uses to tell it apart (colours of its parts and so on). Leave out advice, explanations and '
+    'anything the task says is not needed. Do not add a separate "Find" step for an object that a later "Fly to ... '
+    'and take a photo" step already covers. Reply with one JSON object: {"instruction": <the steps>, '
+    '"photo_max_distance_m": <the closest-approach limit in metres if the task gives one, else null>}. Task: '
+)
+CLOSEUP = (
+    'This is a close-up crop around a possible {category} seen by a drone camera. Is the main object in the middle a '
+    '{category}? If yes, for each of these parts: {parts}, say whether the part itself is clearly visible in this '
+    'crop and its value exactly as seen. A part that is hidden (for example under a table or behind something), cut '
+    'off, in shadow or too small is not visible; edges, trim or shadows are not the part. Do not guess. Reply with one '
+    'JSON object: {{"is_item": <true|false>, "parts": {{<part>: {{"visible": <true|false>, "value": <one word or '
+    '"unknown">}}}}}}.'
+)
+SURVEY_COMPACT = (
+    'Find every {category} in this photo, including ones that only resemble the description; things of other '
+    'kinds do not count. For each one give its box and, for each of these parts in order: {parts}, the colour '
+    'exactly as seen, or "-" if that part itself is hidden, cut off or too small (do not guess). Reply with one '
+    'JSON object: {{"o": [[x1, y1, x2, y2, <colour or "-">, ...], ...]}} with box coordinates normalised to '
+    '0-1000. Reply {{"o": []}} if there is none.'
+)
 SYNONYMS = {'gray': 'grey', 'golden': 'yellow', 'amber': 'orange', 'navy': 'blue', 'dark': '', 'light': ''}
 
 
@@ -60,7 +70,9 @@ class TargetSpec:
         unknown = False
         for part, wanted in self.attributes:
             seen = parts.get(part) if isinstance(parts.get(part), dict) else {}
-            words = {SYNONYMS.get(word, word) for word in re.findall(r'[a-z]+', str(seen.get('value', '')).lower())}
+            words = {
+                SYNONYMS.get(word, word) for word in re.findall(r'[a-z]+', str(seen.get('value', '')).lower())
+            }
             if not seen.get('visible') or not words - {'', 'unknown'}:
                 unknown = True
             elif wanted not in words:
@@ -81,9 +93,14 @@ class CloudVision:
         if jpeg is not None:
             url = 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode()
             content.insert(0, {'type': 'image_url', 'image_url': {'url': url}})
-        payload = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0,
-                   'max_tokens': tokens, 'chat_template_kwargs': {'enable_thinking': False},
-                   'response_format': {'type': 'json_object'}}
+        payload = {
+            'model': self.model,
+            'messages': [{'role': 'user', 'content': content}],
+            'temperature': 0,
+            'max_tokens': tokens,
+            'chat_template_kwargs': {'enable_thinking': False},
+            'response_format': {'type': 'json_object'},
+        }
         headers = {'Content-Type': 'application/json'}
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
@@ -107,7 +124,10 @@ async def normalize_instruction(cloud: CloudVision, task: str) -> dict:
     raw = await cloud.complete(NORMALIZE + json.dumps(task, ensure_ascii=False), tokens=200)
     instruction = label(str(raw.get('instruction') or ''), 'normalized instruction', 1600)
     limit = raw.get('photo_max_distance_m')
-    return {'instruction': instruction, 'photo_max_distance_m': float(limit) if type(limit) in (int, float) and limit > 0 else None}
+    return {
+        'instruction': instruction,
+        'photo_max_distance_m': float(limit) if type(limit) in (int, float) and limit > 0 else None,
+    }
 
 
 class CloudVisionDetector:
@@ -138,9 +158,14 @@ class CloudVisionDetector:
         if self.specs.get(target) is None:
             raw = await self.cloud.complete(PARSE + json.dumps(target, ensure_ascii=False), tokens=120)
             attributes = raw.get('attributes') if isinstance(raw.get('attributes'), dict) else {}
-            parts = tuple((label(str(part).lower(), 'attribute part', 40),
-                           SYNONYMS.get(str(value).lower().split()[-1], str(value).lower().split()[-1]))
-                          for part, value in attributes.items() if str(value).strip())
+            parts = tuple(
+                (
+                    label(str(part).lower(), 'attribute part', 40),
+                    SYNONYMS.get(str(value).lower().split()[-1], str(value).lower().split()[-1]),
+                )
+                for part, value in attributes.items()
+                if str(value).strip()
+            )
             self.specs[target] = TargetSpec(label(str(raw.get('category') or target), 'category'), parts[:4])
         return self.specs[target]
 
@@ -155,17 +180,28 @@ class CloudVisionDetector:
         parts = ', '.join(part for part, _ in spec.attributes) or 'none (report an empty parts object)'
         self.calls += 1
         if self.compact:
-            raw = await self.cloud.complete(SURVEY_COMPACT.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=200)
+            raw = await self.cloud.complete(
+                SURVEY_COMPACT.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=200
+            )
             names = [part for part, _ in spec.attributes]
             items = []
             for row in raw.get('o') or []:
                 if isinstance(row, list) and len(row) >= 4:
-                    values = [str(v) for v in row[4:4 + len(names)]] + ['-'] * len(names)
-                    items.append({'bbox_2d': row[:4], 'parts': {n: {'visible': v.strip() not in ('-', ''), 'value': v}
-                                                                for n, v in zip(names, values)}})
+                    values = [str(v) for v in row[4 : 4 + len(names)]] + ['-'] * len(names)
+                    items.append(
+                        {
+                            'bbox_2d': row[:4],
+                            'parts': {
+                                n: {'visible': v.strip() not in ('-', ''), 'value': v}
+                                for n, v in zip(names, values)
+                            },
+                        }
+                    )
             raw = {'objects': items}
         else:
-            raw = await self.cloud.complete(SURVEY.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=500)
+            raw = await self.cloud.complete(
+                SURVEY.format(category=spec.category, parts=parts), _shrink(jpeg), tokens=500
+            )
         objects = []
         for item in raw.get('objects') or []:
             box = item.get('bbox_2d') if isinstance(item, dict) else None
@@ -188,29 +224,41 @@ class CloudVisionDetector:
         import io
 
         from PIL import Image
+
         spec = await self.spec(target)
         with Image.open(io.BytesIO(jpeg)) as source:
             image = source.convert('RGB')
         w, h = image.size
         x1, y1, x2, y2 = box
         pad = 0.35 * max(x2 - x1, y2 - y1)
-        crop = image.crop((max(0, int((x1 - pad) * w / 1000)), max(0, int((y1 - pad) * h / 1000)),
-                           min(w, int((x2 + pad) * w / 1000)), min(h, int((y2 + pad) * h / 1000))))
+        crop = image.crop(
+            (
+                max(0, int((x1 - pad) * w / 1000)),
+                max(0, int((y1 - pad) * h / 1000)),
+                min(w, int((x2 + pad) * w / 1000)),
+                min(h, int((y2 + pad) * h / 1000)),
+            )
+        )
         if crop.width < 336:
             crop = crop.resize((336, max(1, round(crop.height * 336 / crop.width))))
         buffer = io.BytesIO()
         crop.save(buffer, 'JPEG', quality=92)
         parts = ', '.join(part for part, _ in spec.attributes) or 'none'
         self.calls += 1
-        raw = await self.cloud.complete(CLOSEUP.format(category=spec.category, parts=parts), buffer.getvalue(), tokens=250)
+        raw = await self.cloud.complete(
+            CLOSEUP.format(category=spec.category, parts=parts), buffer.getvalue(), tokens=250
+        )
         reported = raw.get('parts') if isinstance(raw.get('parts'), dict) else {}
         is_item = bool(raw.get('is_item'))
         return {'is_item': is_item, 'parts': reported, 'match': spec.match(reported) if is_item else False}
 
     async def detect(self, target: str, observation: Observation) -> tuple[ObjectCandidate, ...]:
         objects = await self.survey(target, observation.jpeg)
-        found = [ObjectCandidate(target, 0.9 if item['match'] else 0.3, item['box_1000'])
-                 for item in objects if item['match'] is not False]
+        found = [
+            ObjectCandidate(target, 0.9 if item['match'] else 0.3, item['box_1000'])
+            for item in objects
+            if item['match'] is not False
+        ]
         return tuple(sorted(found, key=lambda item: item.score, reverse=True))
 
 
@@ -219,6 +267,7 @@ def _shrink(jpeg: bytes, width: int = 768) -> bytes:
     import io
 
     from PIL import Image
+
     with Image.open(io.BytesIO(jpeg)) as image:
         if image.width <= width:
             return jpeg
@@ -243,13 +292,13 @@ def triangulate(rays: list[tuple]) -> tuple[float, float] | None:
         return None
     a11 = a12 = a22 = b1 = b2 = 0.0
     for (x, y), (dx, dy) in rays:
-        m11, m12, m22 = 1 - dx*dx, -dx*dy, 1 - dy*dy
+        m11, m12, m22 = 1 - dx * dx, -dx * dy, 1 - dy * dy
         a11, a12, a22 = a11 + m11, a12 + m12, a22 + m22
-        b1, b2 = b1 + m11*x + m12*y, b2 + m12*x + m22*y
-    det = a11*a22 - a12*a12
+        b1, b2 = b1 + m11 * x + m12 * y, b2 + m12 * x + m22 * y
+    det = a11 * a22 - a12 * a12
     if abs(det) < 1e-6:
         return None
-    point = (a22*b1 - a12*b2) / det, (a11*b2 - a12*b1) / det
-    if any((point[0]-x)*dx + (point[1]-y)*dy <= 0.2 for (x, y), (dx, dy) in rays):
-        return None                                         # behind an observer: inconsistent rays
+    point = (a22 * b1 - a12 * b2) / det, (a11 * b2 - a12 * b1) / det
+    if any((point[0] - x) * dx + (point[1] - y) * dy <= 0.2 for (x, y), (dx, dy) in rays):
+        return None  # behind an observer: inconsistent rays
     return point

@@ -373,7 +373,8 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
         self.assert_saved_after_landing(result, 'trajectory_bounds_violation')
         self.assertEqual(robot.position, robot.home)
         submissions = [
-            e['data']['waypoint'] for e in self.memory.context('SIM', 1000)['recent']
+            e['data']['waypoint']
+            for e in self.memory.context('SIM', 1000)['recent']
             if e['event'] == 'waypoint_submitted'
         ]
         self.assertEqual(sum(name.startswith('frontier_') for name in submissions), 1)
@@ -633,13 +634,22 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
     async def test_global_map_area_uses_takeoff_reference_for_mapping_height(self):
         agent, robot = self.mapping_agent({'map_name': 'physical-height', 'bounds': 0})
         state, command = robot.state, robot.command
-        reference = {'source': 'vision', 'ready': True, 'frame': 'world', 'epoch': robot.epoch, 'ground_z_m': 0.0}
+        reference = {
+            'source': 'vision',
+            'ready': True,
+            'frame': 'world',
+            'epoch': robot.epoch,
+            'ground_z_m': 0.0,
+        }
 
         async def read_state():
             sample = await state()
             x, y, z = sample['position']
-            return {**sample, 'position': [x, y, z + (0.10 if sample['armed'] else 0.16)],
-                    'height_reference': {**reference, 'height_m': z}}
+            return {
+                **sample,
+                'position': [x, y, z + (0.10 if sample['armed'] else 0.16)],
+                'height_reference': {**reference, 'height_m': z},
+            }
 
         async def run_command(operation, **params):
             job = await command(operation, **params)
@@ -801,7 +811,9 @@ class ContinuousSurveyTests(unittest.IsolatedAsyncioTestCase):
                 agent, robot = self.mapping_agent({'map_name': 'shortcut', 'bounds': 0})
                 robot.scene = replace(robot.scene, map_radius_m=2.5)
                 await prepare(agent)
-                agent.skills.profile = replace(agent.skills.profile, allowed_backends=frozenset({'ego_planner'}))
+                agent.skills.profile = replace(
+                    agent.skills.profile, allowed_backends=frozenset({'ego_planner'})
+                )
                 agent.deadline = float('inf')
                 robot.position = (1.6, 0.0, 0.95)
                 robot.armed = robot.airborne = True
@@ -923,7 +935,9 @@ class MapInstructionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '需要地图名称'):
             model._compile_instruction('全局建图')
         for phrase in ('当前档案范围建图', '局部建图'):
-            self.assertEqual(model._compile_instruction(phrase + '，保存为 room')['steps'],
-                             [{'skill': 'map_area', 'map_name': 'room'}])
+            self.assertEqual(
+                model._compile_instruction(phrase + '，保存为 room')['steps'],
+                [{'skill': 'map_area', 'map_name': 'room'}],
+            )
             with self.assertRaisesRegex(ValueError, '需要地图名称'):
                 model._compile_instruction(phrase)

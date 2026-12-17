@@ -88,12 +88,12 @@ class Observation:
         if self.metadata.get('depth_source') == 'stereo':
             # The SDK has already rejected unsupported and mixed cells. Require a coherent
             # surface with spatial support, not an isolated pixel or a background sliver.
-            if valid.size < max(4, .15 * crop.size):
+            if valid.size < max(4, 0.15 * crop.size):
                 return None
             median = float(np.median(valid))
-            support = np.isfinite(crop) & (crop > 0) & (np.abs(crop - median) <= max(120, .1 * median))
+            support = np.isfinite(crop) & (crop > 0) & (np.abs(crop - median) <= max(120, 0.1 * median))
             rows, cols = np.nonzero(support)
-            if len(rows) < max(4, .6 * len(valid)) or np.ptp(rows) < 1 or np.ptp(cols) < 1:
+            if len(rows) < max(4, 0.6 * len(valid)) or np.ptp(rows) < 1 or np.ptp(cols) < 1:
                 return None
             # Optical Z is shorter than the range along the ray for off-axis targets.
             intrinsics = self.metadata.get('depth_rgb_intrinsics')
@@ -112,7 +112,7 @@ class Observation:
             return None
         low, median, high = np.percentile(valid, [25, 50, 75])
         if high - low <= 450:
-            return round(float(median/1000), 3)
+            return round(float(median / 1000), 3)
         # mixed surfaces (a small subject before its background, or a loose box): the nearest depth band that holds at
         # least a fifth of the box; a thin sliver of a nearer object does not qualify, the background lies behind
         whole = depth[np.ix_((y >= y1) & (y <= y2), (x >= x1) & (x <= x2))]
@@ -124,7 +124,7 @@ class Observation:
         for count, start in zip(counts, edges):
             if count >= 0.2 * len(whole):
                 band = whole[(whole >= start) & (whole < start + 300)]
-                return round(float(np.median(band)/1000), 3)
+                return round(float(np.median(band) / 1000), 3)
         return None
 
 
@@ -180,7 +180,13 @@ class RobotPort(Protocol):
 
 class SdkRobot:
     def __init__(
-        self, host: str, port: int, token: str, *, include_free: bool = False, include_range: bool = False,
+        self,
+        host: str,
+        port: int,
+        token: str,
+        *,
+        include_free: bool = False,
+        include_range: bool = False,
         optional_range: bool = False,
     ):
         from robot_sdk.client import RobotClient
@@ -202,10 +208,16 @@ class SdkRobot:
         try:
             jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=self.include_range)
         except RobotClientError as exc:
-            if not self.optional_range or exc.status != 400 or str(exc) not in {
-                'no aligned range frame available', 'no current image matched to the aligned depth stamp',
-                'aligned range must be matching 32FC1 metric depth',
-            }:
+            if (
+                not self.optional_range
+                or exc.status != 400
+                or str(exc)
+                not in {
+                    'no aligned range frame available',
+                    'no current image matched to the aligned depth stamp',
+                    'aligned range must be matching 32FC1 metric depth',
+                }
+            ):
                 raise
             jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=False)
             return jpeg, {**meta, 'depth_status': 'depth_unavailable'}
@@ -227,13 +239,18 @@ class SdkRobot:
         if self._trajectory_bounds_apis is None:
             health = await asyncio.to_thread(self.client.health)
             self._trajectory_bounds_apis = (
-                health.get('trajectory_bounds_api'), health.get('trajectory_height_bounds_api'),
+                health.get('trajectory_bounds_api'),
+                health.get('trajectory_height_bounds_api'),
             )
         bounds_api, height_api = self._trajectory_bounds_apis
         if self.trajectory_bounds['min_m'][0] is None and height_api != 1:
-            raise RobotUnavailable('更新机上 SDK 后才能校验全局建图航高', reason='trajectory_bounds_unsupported')
+            raise RobotUnavailable(
+                '更新机上 SDK 后才能校验全局建图航高', reason='trajectory_bounds_unsupported'
+            )
         if bounds_api != 1:
-            raise RobotUnavailable('更新机上 SDK 后才能执行带轨迹边界的航点', reason='trajectory_bounds_unsupported')
+            raise RobotUnavailable(
+                '更新机上 SDK 后才能执行带轨迹边界的航点', reason='trajectory_bounds_unsupported'
+            )
 
     async def supports_transit(self) -> bool:
         if self._transit_supported is None:
@@ -284,7 +301,9 @@ class SdkRobot:
         )
         return result['goal']
 
-    async def queue_transit_goal(self, preview: WaypointPreview, context: dict, expected_goal_id: str) -> dict:
+    async def queue_transit_goal(
+        self, preview: WaypointPreview, context: dict, expected_goal_id: str
+    ) -> dict:
         from robot_sdk.client import RobotClientError
 
         try:
@@ -485,7 +504,9 @@ class RobotSkills:
         if moving:
             reference = state.get('height_reference')
             if reference is not None and not reference.get('ready'):
-                raise RobotUnavailable('flight height reference is unavailable', reason='localization_unavailable')
+                raise RobotUnavailable(
+                    'flight height reference is unavailable', reason='localization_unavailable'
+                )
             if self.maps is not None:
                 try:
                     self.maps.check_context(state)
@@ -532,7 +553,9 @@ class RobotSkills:
             lower, upper = self.mission.lower, self.mission.upper
             if self.limit_global_survey_height:
                 if state.get('backend') != 'ego_planner':
-                    raise RobotUnavailable('全局建图需要支持航高边界的 EGO 后端', reason='trajectory_bounds_unsupported')
+                    raise RobotUnavailable(
+                        '全局建图需要支持航高边界的 EGO 后端', reason='trajectory_bounds_unsupported'
+                    )
                 height = self.mission.takeoff_height
                 lower = (None, None, max(0.0, height - GLOBAL_SURVEY_HEIGHT_MARGIN_M))
                 upper = (None, None, height + GLOBAL_SURVEY_HEIGHT_MARGIN_M)
@@ -587,10 +610,7 @@ class RobotSkills:
         ):
             raise SkillError('camera pose does not match the current odometry frame and epoch')
         aligned = (
-            isinstance(capture, dict)
-            and type(stamp) in (int, float)
-            and math.isfinite(stamp)
-            and stamp > 0
+            isinstance(capture, dict) and type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0
         )
         if in_flight and not aligned:
             raise SkillError('moving observation lacks a capture-time pose in the current odometry epoch')
@@ -684,12 +704,14 @@ class RobotSkills:
         horizontal_speed = math.hypot(*velocity[:2])
         forward = sum(v * (b - a) for v, a, b in zip(velocity[:2], start[:2], target[:2]))
         stamp = local_map.get('free_stamp_s')
-        context = dict(session=state.get('localization_session'), frame=state['odom_frame'], epoch=state['odom_epoch'])
+        context = dict(
+            session=state.get('localization_session'), frame=state['odom_frame'], epoch=state['odom_epoch']
+        )
         age = state['odom_stamp_s'] - stamp if isinstance(stamp, (int, float)) else math.inf
         if (
             not context['session']
             or local_map.get('frame_id') != context['frame']
-            or local_map.get('epoch') != f"{context['session']}:{context['epoch']}"
+            or local_map.get('epoch') != f'{context["session"]}:{context["epoch"]}'
         ):
             raise UnconfirmedCorridor('successor map and live localization sessions differ')
         if not -0.05 <= age <= 0.45:
@@ -703,7 +725,9 @@ class RobotSkills:
         if self.motion_battery(state) <= self.profile.return_battery_threshold + 1e-7:
             raise UnconfirmedCorridor('return battery reserve reached before successor')
         if horizontal_speed < 0.10 or forward < 0.6 * horizontal_speed * distance:
-            raise UnconfirmedCorridor(f'successor requires aligned forward motion (speed {horizontal_speed:.2f} m/s)')
+            raise UnconfirmedCorridor(
+                f'successor requires aligned forward motion (speed {horizontal_speed:.2f} m/s)'
+            )
         try:
             free = FreeSpace.from_recent_maps(local_map, [earlier])
         except ValueError as exc:
@@ -942,7 +966,12 @@ class RobotSkills:
         return [], False
 
     async def start_waypoint(
-        self, position: tuple[float, float, float], yaw: float, *, turn_only: bool = False, transit: bool = False
+        self,
+        position: tuple[float, float, float],
+        yaw: float,
+        *,
+        turn_only: bool = False,
+        transit: bool = False,
     ) -> dict:
         self.motion_attempted = True
         if turn_only:
@@ -992,9 +1021,13 @@ class RobotSkills:
                 on_approach = None
             if goal.get('id') and navigation.get('id') == goal['id']:
                 if navigation.get('state') in ('failed', 'cancelled', 'superseded'):
-                    if navigation.get('failure_reason') in ('trajectory_bounds_violation', 'localization_unavailable'):
+                    if navigation.get('failure_reason') in (
+                        'trajectory_bounds_violation',
+                        'localization_unavailable',
+                    ):
                         raise RobotUnavailable(
-                            navigation.get('error') or navigation['state'], reason=navigation['failure_reason']
+                            navigation.get('error') or navigation['state'],
+                            reason=navigation['failure_reason'],
                         )
                     raise SkillError(navigation.get('error') or navigation['state'])
                 if navigation.get('state') == 'arrived':
@@ -1091,11 +1124,14 @@ class RobotSkills:
         if self.height_reference is not None:
             reference = result.get('height_reference')
             if (
-                not isinstance(reference, dict) or not reference.get('ready')
+                not isinstance(reference, dict)
+                or not reference.get('ready')
                 or (reference.get('frame'), reference.get('epoch'))
                 != (self.height_reference['frame'], self.frame.epoch)
             ):
-                raise RobotUnavailable('takeoff lost the surveyed height reference', reason='localization_unavailable')
+                raise RobotUnavailable(
+                    'takeoff lost the surveyed height reference', reason='localization_unavailable'
+                )
             z = number(reference.get('ground_z_m'), 'takeoff ground height reference')
             self.height_reference = reference
             self.frame = MissionFrame((*self.frame.position[:2], z), self.frame.heading, self.frame.epoch)

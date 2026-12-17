@@ -24,7 +24,8 @@ class OperatorControl:
 
     def authorize(self, owner):
         if self.link_watch is not None and (
-            self.link_watch.expired or self.link_watch.stop.is_set()
+            self.link_watch.expired
+            or self.link_watch.stop.is_set()
             or time.monotonic() - self.link_watch.beat >= self.link_watch.TIMEOUT
         ):
             raise SafetyError('Agent link heartbeat has expired')

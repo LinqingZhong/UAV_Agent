@@ -189,7 +189,10 @@ class EdgeAgent:
             navigation = state.get('navigation') or {}
             if queued is not None:
                 successor, candidate, next_preview = queued
-                if navigation.get('id') != successor['id'] or navigation.get('previous_goal_id') != goal['id']:
+                if (
+                    navigation.get('id') != successor['id']
+                    or navigation.get('previous_goal_id') != goal['id']
+                ):
                     return None
                 self.skills.remember_flown_corridor(preview, state, partial=True)
                 self.record(
@@ -230,13 +233,18 @@ class EdgeAgent:
             except RobotUnavailable:
                 raise
             except SkillError as exc:
-                self.record('waypoint_successor_rejected', plan.revision, waypoint=candidate.id, reason=str(exc))
+                self.record(
+                    'waypoint_successor_rejected', plan.revision, waypoint=candidate.id, reason=str(exc)
+                )
                 return None
             queued = successor, candidate, next_preview
             self.skills.waypoints_dispatched += 1
             self.record(
-                'waypoint_successor_queued', plan.revision, waypoint=candidate.id,
-                current_goal_id=goal['id'], goal_id=successor['id'],
+                'waypoint_successor_queued',
+                plan.revision,
+                waypoint=candidate.id,
+                current_goal_id=goal['id'],
+                goal_id=successor['id'],
             )
             return None
 
@@ -342,7 +350,9 @@ class EdgeAgent:
             raise
         if queued:
             self.record(
-                'waypoint_successor_not_used', plan.revision, waypoint=queued[1].id,
+                'waypoint_successor_not_used',
+                plan.revision,
+                waypoint=queued[1].id,
                 reason=(self.last_state.get('navigation') or {}).get('trajectory_rejection'),
             )
         self.skills.remember_flown_corridor(preview, self.last_state)
@@ -409,13 +419,24 @@ class EdgeAgent:
                     'observed_at_s': observation.time_s,
                     'odom_epoch': observation.epoch,
                     'subject_depth_m': observation.subject_depth_m(detected.box),
-                    **{k: observation.metadata[k] for k in (
-                        'depth_source', 'depth_status', 'depth_valid_cells', 'depth_skew_ms', 'depth_projection'
-                    ) if k in observation.metadata},
+                    **{
+                        k: observation.metadata[k]
+                        for k in (
+                            'depth_source',
+                            'depth_status',
+                            'depth_valid_cells',
+                            'depth_skew_ms',
+                            'depth_projection',
+                        )
+                        if k in observation.metadata
+                    },
                     'visual_check': detected.detail[:120],
                 }
-                if (evidence.get('depth_status') == 'ready' and detected.box
-                        and evidence['subject_depth_m'] is None):
+                if (
+                    evidence.get('depth_status') == 'ready'
+                    and detected.box
+                    and evidence['subject_depth_m'] is None
+                ):
                     evidence['depth_status'] = 'insufficient_target_support'
                 self.record(
                     'observation',

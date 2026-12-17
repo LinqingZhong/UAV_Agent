@@ -72,8 +72,8 @@ def observed_free_voxels(origin, returns, *, voxel_m=FREE_VOXEL_M, max_range_m=3
     combined = np.vstack((cells, occupied))
     lower = combined.min(axis=0)
     shape = combined.max(axis=0) - lower + 1
-    keys = np.ravel_multi_index((cells-lower).T, shape)
-    hit_keys = np.ravel_multi_index((occupied-lower).T, shape)
+    keys = np.ravel_multi_index((cells - lower).T, shape)
+    hit_keys = np.ravel_multi_index((occupied - lower).T, shape)
     free_keys = np.setdiff1d(np.unique(keys), hit_keys, assume_unique=False)
     free = np.column_stack(np.unravel_index(free_keys, shape)) + lower
     if len(free) > max_voxels:

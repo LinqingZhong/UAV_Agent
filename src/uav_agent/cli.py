@@ -432,11 +432,20 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
         initial = Assignment(1, 'execute') if args.instruction else Assignment(0, 'hold')
         options = {}
         if args.instruction and args.cloud_vision_url:
-            cfg = {'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model,
-                                    'overview': False if args.no_overview else {'share': args.overview_share}}}
+            cfg = {
+                'cloud_vision': {
+                    'base_url': args.cloud_vision_url,
+                    'model': args.cloud_model,
+                    'overview': False if args.no_overview else {'share': args.overview_share},
+                }
+            }
             options['open_detector'], options['overview'] = _visual_skills(cfg)
         agents[id_] = agent_class(
-            simulation_skills(robots[id_], id_, memory.directory), model, PlanInbox(initial), memory, **options
+            simulation_skills(robots[id_], id_, memory.directory),
+            model,
+            PlanInbox(initial),
+            memory,
+            **options,
         )
     coordinator = (
         FleetCoordinator(agents, CloudChat(args.cloud_url, args.cloud_model), memory, interval_s=1)
@@ -487,6 +496,7 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
 
 def _score_object_scene(report: dict, robot, scene) -> dict:
     """Ground truth for the object scenes: which objects the saved photo / confirmed evidence actually shows."""
+
     def shown(image_id: str) -> list[dict]:
         return robot.object_views.get(image_id, [])
 
@@ -496,10 +506,15 @@ def _score_object_scene(report: dict, robot, scene) -> dict:
     in_final = shown(final) if final else []
     target = next((item for item in in_final if item['name'] == scene.target_name), None)
     photo_ok = bool(target and target['complete'] and target['distance_m'] <= 2.5)
-    return {'final_image_objects': in_final, 'target_photographed': photo_ok,
-            'claimed': bool(final), 'wrong_object_claimed': bool(final) and not target,
-            'target_seen_frames': sum(any(item['name'] == scene.target_name for item in views)
-                                      for views in robot.object_views.values())}
+    return {
+        'final_image_objects': in_final,
+        'target_photographed': photo_ok,
+        'claimed': bool(final),
+        'wrong_object_claimed': bool(final) and not target,
+        'target_seen_frames': sum(
+            any(item['name'] == scene.target_name for item in views) for views in robot.object_views.values()
+        ),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -513,7 +528,20 @@ def main(argv: list[str] | None = None) -> int:
     simulate.add_argument('--cloud-url', help='use System 2 to coordinate two independent simulated rooms')
     simulate.add_argument('--cloud-model', default='qwen3.8-27b')
     simulate.add_argument('--instruction', help='run a local model instruction or a fixture map_area request')
-    simulate.add_argument('--scene', choices=('room', 'dense', 'dense-empty', 'doorway', 'toolbox-a', 'toolbox-b', 'toolbox-c', 'toolbox-d'), default='room')
+    simulate.add_argument(
+        '--scene',
+        choices=(
+            'room',
+            'dense',
+            'dense-empty',
+            'doorway',
+            'toolbox-a',
+            'toolbox-b',
+            'toolbox-c',
+            'toolbox-d',
+        ),
+        default='room',
+    )
     simulate.add_argument(
         '--map-limited', action='store_true', help='omit mission bounds and use observed free space'
     )
@@ -526,10 +554,18 @@ def main(argv: list[str] | None = None) -> int:
         default='heuristic',
         help='filter viewpoints by observed occupancy frontiers before model selection',
     )
-    simulate.add_argument('--cloud-vision-url', help='WRP model for cloud detection and the mapping prerequisite')
-    simulate.add_argument('--no-overview', action='store_true', help='cloud detection without the mapping prerequisite')
-    simulate.add_argument('--overview-share', type=float, default=0.5, help='share of time/actions for map_area')
-    simulate.add_argument('--timeout', type=float, help='mission time limit in seconds (default: the sample mission)')
+    simulate.add_argument(
+        '--cloud-vision-url', help='WRP model for cloud detection and the mapping prerequisite'
+    )
+    simulate.add_argument(
+        '--no-overview', action='store_true', help='cloud detection without the mapping prerequisite'
+    )
+    simulate.add_argument(
+        '--overview-share', type=float, default=0.5, help='share of time/actions for map_area'
+    )
+    simulate.add_argument(
+        '--timeout', type=float, help='mission time limit in seconds (default: the sample mission)'
+    )
     search = commands.add_parser(
         'run', aliases=['search'], help='check or execute a mission through the robot SDK'
     )
