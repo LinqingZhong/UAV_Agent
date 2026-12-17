@@ -534,12 +534,12 @@ class AirSimWorld:
             nav.state, nav.error = 'failed', 'goal not reached in 40 s'
             return self._velocity(v, 0, 0, vz, 0)
         blocked = self._slice(z_goal, nav.extra_margin)
-        if nav.path is None or not self._path_clear(p, nav.path, blocked):
+        if nav.path is None or not self._path_clear(p, nav.path):
             if nav.path is not None:
                 nav.replans += 1
                 nav.brake_until = time.time() + 0.7         # stop first: the new route may bend sharply
                 self.events.append({'what': 'replan', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p], 't': time.time()})
-            nav.path = self.planner.plan(p, nav.goal, blocked, goal_ok=~self._thin(p))
+            nav.path = self._checked_plan(p, nav.goal, blocked, goal_ok=~self._thin(p))
             if nav.path is not None:
                 self.events.append({'what': 'path', 'v': v, 'goal': nav.id, 'path': [[round(c, 2) for c in q] for q in nav.path]})
             if nav.path is None:
@@ -557,12 +557,12 @@ class AirSimWorld:
                 and math.dist(nav.progress[0][1], p[:2]) < 0.1 and nav.extra_margin < 0.3):
             nav.extra_margin += 0.15
             nav.progress.clear()
-            nav.path = self.planner.plan(p, nav.goal, self._slice(z_goal, nav.extra_margin))
+            nav.path = self._checked_plan(p, nav.goal, self._slice(z_goal, nav.extra_margin))
             self.events.append({'what': 'stuck_replan', 'v': v, 'goal': nav.id, 'pos': [round(c, 2) for c in p],
                                 'margin': round(self.planner.radius + nav.extra_margin, 2)})
             if nav.path is None:                            # no wider corridor: keep the normal margin and go on
                 nav.extra_margin = 0.0
-                nav.path = self.planner.plan(p, nav.goal, self._slice(z_goal))
+                nav.path = self._checked_plan(p, nav.goal, self._slice(z_goal))
                 if nav.path is None:
                     nav.state, nav.error = 'failed', 'stuck and no path'
                     return self._velocity(v, 0, 0, vz, 0)
@@ -630,20 +630,19 @@ class AirSimWorld:
             return self.planner.grid(0.08, 0.75, radius=radius)
         return self.planner.grid(z - 0.3, z + 0.3, radius=radius)
 
-    def _path_clear(self, p, path, blocked) -> bool:
-        """The next 2 m of the remaining path, against the newest map (with a slightly smaller margin)."""
-        thin = self.planner.grid(*(((0.08, 0.75) if self.ground_height is not None else (p[2] - 0.3, p[2] + 0.3))),
-                                 radius=self.body_radius + 0.05)
-        travelled, prev = 0.0, p[:2]
-        for q in path:
-            seg = math.dist(prev, q)
-            # skip the first 0.3 m: the robot itself may stand inside the margin of a nearby obstacle
-            start = prev if travelled >= 0.3 or seg < 1e-6 else (prev[0] + (q[0]-prev[0]) * min(1, (0.3-travelled)/seg),
-                                                                prev[1] + (q[1]-prev[1]) * min(1, (0.3-travelled)/seg))
-            if math.dist(start, q) > 0.05 and not self.planner.line_free(start, q, thin):
+    def _checked_plan(self, position, goal, blocked, goal_ok=None):
+        path = self.planner.plan(position, goal, blocked, goal_ok=goal_ok)
+        return path if path and self._path_clear(position, path) else None
+
+    def _path_clear(self, position, path) -> bool:
+        """Check near-term path segments against the full body footprint on the latest map."""
+        footprint = self._thin(position)
+        travelled, previous = 0.0, position[:2]
+        for waypoint in path:
+            if not self.planner.line_free(previous, waypoint, footprint):
                 return False
-            travelled += math.dist(prev, q)
-            prev = q
+            travelled += math.dist(previous, waypoint)
+            previous = waypoint
             if travelled > 2.0:
                 break
         return True
