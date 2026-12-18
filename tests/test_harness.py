@@ -124,6 +124,41 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(robot.armed)
         self.assertEqual(robot.submissions, [])
 
+    async def test_slow_sim_clock_does_not_charge_wall_wait_to_mission(self):
+        agent, _ = self.agent()
+        agent._clock = lambda: 10.0
+        agent.deadline = 10.01
+        result = await agent._current(asyncio.sleep(0.06, result='ready'), agent.inbox.current)
+        self.assertEqual(result, 'ready')
+
+    async def test_sim_deadline_interrupts_pending_work_and_cancels_it(self):
+        agent, _ = self.agent()
+        now = 10.0
+        agent._clock = lambda: now
+        agent.deadline = now + 100.0
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def pending():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        work = asyncio.create_task(agent._current(pending(), agent.inbox.current))
+        await asyncio.wait_for(started.wait(), 1.0)
+        now = agent.deadline
+        with self.assertRaisesRegex(TimeoutError, 'mission deadline expired'):
+            await asyncio.wait_for(work, 2.0)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_episode_setup_counts_against_the_sim_deadline(self):
+        agent, robot = self.agent()
+        result = await agent.run(clock=lambda: 100.0 + agent.mission.timeout_s, started_at=100.0)
+        self.assertEqual(result['error'], 'mission deadline expired')
+        self.assertFalse(robot.armed)
+        self.assertEqual(robot.submissions, [])
+
     async def test_ground_robot_uses_same_search_without_flight(self):
         self.mission = replace(self.mission, waypoints=tuple(
             replace(point, offset=(*point.offset[:2], 0.0)) for point in self.mission.waypoints))

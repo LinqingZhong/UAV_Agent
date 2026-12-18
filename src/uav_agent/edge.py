@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import Counter
+from collections.abc import Callable
 from contextlib import suppress
 
 from .memory import MissionMemory
@@ -30,6 +31,10 @@ class EdgeAgent:
         self.cleanup: str | None = None
         self.error: str | None = None
         self.deadline = 0.0
+        self._clock: Callable[[], float] | None = None
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else asyncio.get_running_loop().time()
 
     def record(self, kind: str, revision: int | None = None, **data) -> None:
         version = self.inbox.current.revision if revision is None else revision
@@ -47,7 +52,7 @@ class EdgeAgent:
     def _assert_current(self, plan: Assignment) -> None:
         if self.inbox.current.revision != plan.revision:
             raise PlanChanged
-        if asyncio.get_running_loop().time() >= self.deadline:
+        if self._now() >= self.deadline:
             raise TimeoutError('mission deadline expired')
 
     async def _current(self, operation, plan: Assignment):
@@ -55,13 +60,14 @@ class EdgeAgent:
         work = asyncio.create_task(operation)
         update = asyncio.create_task(self.inbox.after(plan.revision))
         try:
-            remaining = max(0.0, self.deadline - asyncio.get_running_loop().time())
-            finished, _ = await asyncio.wait((work, update), timeout=remaining,
-                                             return_when=asyncio.FIRST_COMPLETED)
-            self._assert_current(plan)
-            if work not in finished:
-                raise TimeoutError('mission deadline expired')
-            return work.result()
+            while True:
+                self._assert_current(plan)
+                timeout = self.deadline - self._now() if self._clock is None else 0.2
+                finished, _ = await asyncio.wait((work, update), timeout=timeout,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                self._assert_current(plan)
+                if work in finished:
+                    return work.result()
         finally:
             for task in (work, update):
                 if not task.done():
@@ -187,7 +193,7 @@ class EdgeAgent:
             self._assert_current(plan)
             timeout_s = None
             if waypoint.id == 'home' and preview.map_status == 'ego_live_return':
-                timeout_s = min(120.0, self.deadline - asyncio.get_running_loop().time())
+                timeout_s = 120.0 if self._clock is not None else min(120.0, self.deadline - self._now())
             self.last_state = await self._current(self.skills.wait_waypoint(goal, preview.position, preview.yaw,
                 on_approach=on_approach, view_pose=view_pose, timeout_s=timeout_s,
                 view_height_tolerance_m=view_height_tolerance_m,
@@ -296,7 +302,7 @@ class EdgeAgent:
                     return
                 self.status = 'waiting'
                 self._assert_current(plan)
-                remaining_s = self.deadline - asyncio.get_running_loop().time()
+                remaining_s = self.deadline - self._now()
                 try:
                     await asyncio.wait_for(self.inbox.after(plan.revision), min(1.0, remaining_s))
                 except asyncio.TimeoutError:
@@ -330,10 +336,13 @@ class EdgeAgent:
     def _mission_started(self) -> dict:
         return {'target': self.mission.target}
 
-    async def run(self, *, coordinated: bool = False) -> dict:
-        self.deadline = asyncio.get_running_loop().time() + self.mission.timeout_s
+    async def run(self, *, coordinated: bool = False, clock: Callable[[], float] | None = None,
+                  started_at: float | None = None) -> dict:
+        self._clock = clock
+        self.deadline = (self._now() if started_at is None else started_at) + self.mission.timeout_s
         self.record('mission_started', **self._mission_started())
         try:
+            self._assert_current(self.inbox.current)
             await self.skills.initialize()
             await self._search(coordinated=coordinated)
         except asyncio.CancelledError:

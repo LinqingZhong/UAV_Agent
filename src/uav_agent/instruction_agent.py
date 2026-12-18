@@ -795,13 +795,13 @@ class InstructionAgent(EdgeAgent):
                 if recalled is not None and await self._revisit_visual_sighting(plan, recalled, index):
                     approach_view_id = f'recall_{index+1}_{len(self._rejected_xy)}'
                     approach_source = None
-            if mapping and (asyncio.get_running_loop().time() > self._map_deadline or self._overview_settled(index)):
+            if mapping and (self._now() >= self._map_deadline or self._overview_settled(index)):
                 return await self._finish_map_area(plan, index, captures_before, 'overview_settled'
                                                    if self._overview_settled(index) else 'map_time_share_reached')
             self.last_state = await self._current(self.skills.get_state(), plan)
             battery = self.last_state.get('battery_fraction')
             threshold = self.skills.profile.return_battery_threshold
-            remaining = self.deadline - asyncio.get_running_loop().time()
+            remaining = self.deadline - self._now()
             if (self.skills.flight_owned and 0 < self.mission.return_time_reserve_s
                     and remaining <= self.mission.return_time_reserve_s
                     and any(item.skill == 'return_home' for item in self.steps[index+1:])):
@@ -1110,12 +1110,11 @@ class InstructionAgent(EdgeAgent):
         """Close look at every piece of furniture (WRP object-overview pass): far frontier views leave small items on
         tables too small for recognition. Viewpoints ~1.6 m beyond each cluster's edge, camera aimed at table height;
         each view is a keyframe for the cloud survey. Ends when the target is matched or the budget is spent."""
-        loop = asyncio.get_running_loop()
-        end = loop.time() + budget_s
+        end = self._now() + budget_s
         frame = self.skills.frame
         visited: list[tuple[float, float]] = []
         views = 0
-        while loop.time() < end and not self._overview_settled(index):
+        while self._now() < end and not self._overview_settled(index):
             self.last_state = await self._current(self.skills.get_state(), plan)
             local_map = await self._current(self.skills.read_map(), plan)
             here = frame.to_local(point3(self.last_state['position'], 'position'))
@@ -1167,7 +1166,7 @@ class InstructionAgent(EdgeAgent):
     async def _object_pass_then_recall(self, plan: Assignment, step: Step, index: int) -> dict | None:
         """No usable sighting left (all rejected or none): look at the furniture up close, then recall again.
         Resumable: furniture already seen from close by is skipped; the pass is over once nothing is left to look at."""
-        remaining = self.deadline - asyncio.get_running_loop().time()
+        remaining = self.deadline - self._now()
         budget = min(self.overview.get('object_pass_s', 150), 0.5 * remaining)
         self._upcoming_targets = lambda _i, s=step: [s]                  # survey this step's target
         try:
@@ -1183,7 +1182,7 @@ class InstructionAgent(EdgeAgent):
     async def _finish_map_area(self, plan: Assignment, index: int, captures_before: int, reason: str) -> dict:
         if (reason != 'overview_settled' and self.overview.get('object_pass', True) and not self._object_pass_done
                 and self._upcoming_targets(index)):
-            remaining = self.deadline - asyncio.get_running_loop().time()
+            remaining = self.deadline - self._now()
             budget = min(self.overview.get('object_pass_s', 150), 0.4 * remaining)
             views = await self._object_overview(plan, index, budget)
             self._object_pass_done = self._object_pass_exhausted
@@ -1380,10 +1379,10 @@ class InstructionAgent(EdgeAgent):
                 if step.skill == 'map_area':
                     share = self.overview.get('share', 0.5)
                     self._exploration_limit = self.actions + max(2, int(budget * share))
-                    remaining_s = self.deadline - asyncio.get_running_loop().time()
+                    remaining_s = self.deadline - self._now()
                     # frontier mapping is capped; the object pass afterwards does the close looking
-                    self._map_deadline = asyncio.get_running_loop().time() + min(share * remaining_s,
-                                                                                 self.overview.get('frontier_max_s', 60))
+                    self._map_deadline = self._now() + min(share * remaining_s,
+                                                           self.overview.get('frontier_max_s', 60))
             return await self._explore(plan, step, index)
         if step.skill in ('move', 'return_home'):
             return await self._move(plan, index, step)
@@ -1398,10 +1397,9 @@ class InstructionAgent(EdgeAgent):
                 await self._finish_dispatch(self.skills.land())
                 self.cleanup = 'grounded'
         elif step.skill == 'wait':
-            loop = asyncio.get_running_loop()
-            end = loop.time() + step.seconds
-            while loop.time() < end:
-                await self._current(asyncio.sleep(min(0.5, end-loop.time())), plan)
+            end = self._now() + step.seconds
+            while self._now() < end:
+                await self._current(asyncio.sleep(min(0.5, end-self._now())), plan)
                 self.last_state = await self._current(self.skills.check_hold(), plan)
         elif step.skill != 'status':
             raise SkillError(f'skill {step.skill} is unavailable')

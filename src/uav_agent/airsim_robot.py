@@ -426,6 +426,10 @@ class AirSimWorld:
         coarse = _grid(depth, grid)
         return np.round(coarse * 1000).astype(int).tolist()
 
+    def now_sim(self) -> float:
+        """Simulation time of the latest observation (the evaluator's clock)."""
+        return self.obs.time_s if self.obs is not None else 0.0
+
     def _scan_all(self) -> None:
         for v in self.vehicles:
             st = self.state_of(v)

@@ -282,7 +282,7 @@ async def mission(args, model) -> dict:
             summary['compiled_steps'] = [st.__dict__ for st in agent.steps]
         except Exception as exc:                            # noqa: BLE001
             summary['compile_error'] = repr(exc)
-        agent_task = asyncio.create_task(agent.run())
+        agent_task = asyncio.create_task(agent.run(clock=world.now_sim, started_at=t_sim0))
         done, _ = await asyncio.wait({agent_task, world_task}, return_when=asyncio.FIRST_COMPLETED)
         if agent_task in done:
             summary['harness'] = agent_task.result()
