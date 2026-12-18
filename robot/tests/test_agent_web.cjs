@@ -47,6 +47,31 @@ function boot() {
   return { context, elements };
 }
 
+test('global survey distinguishes transit, forecast, unobserved targets and backtrack reserve', () => {
+  const { context } = boot();
+  const turn = { events: new Element() };
+  function title(event, data) {
+    context.appendEvent({ id: 'run' }, turn, { event, data, timestamp: 0 });
+    return turn.events.children.at(-1).children[0].children[0].textContent;
+  }
+  assert.match(title('view_selected', { transit: true }), /中转/);
+  assert.equal(title('map_area_planned', { survey_guide: '4091全局建图' }), '4091全局建图');
+  assert.match(title('view_selected', { rescan_targets: [[2, 3]] }), /换角度补扫/);
+  assert.match(title('frontier_exploration_finished', {
+    reason: 'frontiers_exhausted', coverage_complete: true, remaining_frontier_groups: 0,
+    remaining_frontier_unknown_cells: 0, connected_free_cells: 23,
+    disconnected_frontier_unknown_cells: 4, rescan_count: 2,
+  }), /未知格 0.*连通空闲格 23.*补扫 2 次.*不连通区域另有 4 个/);
+  assert.match(title('view_selected', { lidar_gain: 1.27, frontier_unknown_cells: 8 }), /未知格 8.*收益 1.27/);
+  assert.match(title('frontier_exploration_finished', {
+    reason: 'frontiers_blocked', coverage_complete: false, remaining_frontier_groups: 3,
+    remaining_frontier_unknown_cells: 8, deferred_frontier_unknown_cells: 5,
+  }), /覆盖未完成.*未知格 8.*5 格已暂停补扫/);
+  assert.match(title('return_battery_reserve_reached', {
+    backtrack_m: 49.47, return_battery_threshold: 0.52,
+  }), /回退路线 49.5 米.*52%/);
+});
+
 test('approach events show the range interval, verification failures and stationary retries', () => {
   const { context } = boot();
   const turn = { events: new Element() };

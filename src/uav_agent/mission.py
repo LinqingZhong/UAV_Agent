@@ -121,6 +121,8 @@ class InstructionMission:
     takeoff_clearance_m: float | None = None
     continuous_transit: bool | None = None
     initial_search_scan: bool = True
+    survey_guide_name: str | None = None
+    survey_guide_m: tuple[tuple[float, float], ...] = ()
 
     @classmethod
     def parse(cls, raw: dict) -> InstructionMission:
@@ -171,8 +173,29 @@ class InstructionMission:
             raise ValueError('frontier exploration requires observed free space')
         if limits[0] is not None and any(hi - lo > 25 for lo, hi in zip(limits[0], limits[1])):
             raise ValueError('instruction mission bounds span at most 25 m per axis')
+        instruction = label(raw['instruction'], 'instruction', 1600)
+        guides = exploration.get('survey_guides_m', {})
+        if not isinstance(guides, dict):
+            raise ValueError('exploration.survey_guides_m must be a mapping of names to XY points')
+        guide_name, guide = None, ()
+        for name, points in guides.items():
+            if label(name, 'survey guide name') != name or ':' in name or '：' in name:
+                raise ValueError('invalid survey guide name')
+            if (
+                not isinstance(points, list)
+                or not points
+                or any(not isinstance(p, list) or len(p) != 2 for p in points)
+            ):
+                raise ValueError('a survey guide requires a list of XY points')
+            xy = tuple((number(x, 'guide x'), number(y, 'guide y')) for x, y in points)
+            named_survey = name.endswith('全局建图') and (
+                instruction.rstrip('。.!！') == name
+                or instruction.startswith((name + '，', name + ',', name + '保存', name + ' '))
+            )
+            if named_survey or instruction.startswith((name + ':', name + '：')):
+                guide_name, guide = name, xy
         return cls(
-            label(raw['instruction'], 'instruction', 1600),
+            instruction,
             *limits,
             spacing,
             leg,
@@ -187,6 +210,8 @@ class InstructionMission:
             takeoff_clearance,
             continuous_transit,
             initial_search_scan,
+            guide_name,
+            guide,
         )
 
     @property

@@ -463,6 +463,14 @@ class AgentConsole:
             return
         try:
             client = self._client(latest)
+            # A failsafe landing can end a hold before the monitoring thread
+            # reads the expiry. Releasing ownership clears the SDK's link watch.
+            control = self.controls[run_id]
+            if control.link_watch and result in ('blocked', 'inconclusive'):
+                remote = client.operator('status')
+                if (remote.get('link_watch') or {}).get('expired'):
+                    self._link_landing(latest, control, 'heartbeat_timeout')
+                    result, error = 'cancelled', None
             release_grounded(client)
             self._release_local(latest)
             self._update(run_id, acquired=0, status=result, error=error)

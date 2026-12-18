@@ -810,7 +810,13 @@ class RobotSkills:
         state = {}
         dual_turn = False
         demo_motion = {}
+        global_hold = survey and self.limit_global_survey_height
+        previous_sample = None
+        max_gap = 0.0
+        sample_count = 0
+        last_reset = None
         while time.monotonic() < deadline:
+            request_started = time.monotonic()
             state = await self._localized(moving=True)
             position = self.navigation_position(state)
             velocity = state.get('linear_velocity', state.get('velocity'))
@@ -835,6 +841,17 @@ class RobotSkills:
                 odom_stamp = state.get('odom_stamp_s')
                 if isinstance(odom_stamp, (int, float)) and math.isfinite(odom_stamp):
                     diagnostics['odom_stamp_s'] = odom_stamp
+                if global_hold:
+                    received = time.monotonic()
+                    if previous_sample is not None:
+                        max_gap = max(max_gap, received - previous_sample)
+                    previous_sample = received
+                    sample_count += 1
+                    if diagnostics.get('status') not in (None, 'stable', 'warming', 'drifting', 'moving'):
+                        last_reset = diagnostics['status']
+                    diagnostics.update(
+                        sample_count=sample_count, max_gap_s=round(max_gap, 3), last_reset=last_reset
+                    )
             if moving or navigation.get('state') in ('planning', 'executing'):
                 anchor = None
             elif anchor is None or math.dist(anchor, position) > 0.06:
@@ -843,7 +860,10 @@ class RobotSkills:
             # sample can delay submission without invalidating a stationary track.
             elif stamp - since >= 0.36 and (not dual_turn or speed <= 0.12):
                 return diagnostics if survey else None
-            await asyncio.sleep(0.12)
+            # Include SDK round-trip time in the polling period. Adding another
+            # full sleep can reset the dual-source observer on a healthy hold.
+            delay = max(0.04, 0.12 - (time.monotonic() - request_started)) if global_hold else 0.12
+            await asyncio.sleep(delay)
         diagnostics['demo_motion'] = demo_motion
         if (
             observer is not None

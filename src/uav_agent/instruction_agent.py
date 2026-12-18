@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import time
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -16,6 +16,7 @@ import numpy as np
 from .cloud_vision import CloudVisionDetector, bearing_ray, triangulate
 from .edge import EdgeAgent, PlanChanged
 from .exploration import CandidateView, ExplorationMap
+from .free_space import FreeSpace
 from .instructions import (
     EXPLORATION_SKILLS,
     MAP_SKILLS,
@@ -32,6 +33,7 @@ from .open_vocabulary import OpenVocabularyDetector
 from .photo_range import PhotoRange, estimate_photo_range, horizontal_angle, photo_approach_distance
 from .robot import (
     Observation,
+    RobotProfile,
     RobotSkills,
     RobotUnavailable,
     SdkRobot,
@@ -76,6 +78,74 @@ class _CandidateHistory:
     recall_pending: bool = False
 
 
+@dataclass
+class _SurveyBattery:
+    """Estimate charge for retracing the measured route, including detours."""
+
+    samples: deque[tuple[float, float]] = field(default_factory=deque)
+    previous: tuple | None = None
+    flown_m: float = 0.0
+    shortcuts: dict[tuple, tuple] = field(default_factory=dict)
+
+    def check_rejoin(self, route, frame, local_map, mission) -> None:
+        """Remember a single verified leg back to an earlier part of the trail."""
+        if len(route) < 3:
+            return
+        start = route[-1]
+        live = None
+        distance = 0.0
+        for i in range(len(route) - 2, -1, -1):
+            end = route[i]
+            distance += math.dist(route[i + 1], end)
+            direct = math.dist(start, end)
+            if not 0.25 <= direct <= mission.max_leg_m or distance < direct + 1.0:
+                continue
+            if live is None:
+                live = FreeSpace(local_map)
+                self.shortcuts.pop(start, None)
+            if live.supports_leg(frame.to_world(start), frame.to_world(end), clearance_m=mission.clearance_m):
+                self.shortcuts[start] = end
+
+    def return_path(self, route: list) -> list:
+        if not self.shortcuts:
+            return route
+        indices = {point: i for i, point in enumerate(route)}
+        path = []
+        i = len(route) - 1
+        while i >= 0:
+            path.append(route[i])
+            i = min(i - 1, indices.get(self.shortcuts.get(route[i]), i - 1))
+        return path[::-1]
+
+    def observe(self, position: tuple, battery: float) -> None:
+        if self.previous is not None:
+            distance = math.dist(position[:2], self.previous[:2])
+            if distance < 0.20:  # Repeated scans at a hold are not additional travel.
+                return
+            self.flown_m += distance
+        self.previous = position
+        self.samples.append((self.flown_m, battery))
+        # A rapid change just after takeoff should not dominate the whole mission.
+        # Average over at least 15 m once available to smooth integer percentages.
+        while len(self.samples) > 1 and self.flown_m - self.samples[1][0] >= 15:
+            self.samples.popleft()
+
+    def reserve(
+        self, battery: float, route: list, extra_m: float, profile: RobotProfile
+    ) -> tuple[float, float]:
+        route = self.return_path(route)
+        backtrack_m = sum(math.dist(a[:2], b[:2]) for a, b in zip(route, route[1:]))
+        floor = profile.return_battery_threshold
+        if self.flown_m < 10:
+            return floor, backtrack_m
+        start_m, start_charge = self.samples[0]
+        used_per_m = max(0.0, start_charge - battery) / (self.flown_m - start_m)
+        # Include the proposed advance and its reverse. Precise stops and corridor
+        # rechecks on return can cost roughly twice as much per metre.
+        required = used_per_m * (extra_m + 2 * (backtrack_m + extra_m))
+        return max(floor, profile.min_battery + required), backtrack_m
+
+
 class InstructionAgent(EdgeAgent):
     """Execute an interpreted instruction with locally generated views and the existing SDK skills."""
 
@@ -99,7 +169,7 @@ class InstructionAgent(EdgeAgent):
         self.captures: list[dict] = []
         self.actions = 0
         self._continuous_actions = 0
-        self._frontier_passed_cells: set[tuple[int, int]] = set()
+        self._survey_battery = _SurveyBattery()
         self._step_waypoints: dict[int, Waypoint] = {}
         self._step_origins: dict[int, tuple[float, float]] = {}
         self._view_failures = 0
@@ -175,8 +245,21 @@ class InstructionAgent(EdgeAgent):
         )
 
     async def compile(self) -> tuple[Step, ...]:
-        steps = parse_steps(await self.model.compile_instruction(self.mission.instruction))
         mission = self._profile_mission
+        instruction = mission.instruction
+        if guide := mission.survey_guide_name:
+            suffix = instruction.removeprefix(guide).strip()
+            if suffix.startswith((':', '：')):
+                instruction = suffix[1:].strip()
+            elif not suffix.rstrip('。.!！'):
+                instruction = f'全局建图，保存为 {guide}'
+            else:
+                instruction = '全局建图' + suffix
+        steps = parse_steps(await self.model.compile_instruction(instruction))
+        if mission.survey_guide_name and not (
+            len(steps) == 1 and steps[0].skill == 'map_area' and steps[0].bounds == 0
+        ):
+            raise SkillError(f'「{mission.survey_guide_name}」仅支持全局建图')
         map_area_call = None
         if any(step.skill == 'map_area' for step in steps):
             if len(steps) != 1:
@@ -190,6 +273,8 @@ class InstructionAgent(EdgeAgent):
                 map_name=call.map_name,
                 bounds=0 if mission.map_limited else dict(min_m=mission.lower, max_m=mission.upper),
             )
+            if mission.survey_guide_name:
+                map_area_call['survey_guide'] = mission.survey_guide_name
             steps = (
                 Step('start_mapping'),
                 Step('continuous_survey'),
@@ -1299,7 +1384,11 @@ class InstructionAgent(EdgeAgent):
             and self.deadline - asyncio.get_running_loop().time() <= self.mission.return_time_reserve_s
         ):
             return None
-        if self.skills.motion_battery(state) <= self.skills.profile.return_battery_threshold + 1e-7:
+        battery = self.skills.motion_battery(state)
+        reserve, _ = self._survey_battery.reserve(
+            battery, self._return_route, 2 * self.mission.max_leg_m, self.skills.profile
+        )
+        if battery <= reserve + 1e-7:
             return None
         if self.skills.maps.capture.stop_reason:
             return None
@@ -1313,7 +1402,7 @@ class InstructionAgent(EdgeAgent):
         ):
             return None
         scout = deepcopy(self.exploration)
-        scout.visited.update(self._frontier_passed_cells)
+        scout.visited.update(scout.survey.passed)
         scout.visited.add(scout.cell(waypoint.offset))
         frame = self.skills.frame
         expected = {**state, 'position': list(frame.to_world(waypoint.offset))}
@@ -1324,6 +1413,7 @@ class InstructionAgent(EdgeAgent):
             local_map,
             height,
             continuous=True,
+            predicted=True,
             endpoint_margin_m=endpoint_margin_m,
         )
         # The accumulated slice comes from the received map. The predicted pose only ranks its viewpoints.
@@ -1355,7 +1445,10 @@ class InstructionAgent(EdgeAgent):
     def _record_frontier_passage(self, waypoint: Waypoint, state: dict) -> None:
         position = self.skills.frame.to_local(self.skills.navigation_position(state))
         self._remember_return_waypoint(position)
-        self._frontier_passed_cells.add(self.exploration.cell(waypoint.offset))
+        if self.mission.map_limited:
+            self._survey_battery.observe(position, self.skills.motion_battery(state))
+        passed = position if self.mission.map_limited else waypoint.offset
+        self.exploration.survey.passed.add(self.exploration.cell(passed))
         self._continuous_actions += 1
 
     def _save_frontier_diagnostic(
@@ -1393,6 +1486,21 @@ class InstructionAgent(EdgeAgent):
                         'attempted_frontier_legs',
                     )
                 },
+                survey_probes=[
+                    (target, sorted(views)) for target, views in sorted(exploration.survey.probes.items())
+                ],
+                survey_passed=sorted(exploration.survey.passed),
+                survey_anchors=sorted(exploration.survey.anchors),
+                survey_aspects=[(t, sorted(v)) for t, v in sorted(exploration.survey.aspects.items())],
+                survey_rescans=sorted(exploration.survey.rescans.items()),
+                capture_slice=dict(
+                    free=sorted(exploration.capture_slice.free),
+                    occupied=sorted(exploration.capture_slice.occupied),
+                )
+                if exploration.capture_slice
+                else None,
+                survey_range_m=exploration.survey.range_m,
+                survey_stamp_s=exploration.survey.last_stamp,
                 retry_state=retry_state,
             )
             for name in ('retry_after', 'observed_neighbors', 'failed_frontier_legs'):
@@ -1475,7 +1583,6 @@ class InstructionAgent(EdgeAgent):
         settle_retry = False
         before_settle_stamp = None
         last_retreat_views = -1
-        self._frontier_passed_cells.clear()
         corridor_rechecks = Counter()
         pending_rechecks = {}
         exhausted_rechecks = set()
@@ -1508,6 +1615,8 @@ class InstructionAgent(EdgeAgent):
                     reason, error = 'mapping_capture_stopped', self.skills.maps.capture.stop_reason
                     break
                 position = frame.to_local(self.skills.navigation_position(self.last_state))
+                if self.mission.map_limited:
+                    self._survey_battery.observe(position, battery)
                 if height is None:
                     if self.skills.height_reference is not None or self.skills.limit_global_survey_height:
                         height = self.mission.takeoff_height
@@ -1530,11 +1639,15 @@ class InstructionAgent(EdgeAgent):
                 heading = frame.local_yaw_deg(self.last_state['heading'])
                 cell = self.exploration.cell(position)
                 if cell not in self.exploration.visited:
-                    # Reuse transit legs to reach new branches, but keep failures for this map evidence.
-                    self.exploration.attempted_frontier_legs.intersection_update(
-                        self.exploration.failed_frontier_legs
+                    # Global routes reopen when the boundary changes, not simply
+                    # because a transit stop rounded to a different waypoint cell.
+                    if not self.mission.map_limited:
+                        self.exploration.attempted_frontier_legs.intersection_update(
+                            self.exploration.failed_frontier_legs
+                        )
+                    self.exploration.mark_observed(
+                        position, heading, frame, None if self.mission.map_limited else local_map
                     )
-                    self.exploration.mark_observed(position, heading, frame, local_map)
                     self._continuous_actions += 1
                     self.record('view_checked', plan.revision, waypoint=f'frontier_view_{cell[0]}_{cell[1]}')
                 free_stamp = local_map.get('free_stamp_s')
@@ -1564,6 +1677,10 @@ class InstructionAgent(EdgeAgent):
                         )
                 blocked_details = {}
                 trace = {'actions': self._continuous_actions} if self.view_traces is not None else None
+                if self.map_area_call and self.mission.map_limited:
+                    self.exploration.capture_slice = self.skills.maps.capture_slice(
+                        self.last_state, local_map, frame.to_world((0, 0, height))[2]
+                    )
                 views = self.exploration.candidates(
                     frame,
                     {**self.last_state, 'position': list(self.skills.navigation_position(self.last_state))},
@@ -1585,6 +1702,22 @@ class InstructionAgent(EdgeAgent):
                 ]
                 if trace is not None:
                     self.view_traces.append(trace)
+                if self.mission.map_limited and self.exploration.frontier_groups:
+                    self._survey_battery.check_rejoin(self._return_route, frame, local_map, self.mission)
+                    reserve, backtrack_m = self._survey_battery.reserve(
+                        battery, self._return_route, self.mission.max_leg_m, self.skills.profile
+                    )
+                    if battery <= reserve + 1e-7:
+                        reason = 'return_battery_reserve_reached'
+                        self.record(
+                            reason,
+                            plan.revision,
+                            battery_fraction=battery,
+                            return_battery_threshold=round(reserve, 4),
+                            flown_m=round(self._survey_battery.flown_m, 2),
+                            backtrack_m=round(backtrack_m, 2),
+                        )
+                        break
                 if self.map_area_call and transit and not settled_for_finish and (not views or settle_retry):
                     # Re-enter the main loop between attempts to recheck the battery,
                     # deadline, localisation and scan. Do not fly a newly visible leg
@@ -1631,6 +1764,12 @@ class InstructionAgent(EdgeAgent):
                                 'no observed free cells at the exploration height',
                                 reason='exploration_map_unavailable',
                             )
+                        survey = self.exploration.survey
+                        if self.mission.map_limited and survey.anchors and not survey.connected_free_cells:
+                            raise RobotUnavailable(
+                                'no measured viewpoint connects to the survey slice',
+                                reason='exploration_map_unavailable',
+                            )
                     reason = (
                         'frontiers_blocked' if self.exploration.frontier_groups else 'frontiers_exhausted'
                     )
@@ -1649,6 +1788,7 @@ class InstructionAgent(EdgeAgent):
                         if (
                             settled_for_finish
                             and valid_stamp
+                            and blocked_details.get('backtrack_rejection') != 'frontier_probes_exhausted'
                             and len(self.exploration.visited) > last_retreat_views
                             and await self._retreat_for_survey_scan(plan, cell, blocked_details, diagnostic)
                         ):
@@ -1679,7 +1819,7 @@ class InstructionAgent(EdgeAgent):
                 if self.map_area_call and self.mission.map_limited:
                     self.skills.survey_frontier = self.exploration.frontier
                 try:
-                    if transit:
+                    if transit and not view.rescan_targets:
                         await self._navigate_waypoint(
                             plan,
                             view.waypoint,
@@ -1691,6 +1831,8 @@ class InstructionAgent(EdgeAgent):
                         )
                     else:
                         await self._navigate_waypoint(plan, view.waypoint)
+                    if view.rescan_targets:
+                        self.exploration.survey.record_rescan(view.rescan_targets)
                 except RobotUnavailable:
                     raise
                 except UnconfirmedCorridor as exc:
@@ -1726,6 +1868,13 @@ class InstructionAgent(EdgeAgent):
         if height is None:
             height = self.mission.takeoff_height
         global_scope = self.mission.map_limited
+        preserved_free = 0
+        if global_scope and self.map_area_call and reason in ('frontiers_exhausted', 'frontiers_blocked'):
+            preserved_free = self.skills.maps.preserve_survey_free(
+                self.exploration.frontier, self.last_state, local_map, frame.to_world((0, 0, height))[2]
+            )
+            if self.skills.maps.capture.stop_reason:
+                reason, error = 'mapping_capture_stopped', self.skills.maps.capture.stop_reason
         unknown = (
             self.exploration.frontier_unknown_cells
             if global_scope
@@ -1746,6 +1895,15 @@ class InstructionAgent(EdgeAgent):
             view_count=len(self.exploration.visited),
         )
         result['remaining_frontier_unknown_cells' if global_scope else 'remaining_unknown_cells'] = unknown
+        if global_scope:
+            survey = self.exploration.survey
+            result.update(
+                deferred_frontier_unknown_cells=survey.deferred_count,
+                disconnected_frontier_unknown_cells=survey.disconnected_unknown_cells,
+                connected_free_cells=survey.connected_free_cells,
+                rescan_count=survey.rescan_count,
+                additional_saved_free_cells=preserved_free,
+            )
         if error:
             result['error'] = error
         self.record('frontier_exploration_finished', plan.revision, **result)
@@ -2805,6 +2963,21 @@ class InstructionAgent(EdgeAgent):
         initial_length = len(self._return_route)
         shortcut_distance = 2 * self.mission.max_leg_m
         while len(self._return_route) > stop_index + 1:
+            if stop_index == 0 and not partial_legs and self._survey_battery.shortcuts:
+                route = self._survey_battery.return_path(self._return_route)
+                if route[-2] != self._return_route[-2]:
+                    # Keep the actual trail intact until the shortcut is flown.
+                    # Dispatch requires fresh free space, even for an old crossing.
+                    shortcut = Waypoint('home_rejoin', route[-2], 0.0)
+                    self._survey_battery.shortcuts.pop(route[-1])
+                    self.active = shortcut.id
+                    try:
+                        await self._navigate_return_leg(plan, shortcut)
+                    except UnconfirmedCorridor as exc:
+                        self.record('return_rejoin_blocked', plan.revision, error=str(exc)[:240])
+                    else:
+                        self.record('return_rejoined', plan.revision, offset_m=shortcut.offset)
+                        continue
             if (
                 self.skills.limit_global_survey_height
                 and stop_index == 0
@@ -3057,6 +3230,7 @@ class InstructionAgent(EdgeAgent):
         if step.skill == 'continuous_survey':
             if self._exploration_step != index:
                 self.exploration = ExplorationMap(self.mission, self.skills.profile.camera_horizontal_fov_deg)
+                self._survey_battery = _SurveyBattery()
                 self._continuous_map_key = None
                 self._exploration_step = index
             return await self._explore_continuously(plan)

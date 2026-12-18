@@ -12,6 +12,8 @@ from typing import Protocol
 
 import numpy as np
 
+from .frontier import FrontierMap
+
 
 class SurveyPort(Protocol):
     """Optional scan capability, separate from the base robot motion interface."""
@@ -95,6 +97,52 @@ class MapSkills:
             not self.ready or state_context(state) != self.context or not state.get('localisation_ok')
         ):
             raise MapSkillError(self.message or 'saved-map alignment is stale or localization changed')
+
+    def capture_slice(self, state: dict, local: dict, z: float) -> FrontierMap | None:
+        """Only this flight's registered returns and ray-carved voxels, for coverage scoring."""
+        from robot_sdk.survey_map import CELL_M, state_context
+
+        capture = self.capture
+        context = state_context(state)
+        if (
+            not context
+            or not capture
+            or capture.stop_reason
+            or capture.context != context
+            or local.get('frame_id') != context[1]
+            or local.get('epoch') != f'{context[0]}:{context[2]}'
+            or local.get('free_voxel_m') != CELL_M
+        ):
+            return None
+        layer = math.floor(z / CELL_M + 1e-9)
+        result = FrontierMap(voxel=CELL_M)
+        result.free = {(int(x), int(y)) for x, y, k in capture.free if k == layer}
+        result.occupied = {
+            result.cell(point) for point in capture.points.values() if abs(point[2] - z) <= 0.28
+        }
+        result.free.difference_update(result.occupied)
+        return result
+
+    def preserve_survey_free(self, frontier: FrontierMap, state: dict, local: dict, z: float) -> int:
+        """Persist measured map-feed rays missed between registered survey scans."""
+        from robot_sdk.survey_map import CELL_LIMIT, CELL_M
+
+        recorded = self.capture_slice(state, local, z)
+        layer = math.floor(z / CELL_M + 1e-9)
+        if recorded is None or frontier._key != (
+            local['frame_id'],
+            state['odom_epoch'],
+            local['epoch'],
+            CELL_M,
+            layer,
+        ):
+            return 0
+        extra = {(x, y, layer) for x, y in frontier.free - recorded.free - recorded.occupied}
+        if len(self.capture.free) + len(extra) > CELL_LIMIT:
+            self.capture.stop_reason = '地图达到容量上限，可保存已采集部分'
+            return 0
+        self.capture.free.update(extra)
+        return len(extra)
 
     async def read_scan(self):
         from robot_sdk.survey_map import Scan, context_key, state_context

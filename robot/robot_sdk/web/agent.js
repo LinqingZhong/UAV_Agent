@@ -21,6 +21,7 @@ const eventNames = {
   instruction_step: '技能结果', takeoff_started: '下发起飞', takeoff_completed: '起飞完成',
   waypoint_submitted: '下发航点', waypoint_arrived: '到达航点', view_selected: '选择视点',
   map_area_planned: '建图范围',
+  return_rejoined: '已接入较短返航路线', return_rejoin_blocked: '返航近路受阻，沿原航迹返回',
   frontier_exploration_finished: '连续探索结束',
   survey_settle_timeout: '建图停稳确认超时', survey_settled: '建图停稳已确认',
   frontier_waypoints_blocked: '前沿航点筛选详情',
@@ -275,6 +276,18 @@ function appendEvent(run, turn, event) {
   const details = element('details', 'agent-event');
   const summary = element('summary');
   let name = eventNames[event.event] || event.event;
+  if (event.event === 'map_area_planned' && event.data.survey_guide) {
+    name = event.data.survey_guide;
+  }
+  if (event.event === 'view_selected' && event.data.rescan_targets?.length) name += ' · 换角度补扫';
+  if (event.event === 'view_selected' && Number.isFinite(event.data.lidar_gain)) {
+    name += ` · 雷达前沿相邻未知格 ${event.data.frontier_unknown_cells} · 预计收益 ${event.data.lidar_gain.toFixed(2)}`;
+  }
+  if (event.event === 'view_selected' && event.data.transit) name += ' · 中转';
+  if (event.event === 'return_battery_reserve_reached' && Number.isFinite(event.data.backtrack_m)) {
+    const { backtrack_m, return_battery_threshold } = event.data;
+    name = `预留返航电量 · 回退路线 ${backtrack_m.toFixed(1)} 米 · 返航阈值 ${Math.round(100 * return_battery_threshold)}%`;
+  }
   if (event.event === 'survey_settle_timeout' && event.data.retry) name += ' · 等待新扫描后重试';
   if (event.event === 'survey_settled' && Array.isArray(event.data.corrected_xy_mps)) {
     name += ' · 校正后水平速度 ' + Math.hypot(...event.data.corrected_xy_mps).toFixed(3) + ' m/s';
@@ -316,6 +329,13 @@ function appendEvent(run, turn, event) {
     if (!complete) name += ' · 覆盖未完成';
     if (Number.isInteger(frontierUnknown)) {
       name += ` · 剩余前沿 ${event.data.remaining_frontier_groups} 组 · 前沿相邻未知格 ${frontierUnknown}`;
+      const deferred = event.data.deferred_frontier_unknown_cells;
+      if (deferred > 0) name += `（其中 ${deferred} 格已暂停补扫）`;
+      const { connected_free_cells: free, disconnected_frontier_unknown_cells: outside,
+        rescan_count: rescans } = event.data;
+      if (free > 0) name += ` · 连通空闲格 ${free}`;
+      if (rescans > 0) name += ` · 换角度补扫 ${rescans} 次`;
+      if (outside > 0) name += ` · 不连通区域另有 ${outside} 个前沿相邻未知格`;
     } else if (Number.isInteger(unknown)) name += ` · 剩余未知格 ${unknown}`;
   }
   summary.append(

@@ -4,13 +4,13 @@ import math
 import time
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
 
 from .free_space import FreeSpace
-from .frontier import Cell, FrontierMap
+from .frontier import VIEW_RANGE_M, Cell, FrontierMap, SurveyCoverage
 from .mission import InstructionMission, MissionFrame, Waypoint, point3
 from .robot import RobotUnavailable, SkillError, segment_distance
 
@@ -29,6 +29,8 @@ class CandidateView:
     frontier_distance_m: float | None = None
     map_candidate_count: int | None = None
     saved_map_distance_m: float | None = None
+    lidar_gain: float | None = None
+    rescan_targets: frozenset[Cell] = frozenset()
 
     def context(self) -> dict:
         result = {
@@ -47,6 +49,10 @@ class CandidateView:
             )
         if self.saved_map_distance_m is not None:
             result['saved_map_distance_m'] = self.saved_map_distance_m
+        if self.lidar_gain is not None:
+            result['lidar_gain'] = round(self.lidar_gain, 3)
+        if self.rescan_targets:
+            result['rescan_targets'] = sorted(self.rescan_targets)
         return result
 
 
@@ -65,6 +71,8 @@ class ExplorationMap:
     scanned_sectors: set[tuple[int, int]] = field(default_factory=set)
     observed_neighbors: dict[tuple[int, int], tuple[tuple[int, int], ...]] = field(default_factory=dict)
     frontier: FrontierMap = field(default_factory=FrontierMap)
+    capture_slice: FrontierMap | None = None
+    survey: SurveyCoverage = field(default_factory=SurveyCoverage)
     frontier_groups: int = 0
     frontier_unknown_cells: int = 0
     attempted_frontier_legs: set[tuple[Cell, Cell]] = field(default_factory=set)
@@ -255,6 +263,83 @@ class ExplorationMap:
                 pending.append((neighbor, first_hop))
         return None
 
+    def _guide_survey(self, current: tuple, views: list[CandidateView]) -> list[CandidateView]:
+        """Bias useful, already verified views toward successive parts of the room."""
+        guides = self.mission.survey_guide_m
+        while self.survey.guide_index < len(guides):
+            goal = guides[self.survey.guide_index]
+            distance = math.dist(current[:2], goal)
+            progress = [distance - math.dist(view.waypoint.offset[:2], goal) for view in views]
+            # A guide is a direction preference only. Never force a transit to a
+            # particular point or insist on reaching a corner behind an obstacle.
+            if distance > 0.85 and max(progress) > 0.10:
+                scale = max(view.priority for view in views) / self.mission.max_leg_m
+                return [
+                    replace(view, priority=view.priority + scale * max(0, advance))
+                    for view, advance in zip(views, progress)
+                ]
+            self.survey.guide_index += 1
+        return views
+
+    def _rescan_view(
+        self,
+        frame: MissionFrame,
+        current: tuple,
+        world_z: float,
+        live: FreeSpace,
+        departure: tuple | None,
+        alternatives: dict[Cell, set[Cell]],
+    ) -> CandidateView | None:
+        """Try finer, off-grid viewpoints when the normal waypoint grid is exhausted."""
+        start, cell = frame.to_world(current), self.cell(current)
+        layer = math.floor(world_z / live.voxel + 1e-9)
+        now = time.monotonic()
+        options = []
+        for x, y, z in live.cells:
+            origin = x, y
+            if z != layer or origin not in self.frontier.free:
+                continue
+            end = (*self.frontier.center(origin), world_z)
+            distance = math.dist(start, end)
+            if not 0.35 <= distance <= self.mission.max_leg_m:
+                continue
+            endpoint = frame.to_local(end)
+            grid = self.cell(endpoint)
+            if (
+                grid in self.unreachable
+                or self.retry_after.get(grid, 0) > now
+                or (cell, grid) in self.attempted_frontier_legs
+                or not self.mission.contains(endpoint)
+            ):
+                continue
+            targets = frozenset(alternatives.get(origin, ()))
+            if targets:
+                gain = self.survey.gain(self.frontier, end, targets)
+                options.append((-gain / (1 + distance), origin, end, targets))
+        for score, origin, end, targets in sorted(options):
+            if live.corridor_issue(
+                start, end, clearance_m=self.mission.clearance_m, departure_cell=departure
+            ):
+                continue
+            endpoint = frame.to_local(end)
+            nearest = min(targets, key=lambda t: (math.dist(t, origin), t))
+            dx, dy = nearest[0] - origin[0], nearest[1] - origin[1]
+            yaw = frame.local_yaw_deg(math.atan2(dy, dx))
+            return CandidateView(
+                Waypoint(f'rescan_{origin[0]}_{origin[1]}', endpoint, yaw),
+                math.dist(start, end),
+                None,
+                self.cell(endpoint),
+                new_visible_cells=len(targets),
+                priority=-score,
+                frontier_unknown_cells=len(targets),
+                frontier_distance_m=math.hypot(dx, dy) * live.voxel,
+                map_candidate_count=len(options),
+                lidar_gain=self.survey.gain(self.frontier, end, targets),
+                rescan_targets=targets,
+            )
+        return None
+
     def _frontier_group_summary(
         self,
         groups: list[dict[Cell, tuple[Cell, ...]]],
@@ -291,6 +376,7 @@ class ExplorationMap:
         retreat_from_subject: bool = False,
         map_guidance=None,
         continuous: bool = False,
+        predicted: bool = False,
         blocked_details: dict | None = None,
         endpoint_margin_m: float = 0.0,
     ) -> list[CandidateView]:
@@ -308,6 +394,7 @@ class ExplorationMap:
         except ValueError as exc:
             raise RobotUnavailable(str(exc), reason='exploration_map_unavailable') from exc
         current = frame.to_local(point3(state['position'], 'position'))
+        global_survey = continuous and self.mission.map_limited
         departure = None
         if continuous and self.mission.map_limited and free_space:
             departure = self.frontier.confirmed_departure(local_map, state, state['position'])
@@ -463,7 +550,11 @@ class ExplorationMap:
                 coverage_step = step / 2
                 shortlist = []
                 for view in views:
-                    footprint = self._camera_footprint(view.waypoint.offset, view.waypoint.yaw_deg, obstacles)
+                    footprint = (
+                        set()
+                        if global_survey
+                        else self._camera_footprint(view.waypoint.offset, view.waypoint.yaw_deg, obstacles)
+                    )
                     shortlist.append(
                         {
                             **view.context(),
@@ -511,13 +602,40 @@ class ExplorationMap:
                 in_bounds=in_bounds if continuous else None,
             )
             if exploring_frontiers:
-                groups = self.frontier.boundaries(in_bounds)
+                # Registered scans also cover time between decisions. Their longer
+                # rays never enter live corridor, departure or recent-reverse checks.
+                coverage = self.frontier
+                if global_survey and self.capture_slice is not None:
+                    occupied = self.frontier.occupied | self.capture_slice.occupied
+                    coverage = FrontierMap(
+                        voxel=self.frontier.voxel,
+                        free=(self.frontier.free | self.capture_slice.free) - occupied,
+                        occupied=occupied,
+                    )
+                groups = coverage.boundaries(in_bounds)
+                if global_survey:
+                    groups = self.survey.connected_groups(
+                        coverage, groups, state['position'], predicted=predicted
+                    )
+                raw_groups = groups
                 if continuous:
                     self.frontier_groups = len(groups)
                     if self.mission.map_limited:
-                        self.frontier_unknown_cells = len(
-                            {cell for group in groups for neighbors in group.values() for cell in neighbors}
+                        previous_edges = self.survey.edges
+                        groups = self.survey.pending(
+                            coverage,
+                            groups,
+                            state['position'],
+                            cell,
+                            free_space,
+                            math.floor(world_z / self.frontier.voxel + 1e-9),
+                            predicted=predicted,
+                            stamp=local_map.get('free_stamp_s'),
                         )
+                        self.frontier_unknown_cells = len(self.survey.edges)
+                        # Permit reuse through a corridor when the frontier moves,
+                        # including changes first integrated by in-flight lookahead.
+                        evidence_changed = previous_edges != self.survey.edges
                     if evidence_changed:
                         self.attempted_frontier_legs.clear()
                         self.failed_frontier_legs.clear()
@@ -533,22 +651,56 @@ class ExplorationMap:
                     near = [grid for grid in near if (cell, grid) not in self.attempted_frontier_legs]
                 frame_heading = math.degrees(frame.heading)
                 frontier_views = []
-                unvisited = [grid for grid in near if grid not in self.visited]
+                checked = self.visited | self.survey.passed if global_survey else self.visited
+                unvisited = [grid for grid in near if grid not in checked]
                 for grid in unvisited:
                     endpoint = position(grid)
                     distance = math.dist(endpoint, current)
                     rejected_groups = {} if checks is not None else None
-                    options = self.frontier.observations(
+                    options = coverage.observations(
                         frame.to_world(endpoint),
                         heading + frame_heading,
                         self.camera_horizontal_fov_deg,
                         groups,
                         rejected_groups=rejected_groups,
+                        lidar_sweep=global_survey,
+                        range_m=self.survey.range_m if global_survey else VIEW_RANGE_M,
                     )
                     if not options:
                         if checks is not None:
                             checks[grid].update(
-                                reason='no_frontier_view', rejected_frontier_groups=rejected_groups
+                                reason='frontier_probes_exhausted'
+                                if raw_groups and not groups
+                                else 'no_frontier_view',
+                                rejected_frontier_groups=rejected_groups,
+                            )
+                        continue
+
+                    if global_survey:
+                        # The LiDAR slice already knows the free space inside a camera
+                        # footprint. Count unresolved targets across the LiDAR sweep.
+                        separation = min((math.dist(grid, old) * step for old in checked), default=1.5)
+                        novelty = min(1.0, separation / min(1.3, self.mission.max_leg_m))
+                        for observation in options:
+                            yaw = math.remainder(observation.yaw_deg - frame_heading, 360)
+                            turn = abs(math.remainder(yaw - heading, 360))
+                            gain = self.survey.gain(
+                                self.frontier, frame.to_world(endpoint), observation.targets
+                            )
+                            cost = 1 + 0.25 * distance + 0.002 * turn
+                            frontier_views.append(
+                                CandidateView(
+                                    Waypoint(f'frontier_{grid[0]}_{grid[1]}', endpoint, yaw),
+                                    distance,
+                                    clear(grid)[1],
+                                    grid,
+                                    new_visible_cells=observation.unknown_cells,
+                                    priority=round(gain * (0.35 + 0.65 * novelty) / cost, 8),
+                                    frontier_unknown_cells=observation.unknown_cells,
+                                    frontier_distance_m=observation.distance_m,
+                                    map_candidate_count=len(unvisited),
+                                    lidar_gain=gain,
+                                )
                             )
                         continue
 
@@ -597,15 +749,17 @@ class ExplorationMap:
                                 saved_map_distance_m=map_distance,
                             )
                         )
+                if global_survey and frontier_views and self.mission.survey_guide_m:
+                    frontier_views = self._guide_survey(current, frontier_views)
                 frontier_views.sort(key=lambda item: (-item.priority, item.distance_m, item.cell))
                 unique_cells = {}
                 for candidate in frontier_views:
                     unique_cells.setdefault(candidate.cell, candidate)
                 if trace is not None:
-                    trace['frontier_groups'] = len(groups)
+                    trace['frontier_groups'] = len(raw_groups)
                     trace['frontier_xy'] = [
                         frame.to_local((*self.frontier.center(edge), world_z))[:2]
-                        for group in groups
+                        for group in raw_groups
                         for edge in group
                     ]
                     ranked = [candidate.context() for candidate in unique_cells.values()]
@@ -626,21 +780,51 @@ class ExplorationMap:
                         if len(shortlist) == 3:
                             break
                     return finish(shortlist, 'occupancy_frontier')
-                if groups:
-                    distances = self.frontier.distances(groups)
+                if raw_groups:
+                    if global_survey:
+                        if predicted:
+                            # A recheck or transit must start from a measured pose.
+                            return finish([], 'frontier_recheck')
+                        alternatives = self.survey.alternate_views(coverage)
+                        rescan = self._rescan_view(
+                            frame, current, world_z, free_space, departure, alternatives
+                        )
+                        if rescan:
+                            return finish([rescan], 'frontier_rescan')
+                        distances = self.survey.approach_distances(coverage, alternatives)
+                    else:
+                        distances = self.frontier.distances(groups)
                     origin = self.frontier.cell(frame.to_world(current))
                     remaining = distances.get(origin, math.inf)
 
                     def frontier_distance(grid):
                         return distances.get(self.frontier.cell(frame.to_world(position(grid))), math.inf)
 
-                    if near:
-                        best, grid = min((frontier_distance(grid), grid) for grid in near)
+                    hops = near
+                    if global_survey:
+                        # Do not circle back through the same junction until
+                        # there is new evidence at a frontier.
+                        departed = {start for start, _ in self.attempted_frontier_legs}
+                        hops = [grid for grid in near if grid not in departed]
+                    if distances and hops:
+                        best, grid = min((frontier_distance(grid), grid) for grid in hops)
                         if best < remaining:
                             return finish([view(grid, transit=True)], 'frontier_transit')
+
+                    def branch_distance(grid):
+                        if not global_survey:
+                            return frontier_distance(grid)
+                        if grid in checked or grid in self.unreachable:
+                            return math.inf
+                        # Detour only toward a viewpoint with a new line of sight.
+                        return (
+                            0 if coverage.cell(frame.to_world(position(grid))) in alternatives else math.inf
+                        )
+
                     if (
                         continuous
-                        and (hop := self._frontier_backtrack(cell, near, frontier_distance)) is not None
+                        and groups
+                        and (hop := self._frontier_backtrack(cell, hops, branch_distance)) is not None
                     ):
                         return finish([view(hop, transit=True)], 'frontier_backtrack')
                     if blocked_details is not None:
@@ -665,18 +849,22 @@ class ExplorationMap:
                             max_leg_m=self.mission.max_leg_m,
                             required_clearance_m=self.mission.clearance_m,
                             frontier_voxel_m=self.frontier.voxel,
-                            backtrack_rejection='no_route_to_an_unvisited_frontier_view',
+                            backtrack_rejection=(
+                                'no_route_to_an_unvisited_frontier_view'
+                                if groups
+                                else 'frontier_probes_exhausted'
+                            ),
                             pose_frontier_distance_m=(
                                 round(remaining * self.frontier.voxel, 3)
                                 if math.isfinite(remaining)
                                 else None
                             ),
-                            frontiers=self._frontier_group_summary(groups, frame, current, world_z),
+                            frontiers=self._frontier_group_summary(raw_groups, frame, current, world_z),
                             reason_counts=dict(Counter(check['reason'] for check in checks.values())),
                             candidates=sorted(checks.values(), key=lambda check: check['distance_m']),
                         )
                 if continuous:
-                    return finish([], 'frontier_blocked' if groups else 'frontier_exhausted')
+                    return finish([], 'frontier_blocked' if raw_groups else 'frontier_exhausted')
 
         candidates = [view(grid) for grid in near if grid not in self.visited]
         if exploring_frontiers:
