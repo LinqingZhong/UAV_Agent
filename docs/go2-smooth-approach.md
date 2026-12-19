@@ -35,19 +35,19 @@
 
 ## 安装可选的路径跟踪器
 
-在 Jetson 的独立发布目录中构建。先加载与现有规划服务相同的 Unitree 和 autonomy 环境。脚本校验上游源码哈希，只编译私有副本里的 pathFollower。目标目录必须是尚未创建的绝对路径。
+在 Jetson 的独立发布目录中构建。以下示例从包含 `component.sh` 和 `workspace/` 的发布目录运行。先加载与现有规划服务相同的 Unitree 和 autonomy 环境。脚本校验上游源码哈希，只编译私有副本里的 pathFollower。目标目录必须是尚未创建的绝对路径。
 
 ```bash
 source ~/unitree_ros2/setup.sh
 source ~/autonomy_stack_go2/install/setup.bash
-patches=robot/robot_sdk/unitree/go2_waypoint_executor/patches
+patches=workspace/robot/robot_sdk/unitree/go2_waypoint_executor/patches
 bash "$patches/build_approach_follower.sh" \
     "$HOME/autonomy_stack_go2/src/base_autonomy/local_planner" \
     "$PWD/approach_overlay"
-export GO2_APPROACH_OVERLAY="$PWD/approach_overlay"
+bash component.sh check-planner
 ```
 
-只给该发布的 planner 启动脚本设置 `GO2_APPROACH_OVERLAY`。用进程的实际可执行文件路径和 ROS 的 `approach_target` 发布、订阅计数验证加载。未加载时沿用普通跟踪和停车后对准。切换版本前确认无活动任务、无遥控接管且底盘静止。回滚时将所有组件切回同一旧发布。
+`component.sh` 只为该发布的 planner 设置 `GO2_APPROACH_OVERLAY`。使用独立 SDK 的 `run.sh planner` 时，需在该进程的环境中将此变量设置为构建产物的绝对路径。用进程的实际可执行文件路径和 ROS 的 `approach_target` 发布、订阅计数验证加载。未配置时沿用普通跟踪和停车后对准。切换版本前确认无活动任务、无遥控接管且底盘静止。回滚时将所有组件切回同一旧发布。
 
 ## 绿色假树的连续识别与定位
 

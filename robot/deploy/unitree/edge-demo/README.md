@@ -84,7 +84,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8785:127.0.0.1:8785 $go2
 
 ## 当前实机规划器与回退
 
-推理位置与 FAR 版本独立。常规安装见 [SDK 指南](../README.md) 和 [精确航点说明](../../../robot_sdk/unitree/README.md#精确航点)。以下入口只适用于现有固定部署目录 `~/go2-onboard-lab/current/runs/convergence-VfG72Yed`，依赖其下的 `workspace`、`executor/install` 和 `far_ws/install`。请勿在仓库源码目录直接运行这两个组件脚本。
+推理位置与 FAR 版本独立。常规安装见 [SDK 指南](../README.md) 和 [精确航点说明](../../../robot_sdk/unitree/README.md#精确航点)。以下入口依赖同一发布目录下的 `workspace`、`executor/install` 和 `far_ws/install`。请勿在仓库源码目录直接运行这两个组件脚本。
+
+如需在接近时逐渐对准目标，请按[路径跟踪器构建说明](../../../../docs/go2-smooth-approach.md#安装可选的路径跟踪器)把 `approach_overlay` 构建在与 `component.sh` 同级的发布目录。仅 `planner` 加载它。目录存在但缺少可执行文件时，预检会失败。未构建且未配置 `GO2_APPROACH_OVERLAY` 时继续使用原跟踪器。
 
 | 机载入口 | FAR 行为 | 已核验部署的二进制 SHA-256 |
 |---|---|---|

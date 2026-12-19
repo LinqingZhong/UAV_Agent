@@ -17,6 +17,13 @@ cmp "$install/$pkg/share/$pkg/launch/waypoint_preview.launch.py" "$sdk/$pkg/laun
 if [[ $1 == planner ]]; then
   export GO2_FAR_SETUP="$here/far_ws/install/local_setup.bash"
   test -r "$GO2_FAR_SETUP"
+  if [[ -d "$here/approach_overlay" ]]; then
+    export GO2_APPROACH_OVERLAY="$here/approach_overlay"
+    test -x "$GO2_APPROACH_OVERLAY/lib/local_planner/pathFollower" || {
+      echo "Incomplete approach overlay: $GO2_APPROACH_OVERLAY" >&2
+      exit 1
+    }
+  fi
 fi
 # A stale environment file must not silently point ROS at another checkout.
 (
