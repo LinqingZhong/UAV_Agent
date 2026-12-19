@@ -233,6 +233,11 @@ body.go2-projection .workspace > [aria-labelledby="camera-heading"] { order:-1; 
 /* Go2 task-local occupancy and routes */
 .agent-body.lidar-live { grid-template-columns: minmax(0, 56fr) minmax(0, 44fr); gap:22px; }
 .lidar-live #agent-events { max-height: 340px; }
+#go2-search { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; margin-bottom: 8px; background: #edf5ef; color: #146c61; border-radius: 8px; font-size: .9rem; }
+#go2-search figure { position: relative; width: min(210px, 100%); }
+#go2-search img { width: 100%; display: block; border-radius: 5px; }
+#go2-search i { position: absolute; border: 2px solid #ffda55; box-shadow: 0 0 0 1px #171a1c99; box-sizing: border-box; }
+#go2-search figcaption { position: absolute; bottom: 0; left: 0; padding: 2px 5px; background: #0b2429dc; color: white; font-size: .76rem; }
 .task-map-box { position:relative; }
 .lidar-live #agent-track { height:clamp(300px,32vw,450px); max-height:none; cursor:grab; touch-action:none; border:1px solid var(--line); }
 .lidar-live #agent-track:active { cursor:grabbing; }

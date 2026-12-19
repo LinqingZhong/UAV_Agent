@@ -269,18 +269,35 @@ class UnitreeClient(RobotClient):
         wait=0.0,
         execution='preview',
         observe_yaw_rad=None,
+        search_anchor=None,
+        sweep_rate_rad_s=None,
         approach_epoch=None,
+        approach_target=None,
+        return_via=False,
     ):
         params = {'points': list(points), 'frame': frame}
+        if return_via:
+            params['return_via'] = True
         if approach_epoch is not None:
             params['approach_epoch'] = approach_epoch
+        if approach_target is not None:
+            params['approach_target'] = list(approach_target)
         if observe_yaw_rad is not None:
             params['observe_yaw_rad'] = observe_yaw_rad
+        if search_anchor is not None:
+            params['search_anchor'] = list(search_anchor)
+        if sweep_rate_rad_s is not None:
+            params['sweep_rate_rad_s'] = sweep_rate_rad_s
         if execution != 'preview':
             params['execution'] = execution
         if task_id is not None:
             params['task_id'] = task_id
         return self.command('follow_waypoints', wait=wait, **params)
+
+    def finish_sweep(self, job_id, task_id):
+        from urllib.parse import quote
+
+        return self._json('POST', '/jobs/' + quote(job_id, safe='') + '/finish-sweep', {'task_id': task_id})
 
     def cancel_job(self, job_id):
         from urllib.parse import quote

@@ -82,16 +82,18 @@ class OnboardModel(Go2Vision, LiveModel):
 
 
 class TaskThread(threading.Thread):
-    def __init__(self, uid, model, token_file):
+    def __init__(self, uid, model, token_file, far_snapshot):
         super().__init__(name=f'go2-task-{uid}')
         self.uid, self.model, self.token_file = uid, model, token_file
+        self.far_snapshot = far_snapshot
         self.code = None
 
     def run(self):
         try:
             from .live_worker import launch
 
-            launch(['--execute', self.uid], onboard_model=self.model, token_file=self.token_file)
+            options = {'far_snapshot': self.far_snapshot} if self.far_snapshot is not None else {}
+            launch(['--execute', self.uid], onboard_model=self.model, token_file=self.token_file, **options)
         except Exception:
             self.code = 1
             raise
@@ -103,6 +105,8 @@ class TaskThread(threading.Thread):
 
 
 class OnboardTasks(LiveTasks):
+    far_snapshot = None
+
     def __init__(self, watch, root, model_path, token_file, *, model=None):
         self.inference = '端侧推理 · Jetson' if model is not None else '端侧推理 · Transformers'
         if model is None:
@@ -111,6 +115,6 @@ class OnboardTasks(LiveTasks):
         self.token_file = Path(token_file)
 
     def _start_worker(self, uid, folder):
-        worker = TaskThread(uid, self.model, self.token_file)
+        worker = TaskThread(uid, self.model, self.token_file, self.far_snapshot)
         worker.start()
         return worker

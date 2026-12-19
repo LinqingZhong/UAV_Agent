@@ -1,6 +1,8 @@
 """Isolated worker for one previewed Go2 task. Started by LiveTasks."""
 
 import asyncio
+import base64
+import io
 import json
 import math
 import os
@@ -10,6 +12,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+from PIL import Image
+
 from uav_agent.instructions import Step
 from uav_agent.memory import MissionMemory
 from uav_agent.mission import Assignment, PlanInbox
@@ -18,17 +22,20 @@ from uav_agent.unitree.communication import TimedClient, agent_channel
 from uav_agent.unitree.object_vision import Go2Vision
 from uav_agent.unitree.open_search import (
     TREE_STANDOFF_M,
-    OpenSearchMap,
+    FlowSearchMap,
     endpoint_clearance,
     search_mission,
     track_bounds,
 )
+from uav_agent.unitree.return_route import TransitChanged, supported_stop
 from uav_agent.unitree.robot import Go2Skills, UnitreeRobot
 from uav_agent.unitree.task_map import TaskMap
 
+from .capture_window import CaptureWindow
 from .live_tasks import GREEN_TREE, MODEL_PATH
 from .static_object import StaticObjectAgent
 from .static_tree import TreeVerifier
+from .tree_alignment import OBSERVATION_RESERVE_M
 
 root = Path('outputs/tree-check')
 MIN_BATTERY = 0.15
@@ -60,6 +67,17 @@ def log(kind, **data):
 class Monitored(UnitreeRobot):
     origin = None
     map_epoch = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.capture_window = CaptureWindow()
+
+    async def monitor_state(self):
+        generation = self._dispatch_generation
+        raw = await super().monitor_state()
+        if generation == self._dispatch_generation:
+            self.capture_window.observe(raw, generation)
+        return raw
 
     def _check_dispatch(self):
         if not execute or stop.exists() or time.monotonic() - begin > mission.timeout_s + 15:
@@ -116,18 +134,38 @@ class Monitored(UnitreeRobot):
         s = await self.state()
         dest = self.origin.to_local(position)
         length = math.dist(position[:2], s['position'][:2])
-        if length > mission.max_leg_m + 1e-6:
+        pair = self.transit_pair
+        if pair is None and length > mission.max_leg_m + 1e-6:
             raise SkillError('waypoint exceeds single-leg limit')
         if length < 0.10 and not turn_only:
             raise SkillError('already at requested position')
         m = await self.local_map()
+        if pair and (
+            turn_only
+            or pair.limit != mission.max_leg_m
+            or not pair.supported(self.origin, s, m)
+            or not all(mission.contains(self.origin.to_local(p)) for p in (pair.via, pair.end))
+        ):
+            raise TransitChanged('Go2 transit corridor changed before dispatch')
         gap = endpoint_clearance(m, position)
+        if self.observation_epoch is not None and (
+            m['epoch'] != self.observation_epoch or not supported_stop(m, s, position, OBSERVATION_RESERVE_M)
+        ):
+            raise SkillError('observation turn clearance changed before dispatch')
+        via = (
+            self.return_via_target is not None
+            and math.dist(position[:2], self.origin.position[:2]) > 0.30
+            and length > 0.25
+            and supported_stop(m, s, position, 0.15)
+        )
         # Distance is telemetry only. FAR and localPlanner own translation.
         log(
             'preview',
             target=position,
             relative=dest,
+            via=pair.via if pair else None,
             body_clearance_m=gap,
+            return_via=via,
             leg_m=length,
             turn_only=turn_only,
             max_leg_m=mission.max_leg_m,
@@ -135,7 +173,11 @@ class Monitored(UnitreeRobot):
         if stop.exists() or time.monotonic() - begin > mission.timeout_s + 15:
             raise RobotUnavailable('cancelled or expired')
         started = time.monotonic()
-        job = await super().goal(position, yaw, turn_only=turn_only)
+        self.return_via_checked = via
+        try:
+            job = await super().goal(position, yaw, turn_only=turn_only)
+        finally:
+            self.return_via_checked = False
         log('accepted', elapsed=time.monotonic() - started, job=job)
         return job
 
@@ -157,17 +199,30 @@ class Skills(Go2Skills):
         log('arrival', id=goal['id'], error=error, state=state)
         if error > 0.25:
             raise RobotUnavailable('arrival error exceeds 25 cm')
+        if goal.get('params', {}).get('return_via'):
+            if error > 0.20 or not supported_stop(await self.robot.local_map(), state, state['position'], 0):
+                raise SkillError('return via position or clearance not verified')
+            log('return_via_verified', id=goal['id'], error=error)
         return state
 
 
 class Search(StaticObjectAgent):
-    exploration_type = OpenSearchMap
+    continuous_search = True
+    inspecting = False
+    exploration_type = FlowSearchMap
     standoff_m = TREE_STANDOFF_M
 
     def verifier_for(self, target):
         if target == GREEN_TREE:
             return TreeVerifier(self.model)
         return super().verifier_for(target)
+
+    async def _inspect_visual_target(self, *args, **kwargs):
+        self.inspecting = True
+        try:
+            return await super()._inspect_visual_target(*args, **kwargs)
+        finally:
+            self.inspecting = False
 
     async def _move(self, plan, index, step):
         if step.skill == 'move':
@@ -180,12 +235,50 @@ class Search(StaticObjectAgent):
         return await super()._move(plan, index, step)
 
 
+class SearchDisplay:
+    """Keep one small, frame-aligned crop reference separate from live RGB."""
+
+    previous = thumbnail = None
+
+    def snapshot(self, agent, skills):
+        phase = None
+        if agent.inspecting:
+            phase = '静止复核 · 并行评估下一视点'
+        elif skills.turn_scan:
+            phase = '转向扫视 · 跟踪候选'
+        elif skills.arrival_scan:
+            phase = '到点预检' if skills.arrival_scan.vote_anchor else '行进搜索'
+        elif skills.robot.transit_pair:
+            phase = '中间航点连续通过'
+        candidate = agent.candidate_snapshot
+        if not candidate or not 0 <= time.time() - candidate[0].time_s < 4:
+            self.previous = self.thumbnail = None
+        elif candidate is not self.previous:
+            self.previous, self.thumbnail = candidate, None
+            obs, box, label = candidate
+            try:
+                with Image.open(io.BytesIO(obs.jpeg)) as image:
+                    image.draft('RGB', (240, 135))
+                    image.thumbnail((240, 135))
+                    buffer = io.BytesIO()
+                    image.convert('RGB').save(buffer, 'JPEG', quality=65)
+                self.thumbnail = dict(
+                    jpeg=base64.b64encode(buffer.getvalue()).decode('ascii'),
+                    box=box,
+                    label=label,
+                    captured=obs.time_s,
+                )
+            except (OSError, ValueError):
+                pass
+        return dict(phase=phase, sample=self.thumbnail)
+
+
 async def main():
     with agent_channel(os.environ.get('GO2_AGENT_SSH')) as port:
         await run_task(port)
 
 
-async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
+async def run_task(port, model=None, token_file=Path('.venv/unitree.token'), far_snapshot=None):
     robot = Monitored(
         '127.0.0.1',
         port,
@@ -222,8 +315,10 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
     memory = MissionMemory(folder)
     inbox = PlanInbox(Assignment(1, 'execute'))
     agent = Search(skills, model, inbox, memory, trace_views=True)
+    agent.far_snapshot = far_snapshot
     agent.steps = steps
     path = [[0.0, 0.0, 0.0]]
+    display = SearchDisplay()
     heading = 0.0
 
     def publish(status, done=False, error=None):
@@ -256,6 +351,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
             bounds=track_bounds(path, events),
             obstacles=[],
             task_map=task_map.snapshot(agent.exploration),
+            search=None if done else display.snapshot(agent, skills),
         )
         if done:
             (folder / 'watch.json').write_text(json.dumps(d, ensure_ascii=False), encoding='utf8')
@@ -323,7 +419,7 @@ async def run_task(port, model=None, token_file=Path('.venv/unitree.token')):
         memory.close()
 
 
-def launch(args, *, onboard_model=None, token_file=None):
+def launch(args, *, onboard_model=None, token_file=None, far_snapshot=None):
     global uid, folder, stop, instruction, steps, mission, execute, begin, task_map
     if len(args) != 2 or args[0] not in ('--execute', '--check') or not re.fullmatch('[0-9a-f]{12}', args[1]):
         raise ValueError('expected operation and task id')
@@ -341,7 +437,7 @@ def launch(args, *, onboard_model=None, token_file=None):
         if onboard_model is None:
             asyncio.run(main())
         else:
-            asyncio.run(run_task(8810, onboard_model, token_file))
+            asyncio.run(run_task(8810, onboard_model, token_file, far_snapshot))
     except Exception as exc:
         (folder / 'error.txt').write_text(str(exc)[:300], encoding='utf8')
         raise

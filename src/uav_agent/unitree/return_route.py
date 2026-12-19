@@ -1,9 +1,78 @@
 """Shortcuts for Go2 return legs, selected in odometry coordinates."""
 
 import math
+from dataclasses import dataclass
 
 from ..robot import SkillError
 from .open_search import DISPATCH_MARGIN_M, envelope
+
+
+def supported_stop(scan, state, point, reserve):
+    """Check a stopping site only. FAR and localPlanner still own the path."""
+    voxel = scan.get('voxel_m', 0)
+    if not (
+        scan.get('status') == 'ready'
+        and scan.get('epoch')
+        and scan.get('frame_id') == 'odom'
+        and 0 < voxel <= 0.30
+        and scan.get('ground')
+        and scan.get('occupied')
+        and math.dist(scan['position'], state['position']) <= 0.08
+        and abs(scan['stamp_s'] - state['odom_stamp_s']) <= 0.5
+    ):
+        return False
+    xy = point[:2]
+    radius = envelope(voxel) + reserve
+    return any(math.dist(xy, p[:2]) <= min(0.36, 0.15 + 1.4 * voxel) for p in scan['ground']) and all(
+        math.dist(xy, p[:2]) >= radius for p in scan['occupied']
+    )
+
+
+class TransitChanged(SkillError):
+    """The combined corridor failed revalidation before any job was sent."""
+
+
+@dataclass(frozen=True)
+class TransitPair:
+    """Two ordinary FAR legs. The executor advances within 30 cm of the via point."""
+
+    via: tuple
+    end: tuple
+    epoch: str
+    odom_epoch: int
+    limit: float
+
+    def bounded(self, state):
+        start = state['position']
+        first = math.dist(start[:2], self.via[:2])
+        second = math.dist(self.via[:2], self.end[:2])
+        # Reserve the whole pass radius on the next leg, including corner cuts.
+        return (
+            state.get('odom_epoch') == self.odom_epoch
+            and 0.45 <= first <= self.limit - DISPATCH_MARGIN_M
+            and 0.45 <= second <= self.limit - DISPATCH_MARGIN_M - 0.30
+            and max(abs(p[2] - start[2]) for p in (self.via, self.end)) <= 0.15
+            and math.dist(start[:2], self.end[:2]) > max(first, second)
+        )
+
+    def supported(self, frame, state, scan):
+        if not self.bounded(state) or not self.epoch or self.epoch != scan.get('epoch'):
+            return False
+        # Validate both segments against one fresh scan, with actual robot pose
+        # as the scan origin. The second segment must also have ground support.
+        local = frame.to_local(self.via)
+        if shortcut_index([local], 0, 1, frame, state, scan, self.limit) != 0:
+            return False
+        return _supported(self.via, self.end, scan.get('ground'), scan['occupied'], scan['voxel_m'])
+
+
+def transit_pair(mission, frame, state, scan, via, end):
+    if not all(mission.contains(p) for p in (via, end)):
+        return None
+    pair = TransitPair(
+        frame.to_world(via), frame.to_world(end), scan.get('epoch'), frame.epoch, mission.max_leg_m
+    )
+    return pair if pair.supported(frame, state, scan) else None
 
 
 def _supported(start, end, ground, obstacles, voxel):

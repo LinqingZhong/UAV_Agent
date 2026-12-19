@@ -72,11 +72,11 @@ class Monitor:
             self.pending = None
             call['done'].set()
 
-    def capture(self):
+    def capture(self, *, max_age=0.24):
         from unitree_api.msg import Request
 
         with self.lock:
-            if self.frame and time.monotonic() - self.frame[0] < 0.24:
+            if self.frame and time.monotonic() - self.frame[0] < max_age:
                 return self.frame[1:]
             call = self.pending
             if call is None:

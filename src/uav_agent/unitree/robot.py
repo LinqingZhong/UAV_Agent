@@ -65,6 +65,7 @@ class UnitreeRobot:
         self.execution = execution
         self.min_battery = min_battery
         self.approach_epoch = None
+        self.approach_target = None
         self._dispatch_lock = asyncio.Lock()
         self._reads = PendingReads()
         self._job_id = None
@@ -75,6 +76,11 @@ class UnitreeRobot:
         self._completed = None
         self._dispatch_generation = 0
         self.turn_anchor = None
+        self.sweep_rate = None
+        self.transit_pair = None
+        self.return_via_target = None
+        self.return_via_checked = False
+        self.observation_epoch = None
 
     def validate_steps(self, steps):
         for step in steps:
@@ -232,7 +238,9 @@ class UnitreeRobot:
             backend='unitree',
             planner={'ready': True},
             observation_turn=self.execution == 'live' and 'observation_turn' in raw.get('capabilities', []),
+            search_sweep=self.execution == 'live' and 'search_sweep' in raw.get('capabilities', []),
             linear_velocity=motion.get('velocity_mps'),
+            forwarding=(raw.get('chassis') or {}).get('forwarding'),
             battery_fraction=battery,
             navigation=navigation,
             mode=motion.get('mode'),
@@ -303,6 +311,10 @@ class UnitreeRobot:
             raise RobotUnavailable('Go2 odometry changed before dispatch')
         target = point3(position, 'Go2 target')
         if observe_yaw is not None:
+            if self.sweep_rate is not None and (
+                self.turn_anchor is None or 'search_sweep' not in raw.get('capabilities', [])
+            ):
+                raise SkillError('search sweep unavailable')
             if self.execution != 'live' or 'observation_turn' not in raw.get('capabilities', []):
                 raise SkillError('Go2 gateway does not support observation turns')
             if math.dist(target, pose['position']) > 0.08:
@@ -311,6 +323,31 @@ class UnitreeRobot:
         if abs(target[2] - pose['position'][2]) > 0.15:
             raise SkillError('Go2 requires a planar waypoint at body height')
         # MissionFrame has already rotated the offset. The Go2 planner uses map == odom.
+        points = [target]
+        via = self.return_via_checked and 'return_via' in raw.get('capabilities', ())
+        if via and (
+            self.execution != 'live'
+            or self.return_via_target is None
+            or math.dist(target, self.return_via_target) > 1e-5
+            or observe_yaw is not None
+            or self.approach_epoch
+            or self.approach_target is not None
+            or self.turn_anchor is not None
+        ):
+            raise SkillError('invalid Go2 return via dispatch')
+        pair = self.transit_pair
+        if pair is not None:
+            if (
+                self.execution != 'live'
+                or observe_yaw is not None
+                or self.approach_epoch
+                or self.approach_target is not None
+                or self.turn_anchor is not None
+                or tuple(target) != tuple(pair.end)
+                or not pair.bounded(pose)
+            ):
+                raise SkillError('invalid Go2 transit dispatch')
+            points.insert(0, pair.via)
         self._check_dispatch()
         self._dispatch_generation += 1
         self._idle = False
@@ -320,12 +357,24 @@ class UnitreeRobot:
         try:
             job = await asyncio.to_thread(
                 self.client.follow_waypoints,
-                [target],
+                points,
                 frame='map',
                 task_id=self._pending_task,
                 execution=self.execution,
                 observe_yaw_rad=observe_yaw,
+                **({'return_via': True} if via else {}),
+                **(
+                    {'sweep_rate_rad_s': self.sweep_rate}
+                    if observe_yaw is not None and self.sweep_rate is not None
+                    else {}
+                ),
+                **(
+                    {'search_anchor': self.turn_anchor}
+                    if observe_yaw is not None and self.turn_anchor is not None
+                    else {}
+                ),
                 **({'approach_epoch': self.approach_epoch} if self.approach_epoch else {}),
+                **({'approach_target': self.approach_target} if self.approach_target is not None else {}),
             )
         except RobotClientError as exc:
             if exc.status in (400, 401, 403, 404, 409, 503):
@@ -358,15 +407,34 @@ class UnitreeRobot:
                 raise RobotUnavailable('Go2 observation stop rejected')
             if not ack.get('cancel_requested'):
                 return False
+            if ack.get('already_canceling'):
+                raise RobotUnavailable('Go2 observation was already canceled')
             receipt = await asyncio.to_thread(self.client.wait_job, job_id, 2.0)
+            result = receipt.get('result') or {}
+            # A ROS success may land between our stop and its acknowledgement.
+            # Only reconcile our own cancellation of this exact tracked leg.
+            completed = (
+                result.get('ros_status') == 4
+                and result.get('missed_waypoints') == []
+                and ack.get('already_canceling') is False
+                and active['params'].get('task_id')
+                and active['params'] == ack.get('params') == receipt.get('params')
+                and active.get('goal_id')
+                and active['goal_id'] == ack.get('goal_id') == receipt.get('goal_id')
+            )
             if (
                 receipt.get('id') != job_id
                 or receipt.get('phase') != 'canceled'
                 or receipt.get('status') != 'error'
                 or receipt.get('drive_stop_reason')
-                or (receipt.get('result') or {}).get('ros_status') != 5
+                or not (result.get('ros_status') == 5 or completed)
             ):
                 raise RobotUnavailable('Go2 observation stop unconfirmed')
+            if completed:
+                stopped = await self._snapshot()
+                self._ready(stopped)
+                if stopped.get('active_job') or stopped['chassis'].get('forwarding') is not False:
+                    raise RobotUnavailable('Go2 observation still active')
             self._job_id = None
             return True
 
@@ -416,11 +484,16 @@ class Go2Skills(RobotSkills):
             raise ValueError('Go2 skills require a Unitree adapter and a ground-only profile')
         super().__init__(robot, profile, mission)
         self.turn_scan = None
+        self.arrival_scan = None
         self.bearing_monitor = None
 
     async def get_state(self) -> dict:
         state = await self.robot.state()
-        return {**compact_state(state), 'observation_turn': state.get('observation_turn', False)}
+        return {
+            **compact_state(state),
+            'observation_turn': state.get('observation_turn', False),
+            'search_sweep': state.get('search_sweep', False),
+        }
 
     async def wait_waypoint(self, goal, position, yaw, *, view_pose=False, **kwargs) -> dict:
         if (
@@ -436,6 +509,8 @@ class Go2Skills(RobotSkills):
             kwargs['reconsider'] = self.turn_scan.progress
         elif self.bearing_monitor is not None:
             kwargs['reconsider'] = self.bearing_monitor
+        elif self.arrival_scan is not None and not kwargs.get('reconsider'):
+            kwargs['reconsider'] = self.arrival_scan.progress
         return await super().wait_waypoint(goal, position, yaw, view_pose=False, **kwargs)
 
     async def _wait_observation(self, goal, position, timeout_s):
@@ -457,6 +532,8 @@ class Go2Skills(RobotSkills):
                 held = await self._localized(moving=True)
                 if (
                     held.get('navigation')
+                    or held.get('odom_epoch') != state.get('odom_epoch')
+                    or held['odom_stamp_s'] < state['odom_stamp_s']
                     or math.dist(position[:2], held['position'][:2]) > arrival.radius_m
                     or abs(position[2] - held['position'][2]) > 0.15
                     or math.dist(state['position'][:2], held['position'][:2]) > 0.02

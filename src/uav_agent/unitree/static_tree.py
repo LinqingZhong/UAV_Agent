@@ -1,14 +1,18 @@
 """Optional green-foliage verification for the original Go2 tree experiment."""
 
+import asyncio
+import math
+
 import cv2
 import numpy as np
 
 from ..models import Detection
 from ..robot import SkillError
 from .box_registration import register_box
-from .object_vision import comparable, same_region
+from .object_vision import Go2Vision, comparable, same_region
 from .projection_fusion import SparseDepth, WeakDepth, projected_fix
 from .static_object import StaticObjectAgent
+from .tree_alignment import camera_error
 
 MIN_GREEN_FRACTION = 0.04
 
@@ -27,12 +31,60 @@ def _tree_mask(rgb, box):
     return cv2.dilate(mask, np.ones((17, 17), np.uint8))
 
 
+def lower_support(world, heights, stats):
+    """Prefer a compact vertical base within the already validated foliage layer."""
+    base = heights <= 0.30
+    center = np.median(world[:, :2], axis=0)
+    points = world[base]
+    use_base = (
+        len(points) >= 3
+        and np.ptp(heights[base]) >= 0.04
+        and np.linalg.norm(np.ptp(points[:, :2], axis=0)) <= 0.12
+        and np.linalg.norm(np.median(points[:, :2], axis=0) - center) <= 0.25
+    )
+    if stats is not None:
+        stats.update(
+            surface_xy=center.tolist(),
+            lower_points=len(points),
+            anchor_points=len(points) if use_base else len(world),
+            anchor_source='lower_foliage' if use_base else 'surface',
+        )
+    return points if use_base else world
+
+
 def stationary_fix(packet, box, *, stats=None):
-    """Tree-specific visual support, with the same geometry as other objects."""
+    """Localize within one verified surface, without floor or background points."""
     try:
-        return projected_fix(packet, box, mask_provider=_tree_mask, stats=stats)
+        return projected_fix(
+            packet, box, mask_provider=_tree_mask, anchor_provider=lower_support, stats=stats
+        )
     except SparseDepth as exc:
         raise WeakDepth(f'sparse green returns: {exc.count}') from exc
+
+
+def foliage_candidate(obs, bearing):
+    """Propose a unique, upright region near a previously observed bearing."""
+    image = cv2.imdecode(np.frombuffer(obs.jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    mask = foliage_mask(cv2.resize(image, (480, 270), interpolation=cv2.INTER_AREA))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((13, 9), np.uint8))
+    components = cv2.connectedComponentsWithStats(mask)[2]
+    candidates = []
+    for x, y, w, h, area in components[1:].tolist():
+        if not (24 <= w <= 144 and h >= max(68, w) and area >= 0.22 * w * h):
+            continue
+        # Include a narrow border and the trunk below the canopy.
+        box = (
+            max(0, x - w // 10) * 1000 // 480,
+            max(0, y - h // 10) * 1000 // 270,
+            min(480, x + w + w // 10) * 1000 // 480,
+            min(270, y + h + h // 3) * 1000 // 270,
+        )
+        if abs(math.remainder(obs.heading + camera_error(box) - bearing, math.tau)) <= math.radians(12):
+            candidates.append(box)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 class TreeVerifier:
@@ -98,6 +150,15 @@ class TreeVerifier:
         self.reference = (obs, box)
         return Detection(True, box, detail + ' ' + result.detail)
 
+    async def preview(self, target, obs, bearing):
+        """Reacquire only after a semantic find. Color alone cannot confirm a tree."""
+        box = await asyncio.to_thread(foliage_candidate, obs, bearing)
+        if box and (await asyncio.to_thread(self.foliage, obs, box))[0]:
+            vote = await self.model.detect(target, obs, suggested_box=box)
+            if vote.confirmed and same_region(box, vote.box):
+                return Detection(True, box, 'bearing crop: ' + vote.detail)
+        return Detection(False, detail='no verified bearing crop', uncertain=True)
+
     async def check(self, target, obs, detector):
         if self.reference is None:
             return self.first(obs, await detector(target, obs))
@@ -112,6 +173,12 @@ class TreeVerifier:
             detail += f' registered dx={box[0] - original[0]} dy={box[1] - original[1]}/1000'
         if not supported:
             return Detection(False, box, detail, uncertain=True)
+        if moved and isinstance(self.model, Go2Vision):
+            result = await self.model.detect(target, obs, suggested_box=box)
+            if result.confirmed and same_region(box, result.box):
+                self.reference = (obs, box)
+                return Detection(True, box, detail + ' registered crop: ' + result.detail)
+            return Detection(False, box, 'unconfirmed registered crop: ' + result.detail, uncertain=True)
         result = await (detector or self.model.detect)(target, obs)
         if not result.confirmed:
             return result

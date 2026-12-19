@@ -36,8 +36,8 @@ class VisualCoverage:
         # Cells beyond the initial search disk still count, at a lower weight.
         return {cell: 1.0 + 0.8 * (1.0 - covered[i] / totals[i]) for cell, i in sectors.items()}
 
-    def footprint(self, origin, heading, obstacles, step, fov):
-        """Return visible and shadowed grid cells. Use a 1 degree depth buffer."""
+    def visibility(self, origin, obstacles, step):
+        """Build one 360 degree depth buffer for all headings at this origin."""
         x, y, z = origin
         radius = math.ceil(self.distance / step)
         axis = np.arange(-radius, radius + 1)
@@ -45,7 +45,7 @@ class VisualCoverage:
         dx, dy = i * step - x, j * step - y
         r = np.hypot(dx, dy)
         az = np.degrees(np.arctan2(dy, dx))
-        sector = (r >= step) & (r <= self.distance) & (abs((az - heading + 180) % 360 - 180) <= fov / 2)
+        in_range = (r >= step) & (r <= self.distance)
         points = obstacles[(obstacles[:, 2] >= z - 0.15) & (obstacles[:, 2] <= z + 1.1), :2]
         depth = np.full(360, np.inf)
         if len(points):
@@ -54,15 +54,27 @@ class VisualCoverage:
             use = (d > 0.12) & (d <= self.distance)
             angles = np.rint(np.degrees(np.arctan2(oy[use], ox[use]))).astype(int)
             half = np.ceil(np.degrees(np.arctan2(self.voxel * 0.707, d[use]))).astype(int)
-            for angle, span, dist in zip(angles, half, d[use]):
-                bins = np.arange(angle - span, angle + span + 1) % 360
-                depth[bins] = np.minimum(depth[bins], dist)
+            # Expand each angular interval once. Repeated bins must keep the
+            # closest obstacle even when intervals wrap around zero degrees.
+            widths = 2 * half + 1
+            starts = widths.cumsum() - widths
+            bins = np.repeat(angles - half - starts, widths) + np.arange(widths.sum())
+            np.minimum.at(depth, bins % 360, np.repeat(d[use], widths))
         visible = r <= depth[np.rint(az).astype(int) % 360] + step / 2
+        return i[in_range], j[in_range], az[in_range], visible[in_range]
+
+    @staticmethod
+    def sector_cells(visibility, heading, fov, *, include_hidden=True):
+        i, j, az, visible = visibility
+        sector = abs((az - heading + 180) % 360 - 180) <= fov / 2
 
         def cells(mask):
             return set(zip(i[mask].tolist(), j[mask].tolist()))
 
-        return cells(sector & visible), cells(sector & ~visible)
+        return cells(sector & visible), cells(sector & ~visible) if include_hidden else None
+
+    def footprint(self, origin, heading, obstacles, step, fov):
+        return self.sector_cells(self.visibility(origin, obstacles, step), heading, fov)
 
     def snapshot(self, seen, step, fov):
         return dict(

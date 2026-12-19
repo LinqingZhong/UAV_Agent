@@ -7,6 +7,9 @@ const feeds = new Map();
 const individualCards = new Map();
 const mapCards = new Map();
 const cameras = new Map();
+const go2Preview = document.body.hasAttribute("data-go2-preview");
+let fleetUpdated = 0;
+let fleetLatency = 0;
 const maps = new Map();
 // An unavailable map asset must not prevent device discovery and reconnection.
 const globalMapView = createGlobalMapView();
@@ -686,8 +689,10 @@ function makeCamera(device) {
 }
 
 function showCamera(card, device) {
-  const url = cameras.get(device.id)?.url;
-  const ready = device.online && device.capabilities.includes("camera") && url;
+  const entry = cameras.get(device.id);
+  const url = entry?.url;
+  const preview = go2Preview && device.provider === "unitree" && !card.projection?.on.checked;
+  const ready = (device.online || preview) && device.capabilities.includes("camera") && url;
   const image = $("img", card);
   if (ready && image.getAttribute("src") !== url) image.src = url;
   image.hidden = !ready;
@@ -695,6 +700,15 @@ function showCamera(card, device) {
   placeholder.hidden = Boolean(ready);
   placeholder.textContent = !device.capabilities.includes("camera") ? "无相机" : device.sdk ? "等待相机" : "SDK 未运行";
   $(".view-status", card).textContent = card.projection?.frozen ? "已冻结" : device.gimbal_warning || (ready ? "实时" : "");
+  if (preview && ready && !card.projection?.frozen) {
+    const age = performance.now() - entry.frameAt;
+    const status = $(".view-status", card);
+    const stale = !device.online || entry.failed || age > 1500;
+    status.textContent = stale
+      ? `画面过期 · 保留末帧 ${(age / 1000).toFixed(1)} s`
+      : `${entry.fps || "—"} FPS · 请求 ${entry.latency} ms`;
+    status.style.color = stale ? "#d97706" : "";
+  }
   if (!ready && !card.projection?.frozen && card.projection?.data) card.projection.clear("等待相机");
 }
 
@@ -897,7 +911,7 @@ function render() {
   $("#control-count").textContent = controlled.length;
   $("#connection-dot").classList.toggle("online", linked.length > 0);
   $("#environment").hidden = !devices.some(device => device.provider === "demo");
-  $("#camera-count").textContent = linked.length ? `${linked.length} 台已连接` : "";
+  if (!go2Preview) $("#camera-count").textContent = linked.length ? `${linked.length} 台已连接` : "";
   $("#feeds-empty").hidden = linked.length > 0;
   $("#individual-empty").hidden = individuals.length > 0;
   removeAbsent(feeds, new Set(linked.map(device => device.id)), node => node.remove());
@@ -1377,6 +1391,40 @@ $("#go2-start").onclick = () => {
   liveDialog.close();
   if (liveInput && !liveRunning && task && task.instruction === $("#agent-text").value.trim()) sendTask(task);
 };
+let searchExpiry;
+function renderGo2Search(state) {
+  let panel = $("#go2-search");
+  const search = state.running && state.status !== "cancelling" && state.search;
+  if (!panel && !search) return;
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "go2-search";
+    panel.innerHTML = '<b></b><figure><img alt="识别取样帧"><i></i><figcaption></figcaption></figure>';
+    $("#agent-plan").after(panel);
+  }
+  clearTimeout(searchExpiry);
+  const sample = search?.sample, box = sample?.box;
+  const valid = sample?.jpeg && Array.isArray(box) && box.length === 4 &&
+    box.every(n => Number.isFinite(n) && n >= 0 && n <= 1000) && box[0] < box[2] && box[1] < box[3];
+  panel.hidden = !search?.phase && !valid;
+  $("b", panel).textContent = search?.phase || "";
+  const figure = $("figure", panel);
+  figure.hidden = !valid;
+  if (valid) {
+    const key = [state.id, sample.captured, sample.label].join("/");
+    if (figure.dataset.frame !== key) {
+      figure.dataset.frame = key;
+      $("img", figure).src = "data:image/jpeg;base64," + sample.jpeg;
+      $("figcaption", figure).textContent = sample.label + " · 取样帧";
+      Object.assign($("i", figure).style, {
+        left: box[0] / 10 + "%", top: box[1] / 10 + "%",
+        width: (box[2] - box[0]) / 10 + "%", height: (box[3] - box[1]) / 10 + "%"
+      });
+    }
+  }
+  searchExpiry = setTimeout(() => { panel.hidden = true; }, 2500);
+}
+
 function renderTask(state) {
   if (state?.live_watch && !farView) farView = new FarMap();
   if (!state?.simulation && !state?.live_watch) return;
@@ -1413,6 +1461,7 @@ function renderTask(state) {
     $("#task-map-title").textContent = "雷达融合 · 航点与轨迹";
     go2TaskMap ??= new Go2TaskMap($(".task-lidar"));
     go2TaskMap.set(state);
+    renderGo2Search(state);
   } else drawTaskTrack(state, goals);
   const stamp = [state.id, state.status, state.events.at(-1)?.seq, state.inference].join("-");
   if (lastTaskRender === stamp) return;
@@ -1442,8 +1491,22 @@ function renderTask(state) {
         (s.skill === "move" ? " " + xy(s.offset) : s.skill === "find" ? " " + s.text : "")).join(" → ");
     } else if (event === "view_selected") {
       const source = {edge_model: "模型选择", only_eligible: "唯一可用", nearest_available: "就近回退"};
+      if (state.live_watch) source.frontier_priority = "覆盖优先";
       item(source[d.source] || "视点选择", d.candidate_count + " 个候选 → " + d.id);
     }
+    else if (state.live_watch && event === "view_preplanned") item("预规划", xy(d.offset_m) + " · 待最新地图校验");
+    else if (state.live_watch && event === "preplan_validated") item("预规划通过", d.waypoint);
+    else if (state.live_watch && event === "transit_planned") item("连续通过", xy(d.via) + " → " + xy(d.destination));
+    else if (state.live_watch && event === "transit_fallback") item("分段执行", "地图变化，重新检查单段航点");
+    else if (state.live_watch && event === "moving_hint_recheck") item("保留朝向", "行进预判有候选，继续静止复核");
+    else if (state.live_watch && event === "moving_observation") item("行进预判", d.candidate ? "发现候选，等待静止复核" : "未确认");
+    else if (state.live_watch && event === "settling_reused") item("到点预检", "已复用停稳期间的首帧");
+    else if (state.live_watch && event === "capture_dwell_reused") item("接近测距", "已确认停稳，使用新采集的图像和点云");
+    else if (state.live_watch && event === "observation_site") item("换位选点", "距离 " + d.distance_m.toFixed(2) + " m · 转向净空余量 " + d.turn_margin_m.toFixed(2) + " m");
+    else if (state.live_watch && event === "scan_continued") item("连续扫视", "中间方向无候选，继续转向");
+    else if (state.live_watch && event === "sweep_started") item("连续扫视", "计划转角 " + d.degrees + "°");
+    else if (state.live_watch && event === "sweep_stopped") item("扫视停稳", (d.reason === "candidate" ? "出现候选，静止复核" : "保留漂移余量") + " · 已转 " + d.swept_deg + "°");
+    else if (state.live_watch && event === "clear_negative") item("快速搜索", "首帧明确未检出，继续搜索");
     else if (event === "observation") item("视觉检测", (d.confirmed ? "匹配" : d.uncertain ? "不确定" : "未确认") +
       " · " + d.target + " · " + Math.round(d.model_latency_s * 1000) + " ms");
     else if (event === "alternate_view_requested") item("疑似遮挡", "第 " + d.attempt + " 次换位评估 · 目标方位 " + d.bearing_deg + "°");
@@ -1520,7 +1583,10 @@ async function poll() {
   if (pollBusy) return;
   pollBusy = true;
   try {
-    const result = await request("/api/fleet");
+    const started = performance.now();
+    const result = await request("/api/fleet", go2Preview ? {signal: AbortSignal.timeout(3000)} : undefined);
+    fleetUpdated = performance.now();
+    fleetLatency = Math.round(fleetUpdated - started);
     devices = result.devices;
     for (const device of devices) {
       if (device.linked && !pending.has(device.id) && device.configured_backend) uncertainBackends.delete(device.id);
@@ -1551,6 +1617,12 @@ async function fetchMedia(device, cache, endpoint) {
   if (entry.loading) return;
   const overlay = endpoint === "camera" && feeds.get(device.id)?.projection;
   if (overlay?.frozen) return;
+  const preview = go2Preview && device.provider === "unitree" && endpoint === "camera" && !overlay?.on.checked;
+  const started = performance.now();
+  if (go2Preview && endpoint === "camera") {
+    if (started < (entry.nextFrame || 0)) return;
+    entry.nextFrame = started + (preview ? 195 : 345);
+  }
   entry.loading = true;
   try {
     let response;
@@ -1571,12 +1643,31 @@ async function fetchMedia(device, cache, endpoint) {
     }
     response ??= await fetch(`/api/${endpoint}/${device.id}`, { signal: AbortSignal.timeout(2900) });
     if (!response.ok) {
+      if (preview) throw new Error("Go2 预览暂不可用");
       if (entry.url) URL.revokeObjectURL(entry.url);
       entry.url = null;
       return;
     }
     const blob = await response.blob();
     if (cache.get(device.id) !== entry) return;
+    if (preview) {
+      if (overlay?.on.checked || overlay?.frozen) return;
+      const now = performance.now();
+      const key = response.headers.get("X-Preview-Frame");
+      if (key && entry.url && key === entry.key) return;
+      entry.failed = false;
+      entry.key = key;
+      entry.frameAt = now;
+      entry.latency = Math.round(now - started);
+      entry.arrivals = (entry.arrivals || []).filter(t => now - t < 4000);
+      entry.arrivals.push(now);
+      const span = now - entry.arrivals[0];
+      entry.fps = span > 500 ? ((entry.arrivals.length - 1) * 1000 / span).toFixed(1) : null;
+    } else if (go2Preview) {
+      entry.key = null;
+      entry.frameAt = performance.now();
+      entry.latency = Math.round(entry.frameAt - started);
+    }
     if (entry.url) URL.revokeObjectURL(entry.url);
     entry.url = URL.createObjectURL(blob);
     if (endpoint === "camera") {
@@ -1586,6 +1677,11 @@ async function fetchMedia(device, cache, endpoint) {
       if (individual) showCamera(individual.camera, device);
     }
   } catch {
+    if (preview) {
+      entry.failed = true;
+      entry.nextFrame = performance.now() + 400;
+      return;
+    }
     if (entry.url) URL.revokeObjectURL(entry.url);
     entry.url = null;
   } finally {
@@ -1596,7 +1692,8 @@ async function fetchMedia(device, cache, endpoint) {
 function updateMedia(cache, capability) {
   if (document.hidden) return;
   const active = devices.filter(device => device.online && device.capabilities.includes(capability));
-  removeAbsent(cache, new Set(active.map(device => device.id)), ({ url }) => { if (url) URL.revokeObjectURL(url); });
+  const retain = go2Preview && cache === cameras ? devices.filter(d => d.linked) : active;
+  removeAbsent(cache, new Set(retain.map(device => device.id)), ({ url }) => { if (url) URL.revokeObjectURL(url); });
   for (const device of active) fetchMedia(device, cache, capability);
 }
 
@@ -1664,7 +1761,19 @@ window.addEventListener("pagehide", clearInputs);
 document.addEventListener("visibilitychange", () => { if (document.hidden) clearInputs(); });
 setInterval(heartbeat, 135);
 setInterval(poll, 450);
-setInterval(() => updateMedia(cameras, "camera"), 350);
+setInterval(() => updateMedia(cameras, "camera"), go2Preview ? 50 : 350);
+if (go2Preview) setInterval(() => {
+  if (document.hidden) return;
+  const age = performance.now() - fleetUpdated;
+  const stale = !fleetUpdated || age > 2000 || !devices.some(d => d.online);
+  const badge = $("#camera-count");
+  badge.textContent = stale ? "状态中断 · 正在重连" : `端侧 ${document.body.dataset.go2Preview} · 状态请求 ${fleetLatency} ms`;
+  badge.style.color = stale ? "#d97706" : "";
+  for (const d of devices) {
+    const card = feeds.get(d.id);
+    if (card && !card.projection?.on.checked) showCamera(card, d);
+  }
+}, 500);
 setInterval(() => updateMedia(maps, "map"), 3000);
 setInterval(pollMaps, 1200);
 renderMaps();

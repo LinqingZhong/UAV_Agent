@@ -9,7 +9,7 @@ from uav_agent.unitree.static_tree import StaticTreeAgent
 from uav_agent.unitree.tree_alignment import TreeAlignment, ViewChange, camera_error, observation_step
 
 CENTER = (460, 170, 540, 560)
-STATE = dict(position=(0.0, 0.0, 0.3), heading=0.0)
+STATE = dict(position=(0.0, 0.0, 0.3), heading=0.0, odom_stamp_s=2.0)
 
 
 def scan():
@@ -47,22 +47,35 @@ class AlignmentTest(unittest.TestCase):
         with self.assertRaises(SkillError):
             a.check_epoch('changed')
 
-    def test_only_destination_occupancy_limits_step(self):
+    def test_turn_space_and_ground_required_at_destination_only(self):
         step = ViewChange(0.0, 2.0, 'test', STATE, False)
-        # A blocked straight line and no ground samples do not veto a free endpoint.
-        m = dict(scan(), ground=[], occupied=[(0.60, 0.0, 0.3), (1.7, 0.0, 0.3)])
+        m = dict(scan(), occupied=[(0.40, 0.0, 0.3)])
         self.assertEqual(observation_step(m, step, 2.0), (1.25, 0.0, 0.3))
+        with self.assertRaisesRegex(SkillError, 'turn clearance'):
+            observation_step(dict(m, ground=[]), step, 2.0)
         m['occupied'] = [(1.25, 0.0, 0.3)]
-        self.assertEqual(observation_step(m, step, 2.0), (0.75, 0.0, 0.3))
+        self.assertEqual(observation_step(m, step, 2.0), (0.50, 0.0, 0.3))
         m['occupied'] = [(x, 0.0, 0.3) for x in (0.25, 0.75, 1.25)]
-        with self.assertRaisesRegex(SkillError, 'no unoccupied'):
+        with self.assertRaisesRegex(SkillError, 'turn clearance'):
             observation_step(m, step, 2.0)
 
     def test_memory_step_without_final_standoff(self):
         step = ViewChange(0.0, 2.0, 'test', STATE, False, remembered=True)
         m = dict(scan(), occupied=[(1.24, 0.0, 0.3)])
-        self.assertEqual(observation_step(m, step, 2.0), (0.75, 0.0, 0.3))
+        self.assertEqual(observation_step(m, step, 2.0), (0.5, 0.0, 0.3))
         self.assertEqual(observation_step(m, step, 0.6), (0.5, 0.0, 0.3))
+
+    def test_offset_reserves_a_turn_and_stays_in_bounds(self):
+        step = ViewChange(0.0, 2.0, 'test', STATE, False)
+        m = dict(scan(), occupied=[(1.25, -0.5, 0.3)])
+        dest = observation_step(m, step, 2.0)
+        self.assertGreater(dest[1], 0)
+        self.assertLessEqual(dest[1], 0.33)
+        self.assertGreaterEqual(math.dist(dest[:2], m['occupied'][0][:2]), 0.48 + 0.15 / math.sqrt(2) + 0.15)
+        shorter = observation_step(m, step, 2.0, lambda p: p[1] == 0)
+        self.assertLess(shorter[0], dest[0])
+        with self.assertRaises(SkillError):
+            observation_step(m, step, 2.0, lambda p: False)
 
     def test_sparse_depth_uses_bearing_independent_of_box_extent(self):
         for box in ((205, 3, 275, 737), (380, 10, 620, 970), (300, 300, 700, 440), (460, 700, 540, 965)):
@@ -72,7 +85,9 @@ class AlignmentTest(unittest.TestCase):
                 change = a.consider(box, STATE, 2.0, sparse=True)
                 self.assertFalse(change.turn or change.remembered)
                 self.assertAlmostEqual(change.heading, camera_error(box))
-                dest = observation_step(scan(), change, 2.0)
+                m = scan()
+                m['ground'].append((1.25 * math.cos(change.heading), 1.25 * math.sin(change.heading), 0.075))
+                dest = observation_step(m, change, 2.0)
                 self.assertAlmostEqual(math.atan2(dest[1], dest[0]), change.heading)
                 self.assertAlmostEqual(math.dist(dest, STATE['position']), 1.25)
 

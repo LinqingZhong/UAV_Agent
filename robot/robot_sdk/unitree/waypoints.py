@@ -8,7 +8,18 @@ from collections import deque
 
 
 def route_params(params):
-    if set(params) - {'frame', 'points', 'task_id', 'execution', 'observe_yaw_rad', 'approach_epoch'}:
+    if set(params) - {
+        'frame',
+        'points',
+        'task_id',
+        'execution',
+        'observe_yaw_rad',
+        'search_anchor',
+        'sweep_rate_rad_s',
+        'approach_epoch',
+        'approach_target',
+        'return_via',
+    }:
         raise ValueError('unknown waypoint parameter')
     frame = params.get('frame')
     if frame not in ('base_link', 'map'):
@@ -32,6 +43,17 @@ def route_params(params):
     if execution not in ('preview', 'live'):
         raise ValueError('execution must be preview or live')
     result = {'frame': frame, 'points': normalized, 'task_id': task_id, 'execution': execution}
+    if 'return_via' in params:
+        if (
+            params['return_via'] is not True
+            or frame != 'map'
+            or execution != 'live'
+            or not task_id
+            or len(points) > 2
+            or set(params) - {'frame', 'points', 'execution', 'task_id', 'return_via'}
+        ):
+            raise ValueError('expected a live map return via job with one or two points')
+        result['return_via'] = True
     if 'approach_epoch' in params:
         epoch = params['approach_epoch']
         if (
@@ -45,6 +67,17 @@ def route_params(params):
         ):
             raise ValueError('expected one live fusion waypoint with epoch and task_id')
         result['approach_epoch'] = epoch
+    if 'approach_target' in params:
+        target = params['approach_target']
+        if (
+            not result.get('approach_epoch', '').startswith('static:')
+            or not isinstance(target, list)
+            or len(target) != 2
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in target)
+            or not 0.6 <= math.dist(normalized[0][:2], target) <= 3.0
+        ):
+            raise ValueError('expected a static object near the final waypoint')
+        result['approach_target'] = list(target)
     if 'observe_yaw_rad' in params:
         angle = params['observe_yaw_rad']
         if (
@@ -57,6 +90,22 @@ def route_params(params):
         ):
             raise ValueError('expected one live odom anchor, task_id and absolute yaw in radians')
         result['observe_yaw_rad'] = angle
+    if 'search_anchor' in params:
+        anchor = params['search_anchor']
+        if (
+            'observe_yaw_rad' not in result
+            or not isinstance(anchor, (list, tuple))
+            or len(anchor) != 3
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in anchor)
+            or math.dist(normalized[0], anchor) > 0.12
+        ):
+            raise ValueError('expected a nearby original search turn anchor')
+        result['search_anchor'] = list(anchor)
+    if 'sweep_rate_rad_s' in params:
+        rate = params['sweep_rate_rad_s']
+        if 'search_anchor' not in result or type(rate) not in (int, float) or not 0.28 <= rate <= 0.45:
+            raise ValueError('expected a bounded search sweep rate')
+        result['sweep_rate_rad_s'] = rate
     return result
 
 
@@ -73,6 +122,9 @@ class RouteJob:
         self.drive_stop_reason = None
         self.drive_epoch = None
         self.odom_motion = False
+        self.heading_hints = 0
+        self.sweep_stop = None
+        self.sweep_yaw = None
         self.plan = None
         self.plan_stamp = 0.0
 
@@ -99,6 +151,9 @@ class RouteJob:
             goal_id=self.goal_id,
             drive_stop_reason=self.drive_stop_reason,
             odom_motion=self.odom_motion,
+            heading_hints=self.heading_hints,
+            sweep_stop=self.sweep_stop,
+            sweep_yaw=self.sweep_yaw,
             current_waypoint=self.current_waypoint,
             total_waypoints=len(self.params['points']),
         )
@@ -171,6 +226,8 @@ class Routes:
 
                 status, missed = align(self, job)
             else:
+                if 'approach_target' in job.params:
+                    threading.Thread(target=self.drive.track_target, args=(job,), daemon=True).start()
                 status, missed = self.backend.follow(job.params, job.cancel, update)
             phase = {4: 'succeeded', 5: 'canceled', 6: 'aborted'}.get(status, 'unknown')
             result = {'ros_status': status, 'missed_waypoints': missed}
@@ -194,14 +251,25 @@ class Routes:
             self.changed.wait_for(lambda: job.status != 'running', timeout=wait)
             return job.to_dict()
 
+    def finish_sweep(self, job_id, task_id):
+        """Request braking only. The turn loop still owns settling and the terminal receipt."""
+        with self.changed:
+            job = self.jobs[job_id]
+            if 'sweep_rate_rad_s' not in job.params or job.params['task_id'] != task_id:
+                raise ValueError('not the requested search sweep')
+            if job is self.active and not job.cancel.is_set() and job.phase == 'aligning':
+                job.sweep_stop = job.sweep_stop or 'candidate'
+            return job.to_dict()
+
     def cancel(self, job_id):
         with self.changed:
             job = self.jobs[job_id]
+            already = job.cancel.is_set()
             if job.status == 'running':
                 job.cancel.set()
                 if self.drive and job.params['execution'] == 'live':
                     self.drive.stop()
-            return dict(job.to_dict(), cancel_requested=job.cancel.is_set())
+            return dict(job.to_dict(), cancel_requested=job.cancel.is_set(), already_canceling=already)
 
 
 def future_event(future):
@@ -261,6 +329,18 @@ class WaypointAction(OdometryFeed):
         self.node = node
         self.name = namespace.rstrip('/') + '/follow_waypoints'
         self.client = ActionClient(node, FollowWaypoints, self.name)
+        self.approach_client = ActionClient(
+            node, FollowWaypoints, namespace.rstrip('/') + '/follow_static_approach'
+        )
+        self.via_client = ActionClient(node, FollowWaypoints, namespace.rstrip('/') + '/follow_return_via')
+
+    def route_client(self, params):
+        if params.get('return_via') and self.via_client.server_is_ready():
+            return self.via_client
+        # Older executors retain the stricter entry radius. Never resend a dispatched route.
+        if 'approach_target' in params and self.approach_client.server_is_ready():
+            return self.approach_client
+        return self.client
 
     def ready(self):
         return self.client.server_is_ready()
@@ -280,7 +360,7 @@ class WaypointAction(OdometryFeed):
             goal.poses.append(p)
         uid = uuid.uuid4()
         update(goal_id=uid.hex)
-        sent = self.client.send_goal_async(
+        sent = self.route_client(params).send_goal_async(
             goal,
             goal_uuid=UUID(uuid=list(uid.bytes)),
             feedback_callback=lambda msg: update(current_waypoint=int(msg.feedback.current_waypoint)),

@@ -8,6 +8,8 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from threading import Condition
+from unittest.mock import Mock
 
 if __name__ != '__main__':
     raise unittest.SkipTest('run this ROS integration test as a separate process with Foxy sourced')
@@ -26,6 +28,54 @@ from unitree_go.msg import LowState
 
 
 class ChassisContract(unittest.TestCase):
+    def test_heading_hint_rechecks_pose_and_sweep_before_publication(self):
+        odom = dict(
+            frame='odom',
+            child_frame='base_link',
+            received_age_s=0.02,
+            stamp_s=10.0,
+            position=[0.0, 0.0, 0.3],
+            orientation_xyzw=[0, 0, 0, 1],
+        )
+        scan = dict(
+            status='ready', frame_id='odom', epoch='e', stamp_s=10.0, voxel_m=0.15, occupied=[[4, 4, 0.3]]
+        )
+        for second, updates, expected in [
+            (odom, {}, 1),
+            (dict(odom, position=[1.0, 0.0, 0.3]), {}, 0),
+            (dict(odom, received_age_s=0.5), {}, 0),
+            (odom, dict(epoch='changed'), 0),
+            (odom, dict(stamp_s=9.0), 0),
+            (odom, dict(occupied=[[1.0, 0.0, 0.3]]), 0),
+            (odom, dict(occupied=[[0.0, 0.0, 0.3]]), 0),
+        ]:
+            with self.subTest(second=second, updates=updates):
+                drive = object.__new__(WaypointDrive)
+                routes = drive.routes = Mock(changed=Condition())
+                job = routes.active = Mock(
+                    params=dict(
+                        approach_epoch='static:e',
+                        approach_target=[2.0, 1.0],
+                        points=[[1.1, 0.0, 0.3]],
+                        execution='live',
+                    ),
+                    current_waypoint=0,
+                    phase='tracking',
+                    drive_epoch=1,
+                    heading_hints=0,
+                )
+                job.cancel.wait.side_effect = [False, True]
+                job.cancel.is_set.return_value = False
+                drive.moving, drive.lease_epoch = True, 1
+                drive.reason = Mock(return_value='')
+                drive.target_pub = Mock()
+                routes.backend.odometry.side_effect = [odom, second]
+                routes.lidar.read_turn.return_value = dict(scan, **updates)
+                routes.approach_source.return_value.sample.return_value = ('static:e',)
+                drive.track_target(job)
+                self.assertEqual(job.heading_hints, expected)
+                self.assertEqual(drive.target_pub.publish.call_count, expected)
+
     def test_manual_front_range(self):
         sensor = ManualFrontRange()
         scan = PointStamped()

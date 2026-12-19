@@ -57,8 +57,12 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         data['capabilities'].append('map3d')
                     if routes.drive is not None:
                         data['capabilities'].append('velocity')
+                        via = getattr(routes.backend, 'via_client', None)
+                        if via is not None and via.server_is_ready():
+                            data['capabilities'].append('return_via')
                         if lidar and callable(getattr(routes.drive, 'turn', None)):
                             data['capabilities'].append('observation_turn')
+                            data['capabilities'].append('search_sweep')
                         data['chassis'] = routes.drive.state()
                     if path == '/health':
                         return self._json(dict(data, ok=ready))
@@ -86,7 +90,10 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                 if method == 'GET' and path == '/map3d' and lidar is not None:
                     return self._json(lidar.read())
                 if method == 'GET' and path == '/camera' and monitor is not None:
-                    stamp, jpeg = monitor.capture()
+                    if parse_qs(url.query).get('preview') == ['1']:
+                        stamp, jpeg = monitor.capture(max_age=0.14)
+                    else:
+                        stamp, jpeg = monitor.capture()
                     self.send_response(200)
                     self.send_header('Content-Type', 'image/jpeg')
                     self.send_header('Cache-Control', 'no-store')
@@ -125,6 +132,8 @@ def serve(routes, robot_id, host, port, token, monitor=None, lidar=None, fusion=
                         return self._json(routes.snapshot(job_id, wait))
                     if method == 'POST' and parts[3:] == ['cancel']:
                         return self._json(routes.cancel(job_id))
+                    if method == 'POST' and parts[3:] == ['finish-sweep']:
+                        return self._json(routes.finish_sweep(job_id, body.get('task_id')))
                 return self._json({'ok': False, 'error': 'unknown SDK endpoint'}, 404)
             except KeyError:
                 self._json({'ok': False, 'error': 'unknown job'}, 404)

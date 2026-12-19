@@ -10,6 +10,10 @@ if [[ ${1:-gateway} == planner && -n ${GO2_FAR_SETUP:-} ]]; then source "$GO2_FA
 source "${GO2_EXECUTOR_SETUP:-$here/go2_ws/install/local_setup.bash}"
 cd "$here/.."
 component=${1:-gateway}
+if [[ $component == planner && -n ${GO2_APPROACH_OVERLAY:-} ]]; then
+  export AMENT_PREFIX_PATH="$GO2_APPROACH_OVERLAY:$AMENT_PREFIX_PATH"
+  [[ $(ros2 pkg prefix local_planner) == "$GO2_APPROACH_OVERLAY" ]] || exit 2
+fi
 case "$component" in
   planner|chassis|gateway) ;;
   *) echo "Usage: $0 {planner|chassis|gateway}" >&2; exit 2 ;;

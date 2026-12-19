@@ -32,11 +32,14 @@ class Recorder(Node):
         self.index = self.last_sample = None
         self.feedback_indices = {}
         self.start_ns = 0
-        action = namespace + '/follow_waypoints/_action/'
-        self.create_subscription(
-            GoalStatusArray, action + 'status', self.status, qos_profile_action_status_default
-        )
-        self.create_subscription(FollowWaypoints.Impl.FeedbackMessage, action + 'feedback', self.feedback, 10)
+        for name in ('follow_waypoints', 'follow_static_approach', 'follow_return_via'):
+            action = f'{namespace}/{name}/_action/'
+            self.create_subscription(
+                GoalStatusArray, action + 'status', self.status, qos_profile_action_status_default
+            )
+            self.create_subscription(
+                FollowWaypoints.Impl.FeedbackMessage, action + 'feedback', self.feedback, 10
+            )
         self.create_subscription(PointStamped, namespace + '/planner_goal', self.goal, 10)
         self.create_subscription(Odometry, odometry, self.odometry, qos_profile_sensor_data)
         self.create_timer(0.05, self.sample)

@@ -48,6 +48,8 @@ class ArrivalTests(unittest.TestCase):
         n.final_radius, n.index, n.leg_stamp = self.module.FINAL_RADIUS_M, 0, 100
         n.shift_since = n.settle_anchor = n.progress = n.waiting_stamp = None
         n.retry_until = None
+        n.static_approach, n.enabled, n.boundary = False, True, None
+        n.return_via = False
         n.leg_started, n.leg_timeout = 0.0, 120.0
         n.ready = lambda now: True
         n.finish, n.hold, n.issue, n.get_logger = Mock(), Mock(), Mock(), Mock()
@@ -55,8 +57,83 @@ class ArrivalTests(unittest.TestCase):
 
     def sample(self, t, distance):
         self.node.odom_at = t
+        self.node.odom_stamp = round(t * 1e9)
         self.node.pose.position.x = distance
         self.node.tick()
+
+    def test_approach_boundary_needs_stability_and_a_separate_full_hold(self):
+        n = self.node
+        n.static_approach = True
+        for i in range(5):
+            self.sample(i / 10, 0.154 + i * 0.0004)
+        n.hold.assert_not_called()
+        self.sample(0.5, 0.156)
+        n.hold.assert_called_once()
+        self.sample(1.49, 0.159)
+        n.finish.assert_not_called()
+        self.sample(1.5, 0.158)
+        n.finish.assert_called_once_with('succeed')
+        n.issue.assert_not_called()
+
+    def test_near_stop_does_not_change_other_legs_or_precision(self):
+        for mode in ('normal', 'outside', 'custom', 'not_tracking', 'turn', 'drift', 'stamp_gap'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                n = self.node
+                n.static_approach = mode != 'normal'
+                n.enabled = mode != 'not_tracking'
+                if mode == 'custom':
+                    n.final_radius = 0.148
+                for i in range(10):
+                    if mode == 'turn':
+                        n.pose.orientation.z = i * 0.01
+                    if mode == 'drift':
+                        n.pose.position.y = i * 0.003
+                    self.sample(
+                        i / 10 + (i // 3) * 0.25 if mode == 'stamp_gap' else i / 10,
+                        0.161 if mode == 'outside' else 0.156,
+                    )
+                n.finish.assert_not_called()
+                n.hold.assert_not_called()
+
+    def test_approach_rebound_and_cancel(self):
+        n = self.node
+        n.static_approach = True
+        for i in range(6):
+            self.sample(i / 10, 0.156)
+        self.sample(0.6, 0.161)
+        n.issue.assert_called_once()
+        self.assertIsNone(n.settle_anchor)
+        n.active_goal.is_cancel_requested = True
+        self.sample(0.7, 0.155)
+        n.finish.assert_called_once_with('canceled')
+
+    def test_shared_reservation_and_approach_scope(self):
+        n = self.node
+        n.reserved = False
+        request = NS(poses=[NS(header=NS(frame_id='map'), pose=NS(position=NS(x=1, y=0, z=0)))])
+        self.assertEqual(n.accept_approach(request), self.module.GoalResponse.ACCEPT)
+        self.assertTrue(n.static_approach)
+        self.assertEqual(n.accept(request), self.module.GoalResponse.REJECT)
+        self.assertTrue(n.static_approach)
+        n.reserved = False
+        request.poses *= 2
+        self.assertEqual(n.accept_approach(request), self.module.GoalResponse.REJECT)
+        self.assertEqual(n.accept(request), self.module.GoalResponse.ACCEPT)
+        self.assertFalse(n.static_approach)
+
+    def test_gateway_selects_dedicated_server_only_for_static_target(self):
+        from robot_sdk.unitree.waypoints import WaypointAction
+
+        action = WaypointAction.__new__(WaypointAction)
+        action.client, action.approach_client = Mock(), Mock()
+        params = {'approach_epoch': 'static:test'}
+        self.assertIs(action.route_client(params), action.client)
+        params['approach_target'] = [1, 2]
+        action.approach_client.server_is_ready.return_value = False
+        self.assertIs(action.route_client(params), action.client)
+        action.approach_client.server_is_ready.return_value = True
+        self.assertIs(action.route_client(params), action.approach_client)
 
     def test_recorded_124mm_stop_requires_full_dwell(self):
         self.assertEqual(self.node.final_radius, 0.15)
@@ -65,6 +142,57 @@ class ArrivalTests(unittest.TestCase):
         self.node.finish.assert_not_called()
         self.sample(1.01, 0.124)
         self.node.finish.assert_called_once_with('succeed')
+
+    def test_return_via_holds_across_16cm_rebound_but_home_stays_precise(self):
+        for via in (False, True):
+            with self.subTest(via=via):
+                self.setUp()
+                n = self.node
+                n.return_via = via
+                for i, distance in enumerate([0.151, 0.149, 0.154, 0.161]):
+                    self.sample(i / 10, distance)
+                    n.finish.assert_not_called()
+                self.sample(0.4, 0.161)
+                if via:
+                    n.finish.assert_called_once_with('succeed')
+                    n.issue.assert_not_called()
+                else:
+                    n.finish.assert_not_called()
+                    n.issue.assert_called_once()
+
+    def test_return_via_rejects_stale_dwell_exit_and_cancellation(self):
+        n = self.node
+        n.return_via = True
+        self.sample(0.0, 0.17)
+        self.sample(0.45, 0.17)
+        n.finish.assert_not_called()
+        self.sample(0.5, 0.191)
+        n.issue.assert_called_once()
+        n.active_goal.is_cancel_requested = True
+        self.sample(0.6, 0.16)
+        n.finish.assert_called_once_with('canceled')
+
+    def test_via_api_is_scoped_and_falls_back_before_dispatch(self):
+        from robot_sdk.unitree.waypoints import WaypointAction, route_params
+
+        params = dict(frame='map', execution='live', task_id='r', points=[[1, 2, 0]], return_via=True)
+        self.assertTrue(route_params(params)['return_via'])
+        for change in (
+            dict(frame='base_link'),
+            dict(execution='preview'),
+            dict(task_id=None),
+            dict(observe_yaw_rad=0),
+            dict(approach_epoch='static:1'),
+            dict(points=params['points'] * 3),
+        ):
+            with self.assertRaises(ValueError):
+                route_params(dict(params, **change))
+        action = WaypointAction.__new__(WaypointAction)
+        action.client, action.via_client = Mock(), Mock()
+        action.via_client.server_is_ready.return_value = False
+        self.assertIs(action.route_client(params), action.client)
+        action.via_client.server_is_ready.return_value = True
+        self.assertIs(action.route_client(params), action.via_client)
 
     def test_boundary_noise_and_odometry_dwell(self):
         for i in range(20):
