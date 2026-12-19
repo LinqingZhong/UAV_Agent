@@ -42,21 +42,34 @@ class Element {
   addEventListener(name, callback) { this.handlers.set(name, callback); }
 }
 
-async function boot(View, mapsAvailable = true) {
+async function boot(View, mapsAvailable = true, previewClock = null) {
   const document = new Element();
   document.hidden = false;
   document.createElement = () => new Element();
+  if (previewClock) {
+    document.body = new Element();
+    document.body.hasAttribute = name => name === 'data-go2-preview';
+    document.body.dataset = { go2Preview: 'test-release' };
+  }
   const requests = [];
   const intervals = [];
+  const timers = new Map();
   const devices = ['OWL-01', 'OWL-02'].map(id => ({
     id, name: 'OWL mini3L', kind: 'drone', provider: 'owl',
     capabilities: ['flight', 'map3d'], axes: [], linked: false,
     sdk: false, online: false, enabled: false, note: '',
   }));
+  if (previewClock) {
+    devices.splice(0, devices.length, {
+      ...devices[0], id: 'go2', name: 'Go2', kind: 'dog', provider: 'unitree',
+      capabilities: ['camera', 'waypoint'], online: true,
+    });
+  }
   const context = vm.createContext({
     document, window: new Element(), console: { warn() {} },
+    ...(previewClock ? { performance: previewClock } : {}),
     AbortSignal, AbortController, setTimeout() {}, clearTimeout() {},
-    setInterval(callback) { intervals.push(callback); },
+    setInterval(callback, delay) { intervals.push(callback); timers.set(delay, callback); },
     async fetch(path) {
       requests.push(path);
       return {
@@ -71,10 +84,26 @@ async function boot(View, mapsAvailable = true) {
   });
   vm.runInContext(source, context, { filename: 'multi.js' });
   await new Promise(setImmediate);
-  return { document, requests, intervals };
+  return { document, requests, intervals, timers };
 }
 
 const healthyView = class { set() {} dispose() {} };
+
+test('Go2 preview marks a stale fleet poll and recovers on the next update', async () => {
+  let time = 100;
+  const { document, timers } = await boot(healthyView, true, { now: () => time });
+  const status = document.querySelector('#camera-count');
+  const refreshStatus = timers.get(500);
+  refreshStatus();
+  assert.match(status.textContent, /端侧 test-release/);
+  time += 2100;
+  refreshStatus();
+  assert.match(status.textContent, /状态中断/);
+  await timers.get(450)();
+  refreshStatus();
+  assert.match(status.textContent, /端侧 test-release/);
+});
+
 const scenarios = [
   ['map script is missing (404)', undefined],
   ['map constructor throws', class { constructor() { throw Error('canvas unavailable'); } }],

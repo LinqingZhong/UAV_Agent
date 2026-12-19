@@ -7,7 +7,7 @@ const feeds = new Map();
 const individualCards = new Map();
 const mapCards = new Map();
 const cameras = new Map();
-const go2Preview = document.body.hasAttribute("data-go2-preview");
+const go2Preview = document.body?.hasAttribute("data-go2-preview") === true;
 let fleetUpdated = 0;
 let fleetLatency = 0;
 const maps = new Map();
@@ -1583,10 +1583,12 @@ async function poll() {
   if (pollBusy) return;
   pollBusy = true;
   try {
-    const started = performance.now();
-    const result = await request("/api/fleet", go2Preview ? {signal: AbortSignal.timeout(3000)} : undefined);
-    fleetUpdated = performance.now();
-    fleetLatency = Math.round(fleetUpdated - started);
+    const started = go2Preview ? performance.now() : 0;
+    const result = await request("/api/fleet", go2Preview ? { signal: AbortSignal.timeout(3000) } : undefined);
+    if (go2Preview) {
+      fleetUpdated = performance.now();
+      fleetLatency = Math.round(fleetUpdated - started);
+    }
     devices = result.devices;
     for (const device of devices) {
       if (device.linked && !pending.has(device.id) && device.configured_backend) uncertainBackends.delete(device.id);
@@ -1618,7 +1620,7 @@ async function fetchMedia(device, cache, endpoint) {
   const overlay = endpoint === "camera" && feeds.get(device.id)?.projection;
   if (overlay?.frozen) return;
   const preview = go2Preview && device.provider === "unitree" && endpoint === "camera" && !overlay?.on.checked;
-  const started = performance.now();
+  const started = go2Preview ? performance.now() : 0;
   if (go2Preview && endpoint === "camera") {
     if (started < (entry.nextFrame || 0)) return;
     entry.nextFrame = started + (preview ? 195 : 345);
