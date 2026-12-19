@@ -1832,7 +1832,21 @@ class InstructionAgent(EdgeAgent):
                     else:
                         await self._navigate_waypoint(plan, view.waypoint)
                     if view.rescan_targets:
-                        self.exploration.survey.record_rescan(view.rescan_targets)
+                        # Compare the registered scan against its odometry frame,
+                        # independent of any relative flight-height reference.
+                        measured = point3(self.last_state['position'], 'position')
+                        if self.map_area_call and self.skills.maps:
+                            captured = await self._current(self.skills.maps.wait_for_rescan(measured), plan)
+                            self.record(
+                                'survey_rescan_arrived',
+                                plan.revision,
+                                targets=sorted(view.rescan_targets),
+                                registered_scan=captured,
+                            )
+                        # A thin sightline can be occluded in the wider flight
+                        # slice, so pending() alone may miss the measured aspect.
+                        origin = self.exploration.frontier.cell(measured)
+                        self.exploration.survey.record_rescan(view.rescan_targets, origin=origin)
                 except RobotUnavailable:
                     raise
                 except UnconfirmedCorridor as exc:

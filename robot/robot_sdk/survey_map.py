@@ -269,7 +269,7 @@ class Capture:
         self.stop_reason = None
         self.message = None
 
-    def ingest(self, scan):
+    def ingest(self, scan, *, full_rays=False):
         if self.stop_reason or scan.stamp <= self.stamp:
             return
         returns = cell_keys(scan.points, self.point_spacing)
@@ -279,9 +279,10 @@ class Capture:
             for key, i in zip(unique, indices)
             if tuple(key) not in self.points
         }
-        free = observed_free_voxels(
-            scan.origin, scan.points[::2], voxel_m=CELL_M, max_range_m=8.0, max_voxels=20000
-        )
+        # At a dedicated rescan the skipped half can contain the only ray
+        # through a narrow opening. Keep the normal streaming cost unchanged.
+        rays = scan.points if full_rays else scan.points[::2]
+        free = observed_free_voxels(scan.origin, rays, voxel_m=CELL_M, max_range_m=8.0, max_voxels=20000)
         new_free = set(map(tuple, cell_keys(np.asarray(free).reshape(-1, 3)))) - self.free
         if len(self.free) + len(new_free) > CELL_LIMIT:
             self.stop_reason = '地图达到容量上限，可保存已采集部分'

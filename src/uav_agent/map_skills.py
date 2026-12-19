@@ -12,7 +12,7 @@ from typing import Protocol
 
 import numpy as np
 
-from .frontier import FrontierMap
+from .frontier import FrontierMap, RegisteredSlice
 
 
 class SurveyPort(Protocol):
@@ -57,6 +57,7 @@ class MapSkills:
         self._scan_context = None
         self.message = ''
         self._task = None
+        self._rescan: tuple[tuple, asyncio.Future] | None = None
         self._frames = []
         self._plane = None
         self._saved_paths = {}
@@ -98,7 +99,7 @@ class MapSkills:
         ):
             raise MapSkillError(self.message or 'saved-map alignment is stale or localization changed')
 
-    def capture_slice(self, state: dict, local: dict, z: float) -> FrontierMap | None:
+    def capture_slice(self, state: dict, local: dict, z: float) -> RegisteredSlice | None:
         """Only this flight's registered returns and ray-carved voxels, for coverage scoring."""
         from robot_sdk.survey_map import CELL_M, state_context
 
@@ -115,11 +116,20 @@ class MapSkills:
         ):
             return None
         layer = math.floor(z / CELL_M + 1e-9)
-        result = FrontierMap(voxel=CELL_M)
+        result = RegisteredSlice(voxel=CELL_M)
         result.free = {(int(x), int(y)) for x, y, k in capture.free if k == layer}
         result.occupied = {
             result.cell(point) for point in capture.points.values() if abs(point[2] - z) <= 0.28
         }
+        # The broad obstacle band protects the vehicle. A registered free ray
+        # in the exact layer can still reveal a sightline for a later rescan.
+        result.sight_only = result.free & result.occupied
+        if result.sight_only:
+            result.sight_only.difference_update(
+                result.cell(point)
+                for point in capture.points.values()
+                if math.floor(point[2] / CELL_M + 1e-9) == layer
+            )
         result.free.difference_update(result.occupied)
         return result
 
@@ -277,6 +287,19 @@ class MapSkills:
         self._frames.clear()
         self._task = asyncio.create_task(self._collect(), name=f'saved-map-{self.device}')
 
+    async def wait_for_rescan(self, position: tuple, *, timeout_s: float = 1.0) -> bool:
+        """Let the existing collector sample the new view before leaving it."""
+        if self.capture is None or self.capture.stop_reason or self._task is None:
+            return False
+        ready = asyncio.get_running_loop().create_future()
+        self._rescan = position, ready
+        try:
+            return await asyncio.wait_for(ready, timeout_s)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._rescan = None
+
     async def _collect(self) -> None:
         while True:
             try:
@@ -285,7 +308,17 @@ class MapSkills:
                     if scan.context != self.capture.context:
                         self.capture.stop_reason = 'localization changed; save the valid captured portion'
                     elif not self.capture.stop_reason:
-                        self.capture.ingest(scan)
+                        rescan = self._rescan
+                        if (
+                            rescan
+                            and not rescan[1].done()
+                            and scan.stamp > self.capture.stamp
+                            and math.dist(scan.position, rescan[0]) <= 0.2
+                        ):
+                            self.capture.ingest(scan, full_rays=True)
+                            rescan[1].set_result(not self.capture.stop_reason)
+                        else:
+                            self.capture.ingest(scan)
                 elif self.reference is not None:
                     if scan.context != self.context:
                         self.transform = None

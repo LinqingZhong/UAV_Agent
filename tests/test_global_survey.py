@@ -271,13 +271,14 @@ class GlobalFlightTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 memory.close()
 
-    async def survey(self, scene, *, drain=False):
+    async def survey(self, scene, *, drain=False, mission=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         memory = MissionMemory(root / 'run')
         self.addCleanup(memory.close)
-        mission = InstructionMission.parse(dict(instruction='Global survey', takeoff_height_m=0.9))
+        if mission is None:
+            mission = InstructionMission.parse(dict(instruction='Global survey', takeoff_height_m=0.9))
         robot = RoomRobot(mission, scene=scene, step_s=0.001)
         model = FixtureModel()
         model.compile_instruction = AsyncMock(
@@ -339,16 +340,23 @@ class GlobalFlightTests(unittest.IsolatedAsyncioTestCase):
             return local
 
         scene = RoomScene((-1, -1, 0), (1, 1, 1.4), (), None, map_radius_m=2.5)
-        with patch.object(RoomRobot, 'local_map', partial_scan):
-            result, events, exploration = await self.survey(scene)
-        report = result['results'][1]
-        self.assertTrue(report['coverage_complete'], report)
-        self.assertEqual(report['rescan_count'], 1)
-        self.assertEqual(report['remaining_frontier_unknown_cells'], 0)
-        self.assertEqual(len(exploration.frontier.free), 100)
-        self.assertTrue(
-            any(e['event'] == 'view_selected' and e['data'].get('rescan_targets') for e in events)
-        )
+        path = Path(__file__).resolve().parents[1] / 'examples' / 'harness_owl01.json'
+        raw = json.loads(path.read_bytes())['mission']
+        guided = InstructionMission.parse({**raw, 'instruction': '4091全局建图'})
+        for mission in (None, guided):
+            with self.subTest(guided=bool(mission)), patch.object(RoomRobot, 'local_map', partial_scan):
+                result, events, exploration = await self.survey(scene, mission=mission)
+                report = result['results'][1]
+                self.assertTrue(report['coverage_complete'], report)
+                self.assertEqual(report['rescan_count'], 1)
+                self.assertEqual(report['remaining_frontier_unknown_cells'], 0)
+                self.assertEqual(len(exploration.frontier.free), 100)
+                self.assertEqual(bool(exploration.mission.survey_guide_m), bool(mission))
+                self.assertTrue(
+                    any(e['event'] == 'view_selected' and e['data'].get('rescan_targets') for e in events)
+                )
+                arrivals = [e['data'] for e in events if e['event'] == 'survey_rescan_arrived']
+                self.assertEqual([a['registered_scan'] for a in arrivals], [True])
 
     async def test_long_return_budget_stops_before_the_fixed_floor(self):
         result, events, _ = await self.survey(

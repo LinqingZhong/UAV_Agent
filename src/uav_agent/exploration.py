@@ -10,9 +10,10 @@ from functools import lru_cache
 import numpy as np
 
 from .free_space import FreeSpace
-from .frontier import VIEW_RANGE_M, Cell, FrontierMap, SurveyCoverage
+from .frontier import VIEW_RANGE_M, Cell, FrontierMap, RegisteredSlice, SurveyCoverage
 from .mission import InstructionMission, MissionFrame, Waypoint, point3
 from .robot import RobotUnavailable, SkillError, segment_distance
+from .survey_regions import SurveyRegions
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class CandidateView:
     saved_map_distance_m: float | None = None
     lidar_gain: float | None = None
     rescan_targets: frozenset[Cell] = frozenset()
+    survey_region: Cell | None = None
 
     def context(self) -> dict:
         result = {
@@ -53,6 +55,8 @@ class CandidateView:
             result['lidar_gain'] = round(self.lidar_gain, 3)
         if self.rescan_targets:
             result['rescan_targets'] = sorted(self.rescan_targets)
+        if self.survey_region is not None:
+            result['survey_region'] = self.survey_region
         return result
 
 
@@ -73,6 +77,7 @@ class ExplorationMap:
     frontier: FrontierMap = field(default_factory=FrontierMap)
     capture_slice: FrontierMap | None = None
     survey: SurveyCoverage = field(default_factory=SurveyCoverage)
+    regions: SurveyRegions = field(default_factory=SurveyRegions)
     frontier_groups: int = 0
     frontier_unknown_cells: int = 0
     attempted_frontier_legs: set[tuple[Cell, Cell]] = field(default_factory=set)
@@ -280,6 +285,27 @@ class ExplorationMap:
                 ]
             self.survey.guide_index += 1
         return views
+
+    def _rank_survey_regions(
+        self,
+        frame: MissionFrame,
+        start: tuple[float, float],
+        views: list[CandidateView],
+        targets: dict[Cell, frozenset[Cell]],
+        regions: SurveyRegions,
+    ) -> list[CandidateView]:
+        """Apply a direction preference only to useful views that passed live checks."""
+        if not views or regions.goal is None:
+            return views
+        scale = max(view.priority for view in views)
+        ranked = []
+        for view in views:
+            end = frame.to_world(view.waypoint.offset)[:2]
+            bonus = regions.bonus(start, end, targets[view.cell], self.mission.max_leg_m)
+            ranked.append(
+                replace(view, survey_region=regions.order[0], priority=view.priority + scale * bonus)
+            )
+        return ranked
 
     def _rescan_view(
         self,
@@ -613,9 +639,11 @@ class ExplorationMap:
                         occupied=occupied,
                     )
                 groups = coverage.boundaries(in_bounds)
+                auto_regions = global_survey and not self.mission.survey_guide_m
+                walls = set() if auto_regions and self.regions.axis is None else None
                 if global_survey:
                     groups = self.survey.connected_groups(
-                        coverage, groups, state['position'], predicted=predicted
+                        coverage, groups, state['position'], predicted=predicted, walls=walls
                     )
                 raw_groups = groups
                 if continuous:
@@ -651,6 +679,7 @@ class ExplorationMap:
                     near = [grid for grid in near if (cell, grid) not in self.attempted_frontier_legs]
                 frame_heading = math.degrees(frame.heading)
                 frontier_views = []
+                visible_targets = {}
                 checked = self.visited | self.survey.passed if global_survey else self.visited
                 unvisited = [grid for grid in near if grid not in checked]
                 for grid in unvisited:
@@ -682,6 +711,8 @@ class ExplorationMap:
                         separation = min((math.dist(grid, old) * step for old in checked), default=1.5)
                         novelty = min(1.0, separation / min(1.3, self.mission.max_leg_m))
                         for observation in options:
+                            if auto_regions:
+                                visible_targets[grid] = observation.targets
                             yaw = math.remainder(observation.yaw_deg - frame_heading, 360)
                             turn = abs(math.remainder(yaw - heading, 360))
                             gain = self.survey.gain(
@@ -749,8 +780,40 @@ class ExplorationMap:
                                 saved_map_distance_m=map_distance,
                             )
                         )
+                finishing = False
                 if global_survey and frontier_views and self.mission.survey_guide_m:
                     frontier_views = self._guide_survey(current, frontier_views)
+                elif global_survey and self.survey.connected_free_cells:
+                    targets = {t for group in groups for cells in group.values() for t in cells}
+                    if auto_regions:
+                        start = tuple(state['position'][:2])
+                        regions = self.regions.plan(
+                            coverage,
+                            walls or set(),
+                            targets,
+                            set().union(*visible_targets.values()),
+                            start,
+                            frame.position[:2],
+                            frame.heading,
+                            self.survey.range_m,
+                        )
+                        if not predicted:
+                            self.regions = regions
+                        if trace is not None:
+                            trace['survey_regions'] = dict(
+                                axis_rad=regions.axis, pitch_m=regions.pitch, order=regions.order
+                            )
+                        frontier_views = self._rank_survey_regions(
+                            frame, start, frontier_views, visible_targets, regions
+                        )
+                        finishing = len(regions.order) < 3
+                    elif not predicted:
+                        # Guided flights have no automatic tour. Count active
+                        # areas in the guide frame only when local views run out.
+                        _, areas = self.regions.partition(
+                            coverage, targets, frame.position[:2], frame.heading, self.survey.range_m
+                        )
+                        finishing = len(areas) < 3
                 frontier_views.sort(key=lambda item: (-item.priority, item.distance_m, item.cell))
                 unique_cells = {}
                 for candidate in frontier_views:
@@ -781,20 +844,38 @@ class ExplorationMap:
                             break
                     return finish(shortlist, 'occupancy_frontier')
                 if raw_groups:
+                    origin = self.frontier.cell(frame.to_world(current))
                     if global_survey:
                         if predicted:
                             # A recheck or transit must start from a measured pose.
                             return finish([], 'frontier_recheck')
-                        alternatives = self.survey.alternate_views(coverage)
-                        rescan = self._rescan_view(
-                            frame, current, world_z, free_space, departure, alternatives
-                        )
-                        if rescan:
-                            return finish([rescan], 'frontier_rescan')
-                        distances = self.survey.approach_distances(coverage, alternatives)
+                        sight_only = None
+                        if finishing and isinstance(self.capture_slice, RegisteredSlice):
+                            # A thin ray may pass over an obstacle. Only visibility
+                            # may use it. Origins, transit and corridors still use
+                            # their original, full-width clearance checks.
+                            layer = math.floor(world_z / coverage.voxel + 1e-9)
+                            sight_only = self.capture_slice.sight_only - {
+                                coverage.cell(p)
+                                for p in free_space.occupied
+                                if math.floor(p[2] / coverage.voxel + 1e-9) == layer
+                            }
+                        # A narrow recess may have no reachable close viewpoint.
+                        # Try a more distant observation only during final cleanup.
+                        for full_range in (False, True):
+                            alternatives = self.survey.alternate_views(
+                                coverage, sight_only=sight_only, full_range=full_range
+                            )
+                            rescan = self._rescan_view(
+                                frame, current, world_z, free_space, departure, alternatives
+                            )
+                            if rescan:
+                                return finish([rescan], 'frontier_rescan')
+                            distances = self.survey.approach_distances(coverage, alternatives)
+                            if sight_only is None or origin in distances:
+                                break
                     else:
                         distances = self.frontier.distances(groups)
-                    origin = self.frontier.cell(frame.to_world(current))
                     remaining = distances.get(origin, math.inf)
 
                     def frontier_distance(grid):

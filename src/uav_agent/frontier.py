@@ -215,6 +215,13 @@ class FrontierMap:
 
 
 @dataclass
+class RegisteredSlice(FrontierMap):
+    """A ray can pass above a low obstacle without providing clearance for flight."""
+
+    sight_only: set[Cell] = field(default_factory=set)
+
+
+@dataclass
 class SurveyCoverage:
     """Track unresolved LiDAR targets independently of the grid of flight waypoints."""
 
@@ -242,7 +249,13 @@ class SurveyCoverage:
         return sum(len(views) >= self.MAX_PROBES for views in self.probes.values())
 
     def connected_groups(
-        self, frontier: FrontierMap, groups: list[Boundary], position: tuple, *, predicted: bool
+        self,
+        frontier: FrontierMap,
+        groups: list[Boundary],
+        position: tuple,
+        *,
+        predicted: bool,
+        walls: set[Cell] | None = None,
     ) -> list[Boundary]:
         """Keep every component reached in flight. Re-evaluate islands as doorways open."""
         if not predicted:
@@ -255,6 +268,8 @@ class SurveyCoverage:
             return groups
         reachable = frontier.distances([dict.fromkeys(seeds, ())])
         self.connected_free_cells = len(reachable)
+        if walls is not None:
+            walls.update(t for t in frontier.occupied if any(n in reachable for n in neighbors(t)))
         if len(reachable) == len(frontier.free):
             return groups
         connected, isolated = [], set()
@@ -292,7 +307,9 @@ class SurveyCoverage:
             for target, views in self.probes.items()
             if target in edges and edges[target] <= self.edges[target]
         }
-        self.aspects = {t: views for t, views in self.aspects.items() if t in self.probes}
+        self.aspects = {
+            t: views for t, views in self.aspects.items() if t in edges and edges[t] <= self.edges[t]
+        }
         self.rescans = {
             t: count for t, count in self.rescans.items() if t in edges and edges[t] <= self.edges[t]
         }
@@ -331,9 +348,13 @@ class SurveyCoverage:
                 active.append(pending)
         return active
 
-    def alternate_views(self, frontier: FrontierMap) -> dict[Cell, set[Cell]]:
-        """Index possible close viewpoints by voxel, including those beyond the live scan."""
-        radius = math.floor(self.CLOSE_RANGE_M / frontier.voxel)
+    def alternate_views(
+        self, frontier: FrontierMap, *, sight_only: set[Cell] | None = None, full_range: bool = False
+    ) -> dict[Cell, set[Cell]]:
+        """Index possible viewpoints by voxel, including those beyond the live scan."""
+        sight = FrontierMap(free=frontier.free | sight_only) if sight_only else frontier
+        reach = self.range_m if full_range else self.CLOSE_RANGE_M
+        radius = math.floor(reach / frontier.voxel + 1e-9)
         options = {}
         for t in self.edges:
             if self.rescans.get(t, 0) >= self.MAX_RESCANS:
@@ -347,7 +368,7 @@ class SurveyCoverage:
                     bearing = math.atan2(dy, dx)
                     if any(abs(math.remainder(bearing - old, math.tau)) < math.pi / 4 for old in bearings):
                         continue
-                    if frontier._visible(origin, t):
+                    if sight._visible(origin, t):
                         options.setdefault(origin, set()).add(t)
         return options
 
@@ -364,10 +385,12 @@ class SurveyCoverage:
         }
         return FrontierMap(free=cells).distances([dict.fromkeys(cells & options.keys(), ())])
 
-    def record_rescan(self, targets: frozenset[Cell]) -> None:
+    def record_rescan(self, targets: frozenset[Cell], *, origin: Cell | None = None) -> None:
         self.rescan_count += 1
         for t in targets:
             self.rescans[t] = self.rescans.get(t, 0) + 1
+            if origin is not None:
+                self.aspects.setdefault(t, set()).add(origin)
 
     def gain(self, frontier: FrontierMap, position: tuple, targets: frozenset[Cell]) -> float:
         # Near targets leave more usable sensor range beyond the boundary.
