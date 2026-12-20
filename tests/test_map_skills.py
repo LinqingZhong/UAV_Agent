@@ -15,7 +15,9 @@ from robot_sdk.survey_map import SavedMap
 from robot_sdk.survey_registration import Registrar, apply
 
 from uav_agent.cli import main, read_json
-from uav_agent.exploration import ExplorationMap
+from uav_agent.cloud_vision import CloudVisionDetector
+from uav_agent.edge import PlanChanged
+from uav_agent.exploration import CandidateView, CorridorRecovery, ExplorationMap
 from uav_agent.instruction_agent import InstructionAgent
 from uav_agent.map_skills import MapSkillError, MapSkills
 from uav_agent.memory import MissionMemory
@@ -28,7 +30,9 @@ from uav_agent.robot import (
     SdkRobot,
     SkillError,
     SurveyPlanRejected,
+    UnconfirmedCorridor,
 )
+from uav_agent.saved_search import SavedSearchPlane
 from uav_agent.simulation import DOORWAY, FixtureModel, Obstacle, RoomRobot, RoomScene
 from uav_agent.web_mission import WebProfile, prepare
 
@@ -191,6 +195,310 @@ class MapSkillsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             {item.waypoint.offset for item in candidates} & {item.waypoint.offset for item in blocked}
         )
+
+    def test_saved_search_routes_to_remote_view_through_live_short_legs(self):
+        mission = replace(self.mission, spacing_m=0.6, max_leg_m=0.7)
+        exploration = ExplorationMap(mission)
+        cells = {(x, 0) for x in range(13)}
+        plane = SavedSearchPlane(
+            0.2, cells, cells, lambda p: (round(p[0] / 0.2), round(p[1] / 0.2)), {(i, 0) for i in range(5)}
+        )
+        for x in range(4):
+            for yaw in range(0, 360, 90):
+                exploration.mark_observed((0.6 * x, 0, 0.9), yaw)
+        frame = MissionFrame((0, 0, 0), 0, 1)
+        state = {'position': [0, 0, 0.9], 'heading': 0}
+        local = {'status': 'ready', 'frame_id': 'world', 'occupied': []}
+
+        def candidates():
+            return exploration.candidates(frame, state, local, 0.9, map_guidance=plane)
+
+        (view,) = candidates()
+        self.assertTrue(view.transit)
+        self.assertEqual(view.waypoint.offset, (0.6, 0, 0.9))
+        self.assertEqual(view.saved_map_goal_m, (2.4, 0, 0.9))
+        self.assertAlmostEqual(view.saved_map_distance_m, 1.8)
+        exploration.transit_since_view.add(((0, 0), (1, 0)))
+        self.assertFalse(candidates())
+        exploration.transit_since_view.clear()
+        local['occupied'] = [(0.4, 0, 0.9)]
+        self.assertFalse(candidates())
+
+    def cloud_agent(self, prefix):
+        config = read_json(Path(__file__).resolve().parents[1] / 'examples' / 'harness_owl01.json')
+        mission = InstructionMission.parse(config['mission'])
+        mission = replace(
+            mission, instruction=prefix + '寻找红色水瓶并拍照，最后返回起点并降落。', max_actions=4
+        )
+        self.robot.mission = mission
+        memory = MissionMemory(self.directory / 'cloud')
+        self.addCleanup(memory.close)
+        profile = RobotProfile(
+            'SIM', frozenset({'camera', 'flight', 'waypoint', 'map3d'}), frozenset({'room_sim'})
+        )
+        model = InstructionFixture()
+        model.compile_instruction = InternVL('unused').compile_instruction
+        model.frame_object = AsyncMock(side_effect=AssertionError('no candidate for framing'))
+        cloud = AsyncMock()
+        cloud.complete.return_value = {'objects': []}
+        return InstructionAgent(
+            RobotSkills(self.robot, profile, mission, maps=self.maps),
+            model,
+            PlanInbox(Assignment(1, 'execute')),
+            memory,
+            open_detector=CloudVisionDetector(cloud),
+            overview=config['web_cloud_vision']['overview'],
+        )
+
+    async def run_cloud_miss(self, prefix=''):
+        agent = self.cloud_agent(prefix)
+        # The simulated ring itself takes longer than this frontier allowance.
+        agent.overview['frontier_max_s'] = 1.5
+        result = await asyncio.wait_for(agent.run(), 30)
+        self.assertEqual(result['cleanup'], 'grounded', result)
+        self.assertEqual(result['status'], 'inconclusive', result)
+        self.assertEqual(result['initial_scan_actions'], 16)
+        self.assertEqual(agent.mission.return_time_reserve_s, 30)
+        self.assertLessEqual(result['exploration_actions'], 4)
+        events = agent.memory.context('SIM', 500)['recent']
+        names = [item['event'] for item in events]
+        self.assertLess(names.index('initial_search_scan_completed'), names.index('search_mode_selected'))
+        self.assertLess(names.index('search_mode_selected'), names.index('view_selected'))
+        self.assertEqual(events[names.index('search_mode_selected')]['data']['remaining_actions'], 4)
+        self.assertEqual(self.robot.metrics()['clearance_violations'], 0)
+        return result, events
+
+    async def test_cloud_miss_uses_given_map_without_running_second_survey(self):
+        result, events = await self.run_cloud_miss('起飞，使用地图 room，')
+        self.assertEqual(result['search_mode'], 'saved_map')
+        names = [item['event'] for item in events]
+        self.assertLess(names.index('area_mapped'), names.index('view_selected'))
+        self.assertEqual(
+            [s['data']['skill'] for s in events if s['event'] == 'instruction_step'][:2],
+            ['load_map', 'takeoff'],
+        )
+        self.assertTrue(
+            any(e['event'] == 'view_selected' and e['data'].get('saved_map_goal_m') for e in events)
+        )
+        self.assertFalse(
+            {'search_mapping_started', 'search_map_saved', 'object_overview_done'}
+            & {e['event'] for e in events}
+        )
+        self.assertTrue(self.robot.map_goals)
+
+    async def test_cloud_miss_maps_while_searching_and_saves_after_landing(self):
+        result, events = await self.run_cloud_miss()
+        self.assertEqual(result['search_mode'], 'live_mapping')
+        names = [item['event'] for item in events]
+        self.assertLess(names.index('search_mapping_started'), names.index('view_selected'))
+        self.assertLess(names.index('view_selected'), names.index('area_mapped'))
+        self.assertEqual(events[names.index('area_mapped')]['data']['keyframes'], 9)
+        saved = events[names.index('search_map_saved')]['data']
+        self.assertGreater(
+            names.index('search_map_saved'),
+            max(
+                i
+                for i, e in enumerate(events)
+                if e['event'] == 'instruction_step' and e['data']['skill'] == 'land'
+            ),
+        )
+        self.assertTrue(saved['partial'])
+        self.assertGreater(len(SavedMap.decode(Path(saved['path']).read_bytes()).free), 0)
+        self.assertIsNone(self.maps._task)
+
+    async def test_first_corridor_recovers_after_cooldown_across_cloud_steps(self):
+        agent = self.cloud_agent('')
+        agent.overview['object_pass'] = False
+        local_map = self.robot.local_map
+        preview = agent.skills._verify_free_leg
+        rejected = []
+        accepted = []
+
+        async def lidar():
+            local = await local_map()
+            if rejected and time.monotonic() - rejected[0] < 3.05:
+                # Fresh scans are arriving, but the first 10 cm are not yet covered.
+                return {**local, 'free': [[10, 10, 0.9]]}
+            return local
+
+        async def reject_first(local, state, start, end, clearance):
+            if not rejected:
+                rejected.append(time.monotonic())
+                agent._map_deadline = asyncio.get_running_loop().time() + 0.5
+                return await preview(await lidar(), state, start, end, clearance)
+            result = await preview(local, state, start, end, clearance)
+            accepted.append(time.monotonic())
+            return result
+
+        self.robot.local_map = lidar
+        agent.skills._verify_free_leg = reject_first
+        result = await asyncio.wait_for(agent.run(), 25)
+        self.assertEqual(result['cleanup'], 'grounded', result)
+        self.assertTrue(accepted)
+        self.assertGreaterEqual(accepted[0] - rejected[0], 3.0)
+        events = agent.memory.context('SIM', 500)['recent']
+        names = [e['event'] for e in events]
+        self.assertEqual(names.count('view_corridor_unconfirmed'), 1)
+        self.assertEqual(events[names.index('view_corridor_unconfirmed')]['data']['remaining_actions'], 4)
+        self.assertLess(names.index('view_corridor_unconfirmed'), names.index('area_mapped'))
+        self.assertLess(names.index('area_mapped'), names.index('search_corridor_replan'))
+        self.assertGreater(events[names.index('search_corridor_replan')]['data']['fresh_scans'], 0)
+        self.assertTrue(
+            any(
+                e['event'] == 'waypoint_submitted'
+                and not e['data']['turn_only']
+                and e['data']['waypoint'] != 'home'
+                for e in events
+            )
+        )
+        self.assertEqual(self.robot.metrics()['clearance_violations'], 0)
+
+    async def test_repeated_scan_does_not_reopen_failed_corridor_or_report_exhaustion(self):
+        agent = self.cloud_agent('')
+        agent.overview['object_pass'] = False
+        local_map = self.robot.local_map
+
+        async def frozen():
+            return {**await local_map(), 'free_stamp_s': 1.0}
+
+        self.robot.local_map = frozen
+        rejection = UnconfirmedCorridor('missing scan coverage', free_stamp_s=1.0)
+        agent.skills._verify_free_leg = AsyncMock(side_effect=rejection)
+        with patch.object(CorridorRecovery, 'WINDOW_S', 0.8), patch.object(CorridorRecovery, 'RETRY_S', 0.1):
+            result = await asyncio.wait_for(agent.run(), 20)
+        self.assertEqual(result['cleanup'], 'grounded')
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertEqual(result['exploration_actions'], 0)
+        self.assertEqual(result['results'][1]['reason'], 'search_corridor_unconfirmed')
+        agent.skills._verify_free_leg.assert_awaited_once()
+        events = agent.memory.context('SIM', 500)['recent']
+        self.assertTrue(any(e['event'] == 'search_corridor_wait' for e in events))
+        self.assertFalse(any(e['event'] == 'search_corridor_replan' for e in events))
+
+    def test_short_recovery_leg_checks_live_corridor_bounds_and_saved_topology(self):
+        mission = replace(
+            self.mission,
+            spacing_m=0.65,
+            max_leg_m=1.5,
+            require_observed_free=True,
+            lower=(-0.4, -0.4, 0),
+            upper=(1.6, 0.4, 1.4),
+            exploration_strategy='frontier',
+        )
+        exploration = ExplorationMap(mission)
+        start = (0, 0, 0.9)
+        for heading in range(0, 360, 90):
+            exploration.mark_observed(start, heading)
+        frame = MissionFrame((0, 0, 0), 0, 1)
+        state = {'position': start, 'heading': 0}
+        local = dict(
+            status='ready',
+            frame_id='world',
+            free_status='ready',
+            free_voxel_m=0.2,
+            occupied=[],
+            free=[(x / 5, y / 5, 0.9) for x in range(3) for y in range(-2, 3)],
+        )
+        rejected = CandidateView(
+            Waypoint('frontier_2_0', (1.3, 0, 0.9), 0),
+            1.3,
+            1.0,
+            (2, 0),
+            saved_map_goal_m=(1.3, 0, 0.9),
+            saved_map_distance_m=0.0,
+        )
+        exploration.recovery = CorridorRecovery()
+        exploration.recovery.reject(rejected, 1.0)
+
+        def candidates(guide=None):
+            return exploration.candidates(frame, state, local, 0.9, map_guidance=guide)
+
+        (view,) = candidates()
+        self.assertLess(view.distance_m, 0.65)
+        self.assertTrue(exploration.contains_view(view.waypoint.offset))
+        self.assertNotEqual(view.cell, (0, 0))
+        cells = {(x, 0) for x in range(7)}
+        plane = SavedSearchPlane(0.2, cells, cells, lambda p: (int(p[0] * 5), round(p[1] * 5)), {(2, 0)})
+        (saved,) = candidates(plane)
+        self.assertEqual(saved.saved_map_goal_m, rejected.saved_map_goal_m)
+        plane.traversable.remove((1, 0))
+        self.assertFalse(candidates(plane))
+        local['occupied'] = [(0.25, 0, 0.9)]
+        self.assertFalse(candidates())
+        local.update(occupied=[], free=[(5, 5, 0.9)])
+        self.assertFalse(candidates())
+
+    def test_corridor_replan_prefers_a_reachable_side_view_and_distinguishes_exhaustion(self):
+        mission = replace(self.mission, spacing_m=0.65, max_leg_m=1.5, require_observed_free=True)
+        exploration = ExplorationMap(mission)
+        state = {'position': (0, 0, 0.9), 'heading': 0}
+        frame = MissionFrame((0, 0, 0), 0, 1)
+        for yaw in range(0, 360, 90):
+            exploration.mark_observed(state['position'], yaw)
+        local = dict(
+            status='ready',
+            frame_id='world',
+            free_status='ready',
+            free_voxel_m=0.2,
+            free=[(x / 5, y / 5, 0.9) for x in range(-1, 1) for y in range(0, 8)],
+            occupied=[],
+        )
+        rejected = CandidateView(Waypoint('frontier_1_2', (0.65, 1.3, 0.9), 90), 1.45, 1.2, (1, 2))
+        exploration.recovery = CorridorRecovery()
+        exploration.recovery.reject(rejected, 1)
+        views = exploration.candidates(frame, state, local, 0.9)
+        self.assertTrue(views)
+        self.assertTrue(all(v.cell[0] == 0 and v.cell[1] > 0 for v in views))
+        self.assertFalse(any(v.waypoint.id.startswith('rescan_') for v in views))
+        exploration.recovery = None
+        exploration.mission = replace(mission, lower=(-0.2, -0.2, 0), upper=(0.2, 0.2, 1.4))
+        self.assertFalse(exploration.candidates(frame, state, local, 0.9))
+        self.assertFalse(exploration.departure_gap)
+
+    async def test_operator_can_cancel_while_waiting_for_search_scans(self):
+        agent = self.cloud_agent('')
+        agent.deadline = asyncio.get_running_loop().time() + 60
+        agent.exploration.recovery = CorridorRecovery()
+        task = asyncio.create_task(agent._wait_for_search_scan(agent.inbox.current, False))
+        await asyncio.sleep(0)
+        self.assertTrue(agent.exploration.recovery.waiting)
+        agent.inbox.publish(Assignment(2, 'cancel'))
+        with self.assertRaises(PlanChanged):
+            await task
+        self.assertEqual(agent.actions, 0)
+        self.assertFalse(self.robot.armed)
+
+    async def test_scan_stops_at_return_reserve_and_finishes_instead_of_blocking(self):
+        agent = self.cloud_agent('起飞，')
+        state = self.robot.state
+
+        async def low_charge():
+            # The OWL telemetry can represent 30% just above 0.30.
+            return {**await state(), 'battery_fraction': 0.300000012 if self.robot.airborne else 0.32}
+
+        self.robot.state = low_charge
+        result = await asyncio.wait_for(agent.run(), 10)
+        self.assertEqual(result['status'], 'inconclusive', result)
+        self.assertEqual(result['cleanup'], 'grounded')
+        self.assertEqual(result['initial_scan_actions'], 0)
+        self.assertIsNone(result['search_mode'])
+        self.assertEqual(result['results'][1]['reason'], 'return_battery_reserve_reached')
+        self.assertEqual([s['status'] for s in result['results'][-2:]], ['completed', 'completed'])
+        events = [e['event'] for e in agent.memory.context('SIM', 500)['recent']]
+        self.assertLess(events.index('initial_scan_battery_warning'), events.index('takeoff_started'))
+        self.assertNotIn('waypoint_submitted', events)
+
+    async def test_failed_map_alignment_never_falls_back_to_unmapped_flight(self):
+        agent = self.cloud_agent('起飞，加载地图 room，然后')
+        self.registrar.verify.return_value = False
+        self.maps.timeout_s = 0.08
+        result = await asyncio.wait_for(agent.run(), 5)
+        self.assertNotIn(result['status'], ('completed', 'found'))
+        self.assertIsNone(result['search_mode'])
+        self.assertFalse(self.robot.armed)
+        self.assertFalse(self.robot.map_goals)
+        self.assertFalse(agent.skills.flight_owned)
+        self.assertEqual(agent.scan_actions, 0)
 
     async def test_instruction_search_reuses_saved_map_and_finishes_grounded(self):
         memory = MissionMemory(self.directory / 'run')
@@ -1068,6 +1376,14 @@ class MapInstructionTests(unittest.TestCase):
         model = InternVL('unused')
         result = model._compile_instruction('load map room, then find a water bottle, finally return home')
         self.assertEqual(result['steps'][0], {'skill': 'load_map', 'map_name': 'room'})
+        for instruction in (
+            '使用地图 demo_01-2，寻找红色水瓶并拍照',
+            '基于地图 demo_01-2 寻找红色水瓶并拍照',
+        ):
+            steps = model._compile_instruction(instruction)['steps']
+            self.assertEqual(steps[0], {'skill': 'load_map', 'map_name': 'demo_01-2'})
+            self.assertEqual(steps[1]['skill'], 'photograph_object')
+            self.assertEqual(steps[1]['object'], '红色水瓶')
         result = model._compile_instruction('开始建图，然后悬停2秒，然后保存地图为 corridor')
         self.assertEqual([step['skill'] for step in result['steps']], ['start_mapping', 'wait', 'save_map'])
         self.assertEqual(result['steps'][-1]['map_name'], 'corridor')

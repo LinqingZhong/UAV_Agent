@@ -19,6 +19,9 @@
     }
   ],
   "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
-  "web_cloud_vision": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"},
+  "web_cloud_vision": {
+    "base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b",
+    "overview": {"return_time_reserve_s": 30}
+  },
   "cloud": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"}
 }

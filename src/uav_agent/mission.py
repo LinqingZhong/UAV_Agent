@@ -123,6 +123,7 @@ class InstructionMission:
     initial_search_scan: bool = True
     survey_guide_name: str | None = None
     survey_guide_m: tuple[tuple[float, float], ...] = ()
+    occlusion_aware: bool = False
 
     @classmethod
     def parse(cls, raw: dict) -> InstructionMission:
@@ -139,6 +140,9 @@ class InstructionMission:
         initial_search_scan = exploration.get('initial_search_scan', True)
         if type(initial_search_scan) is not bool:
             raise ValueError('exploration.initial_search_scan must be a boolean')
+        occlusion_aware = exploration.get('occlusion_aware', False)
+        if type(occlusion_aware) is not bool or (occlusion_aware and strategy != 'frontier'):
+            raise ValueError('exploration.occlusion_aware must be boolean and requires frontier when enabled')
         reserve_time = number(raw.get('return_time_reserve_s', 0), 'return_time_reserve_s')
         takeoff_clearance = raw.get('takeoff_clearance_m')
         if takeoff_clearance is not None:
@@ -212,6 +216,7 @@ class InstructionMission:
             initial_search_scan,
             guide_name,
             guide,
+            occlusion_aware,
         )
 
     @property

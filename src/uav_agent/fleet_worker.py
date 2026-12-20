@@ -122,6 +122,9 @@ class InstructionWorker:
             upper=tuple(bounds['max_m']),
             instruction=f'Fleet assignment {task.id}',
             continuous_transit=False,
+            # Peer cancellation can leave the next rectangular assignment at a
+            # diagonal heading. Keep the fleet's axis-aligned search policy.
+            occlusion_aware=False,
         )
         if not mission.contains((0, 0, 0)):
             raise ValueError('assigned region excludes launch position')

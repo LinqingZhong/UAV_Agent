@@ -66,6 +66,7 @@ class RunControl:
     present: float = 0.0
     link_watch: bool = False
     presence_sequence: int = 0
+    page_visibility: str = 'unknown'
     heartbeat_client: RobotClient | None = field(default=None, repr=False)
     heartbeat_lock: threading.Lock = field(default_factory=threading.Lock)
     acknowledged: float = 0.0
@@ -503,7 +504,7 @@ class AgentConsole:
                 )
                 control.recovery.start()
 
-    def _presence(self, run_id):
+    def _presence(self, run_id, visibility=None):
         # The HTTP server already gives each request a thread. Forward only a
         # real page pulse, outside the fleet lock and the recovery/telemetry loop.
         now = time.monotonic()
@@ -518,6 +519,7 @@ class AgentConsole:
             if gap < 0 or time.monotonic() - now > 0.5:
                 return {'ok': False}
             control.present = now
+            control.page_visibility = visibility if visibility in ('visible', 'hidden') else 'unknown'
             control.presence_sequence += 1
             sequence = control.presence_sequence
             client = control.heartbeat_client
@@ -539,7 +541,9 @@ class AgentConsole:
         finally:
             control.heartbeat_lock.release()
         if gap >= 1.0:
-            self._link_warning(run, control, 'page_gap', gap_s=round(gap, 3))
+            self._link_warning(
+                run, control, 'page_gap', gap_s=round(gap, 3), visibility=control.page_visibility
+            )
         return {'ok': True, 'delayed': gap >= 1.0}
 
     def _link_warning(self, run, control, reason, **data):
@@ -557,6 +561,7 @@ class AgentConsole:
                 'web_link_landing',
                 reason=reason,
                 page_age_s=round(now - control.present, 3) if control.present else None,
+                last_page_visibility=control.page_visibility,
                 ack_age_s=round(now - control.acknowledged, 3) if control.acknowledged else None,
             )
 
@@ -711,7 +716,15 @@ class AgentConsole:
             )
         if len(parts) >= 3 and parts[0] == 'runs':
             if method == 'POST' and parts[2:] == ['presence']:
-                return self._presence(parts[1])
+                started = time.monotonic()
+                reply = self._presence(parts[1], body.get('visibility'))
+                # Forward exactly one real page request immediately. Pace only
+                # the HTTP reply, outside all locks, so the page can use fetch
+                # completion instead of a throttled background JS timer.
+                if body.get('paced') is True and reply.get('ok'):
+                    self.closing.wait(max(0.0, 0.25 - (time.monotonic() - started)))
+                    return {**reply, 'paced': True}
+                return reply
             with self.lock:
                 run = self.history.run(parts[1])
             if method == 'POST' and len(parts) == 3 and parts[2] in ('stop', 'land'):

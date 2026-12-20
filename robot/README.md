@@ -32,9 +32,13 @@ python -m robot_sdk.sim.run_sim --port 8801 --token sim
 
 在单机 `deploy/owl/robot.json` 选择 `"backend": "ego_planner"` 来使用 EGO 航点规划；默认配置使用 `native`。`ego_planner` 订阅厂商的 `PolyTraj`、FAST-LIO 点云和心跳，复用 SDK 的 MAVROS 发布器。它需要独占 EGO 的目标入口和 MAVROS 的设定点输出，保留原厂 EGO、MAVROS 和 FAST-LIO。`ego.topics` 可覆盖 `goal`、`command`、`trajectory`、`heartbeat`、`cloud` 和 `occupancy`。键盘和 `/velocity` 沿用直接速度控制；避障规划覆盖航点模式。
 
-EGO 航点执行每次发送设定点前都会检查未来 1.5 秒轨迹扫过的空间。障碍点来自最近 1 秒的世界坐标雷达点云和占据图。`ego.trajectory_clearance_m` 为水平半径，默认 0.40 米。`ego.trajectory_half_height_m` 为垂直半高，默认 0.22 米。原地转向额外留出 0.12 米水平余量；转向期间水平漂移超过 0.12 米或检测到净空不足时，航点执行会停止并保持当前位置。
+EGO 航点执行每次发送设定点前都会检查未来 1.5 秒轨迹扫过的空间。障碍点来自最近 1 秒的世界坐标雷达点云和占据图。`ego.trajectory_clearance_m` 为水平半径，默认 0.40 米。`ego.trajectory_half_height_m` 为垂直半高，默认 0.22 米。原地转向额外留出 0.15 米水平余量，默认检查半径为 0.55 米。转向时相对悬停参考点或转向起点的水平偏移达到 15 厘米，或检测到净空不足时，SDK 中止航点并请求悬停。
 
-Demo 可设置 `ego.turn_settle_action` 为 `"warn"`，默认值为 `"abort"`。控制台停稳精度检查超时后，如果飞控和视觉定位在最近 0.5 秒内的位置变化均不超过 6 厘米，允许记录告警后继续转向。机上也会用独立位置记录复核超出精度阈值的速度读数，水平和垂直速度均须在 0.30 米/秒以内。定位过期、冻结或跳变、活动平移轨迹、避障、低电量、高度和 12 厘米漂移保护继续生效。`GET /state` 返回 `turn_settle_action`，控制台事件 `turn_settle_warning` 保存放行依据。
+Demo 可设置 `ego.turn_settle_action` 为 `"warn"`，默认值为 `"abort"`。控制台停稳精度检查超时后，如果飞控和视觉定位在最近 0.5 秒内的位置变化均不超过 6 厘米，允许记录告警后继续转向。机上也会用独立位置记录复核超出精度阈值的速度读数，水平和垂直速度均须在 0.30 米/秒以内。定位过期、冻结或跳变、活动平移轨迹、避障、低电量、高度和 15 厘米转向漂移保护继续生效。`GET /state` 返回 `turn_settle_action`，控制台事件 `turn_settle_warning` 保存放行依据。
+
+启用水平速度补偿并使用视觉高度参考时，`turn_only` 原地转向在水平偏移超过 8 厘米时减速，达到 12 厘米时暂停偏航，回到 8 厘米以内（含 8 厘米）才恢复。暂停时仍持续发布悬停设定点并检查定位和障碍物。`state.navigation` 中的 `turn_paused`、`turn_paused_s` 和 `turn_peak_m` 分别记录暂停状态、该航点累计暂停秒数和最大水平偏移。
+
+Agent 只为当前转向航点补回实际暂停时间，累计最多补 30 秒。默认 `waypoint_timeout_s` 为 25 秒，所以单次转向最多等待约 55 秒。旧版 SDK 只返回暂停标志时，Agent 按间隔不超过 0.5 秒的连续暂停回执估算。整项任务的时限和机上异步航点的 120 秒上限独立计时，平移航点不补时。
 
 [TJK 规划参数](deploy/owl/ego_planner_tjk.yaml) 可作为 EGO 节点的启动配置。在 `roslaunch` 的 EGO `<node>` 内，在原有设置后用 `<rosparam command="load" file="…/ego_planner_tjk.yaml"/>` 加载。EGO 初始化时读取这些 ROS 参数，配置在节点重启后生效。速度上限同时传给轨迹管理器和优化器。PX4 仍执行位置、速度和姿态闭环。
 
@@ -104,6 +108,12 @@ Agent 任务坐标、SDK 世界坐标、航向和高度字段的对应关系见[
 在[集群控制台](http://127.0.0.1:8770/multi.html)的设备卡片上切换「本地视觉」和「云端视觉」。Agent 页会自动同步，各台设备可以使用不同的模式。默认 OWL 档案使用本地视觉。选择云端视觉后，找物和目标拍照的预检及执行会上传相机图像。
 
 使用默认清单启动控制台时，两台 OWL 共用一条自动连接的 SSH 隧道。选择「云端视觉」后，设备卡片会显示连接状态。SSH 断开后控制台自动重试，本地视觉仍可用。关闭控制台只会停止它自己启动的隧道。详细配置见[视觉配置](../docs/WRP_INDOOR.md#web-控制台与-cli-的视觉配置)。
+
+#### OWL-01 的遮挡搜索
+
+[OWL-01 档案](../examples/harness_owl01.json)启用了 `mission.exploration.occlusion_aware`。该选项需要 `frontier` 策略，作用于单机实时找物和目标拍照。系统从相机高度附近的点云估计遮挡区，优先选择能从侧面观察这些区域的安全视点。侧移后可以原地转向复查。普通候选朝向间隔最大 45°，回看角度根据实际位置计算。末排网格可向边界内侧调整，原有飞行边界、雷达净空和通道检查保持有效。
+
+日志中 `view_selected` 的 `expected_occluded_cells` 是预计能补看的格数，`camera_coverage` 的 `pending_occluded_cells` 是仍待观察的格数。它们只估计视野，目标确认仍需通过视觉验证。包含返航的 OWL-01 搜索任务在 240 秒时限内预留至少 30 秒，并在选点时加上预计航程和观测耗时。预估无法保证按时返航。
 
 #### OWL-01 的双目测距
 
@@ -208,7 +218,7 @@ OWL-01 连续保持起飞位置时，速度偏差补偿与位置回正分别计�
 
 起飞时任一路水平偏移达到 12 厘米，立即请求 AUTO.LAND，跳过稳定等待和告警放行。越界后停止学习新补偿。只有定位连续有效且原补偿方向仍指向两路锚点时，才在 OFFBOARD 内短暂保留该输出。如果 0.25 秒后还未切换，则按原变化率衰减。退出 OFFBOARD、定位失效或坐标系变化时立即清零。触发距离见 `drift_trip_m`。进入 AUTO.LAND 后由飞控负责下降和着陆。
 
-起飞水平稳定性通过机上配置 `takeoff_horizontal_stability_action` 控制，默认 `"abort"`。OWL-01 暂时设为 `"warn"`，高度稳定后即完成起飞。水平偏移或波动未达稳定判据时仅记录 WARNING，并在结果中返回 `xy_warning`、`xy_stability_action`、`xy_stability_ready` 和实测距离，不再因此等待或中止。该设置保留两路原始锚点、速度补偿及遥测有效性检查。任一路偏移达到 12 厘米的起飞降落保护继续生效，原地转向仍在 8 厘米暂停、5 厘米恢复，并保留 12 厘米中止阈值。
+起飞水平稳定性通过机上配置 `takeoff_horizontal_stability_action` 控制，默认 `"abort"`。OWL-01 暂时设为 `"warn"`，高度稳定后即完成起飞。水平偏移或波动未达稳定判据时仅记录 WARNING，并在结果中返回 `xy_warning`、`xy_stability_action`、`xy_stability_ready` 和实测距离，不再因此等待或中止。该设置保留两路原始锚点、速度补偿及遥测有效性检查。任一路偏移达到 12 厘米的起飞降落保护继续生效。
 
 恢复 `"abort"` 后，两路水平偏移都需在 6 厘米内且连续 1 秒波动不超过 3 厘米。5 秒内未稳定则请求自动降落。临时开关 `TAKEOFF_XY_WARN_RECOVERED` 允许在较严格的近期恢复条件满足时仅警告放行。
 

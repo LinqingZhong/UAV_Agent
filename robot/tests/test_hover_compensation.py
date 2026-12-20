@@ -22,6 +22,21 @@ def sample(index):
 
 
 class CompensationTest(unittest.TestCase):
+    def test_only_turn_recovery_can_cross_the_normal_hold_cutoff(self):
+        for recovery, limit in ((False, 0.12), (True, 0.15)):
+            with self.subTest(turn_recovery=recovery):
+                c, ref = HoverCompensation(True), object()
+                c.begin(state(0.0, ground=True, z=0.0), ref)
+                for i, radius in enumerate((limit - 0.001, 0.08, limit), 1):
+                    s = sample(i)
+                    s['position'][0] = radius
+                    c.update(s, 0.1 * i, ref, allowed=True, turn_recovery=recovery)
+                    if radius < limit:
+                        self.assertIsNone(c.status()['drift_trip_m'])
+                        self.assertAlmostEqual(c.turn_radius(s, ref), radius)
+                self.assertEqual(c.status()['drift_trip_m'], limit)
+                self.assertIsNone(c.turn_radius(sample(4), ref))
+
     def test_measured_bias_and_bounded_drift_handover(self):
         # Flight 610: the EKF reports negative vx as both positions move +X.
         c = HoverCompensation(True)

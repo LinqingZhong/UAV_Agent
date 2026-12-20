@@ -13,7 +13,9 @@ from .free_space import FreeSpace
 from .frontier import VIEW_RANGE_M, Cell, FrontierMap, RegisteredSlice, SurveyCoverage
 from .mission import InstructionMission, MissionFrame, Waypoint, point3
 from .robot import RobotUnavailable, SkillError, segment_distance
+from .saved_search import SavedSearchPlane
 from .survey_regions import SurveyRegions
+from .visibility import CameraCoverage
 
 
 @dataclass(frozen=True)
@@ -30,9 +32,11 @@ class CandidateView:
     frontier_distance_m: float | None = None
     map_candidate_count: int | None = None
     saved_map_distance_m: float | None = None
+    saved_map_goal_m: tuple | None = None
     lidar_gain: float | None = None
     rescan_targets: frozenset[Cell] = frozenset()
     survey_region: Cell | None = None
+    revealed_cells: int = 0
 
     def context(self) -> dict:
         result = {
@@ -51,19 +55,68 @@ class CandidateView:
             )
         if self.saved_map_distance_m is not None:
             result['saved_map_distance_m'] = self.saved_map_distance_m
+            result['saved_map_goal_m'] = self.saved_map_goal_m
         if self.lidar_gain is not None:
             result['lidar_gain'] = round(self.lidar_gain, 3)
         if self.rescan_targets:
             result['rescan_targets'] = sorted(self.rescan_targets)
         if self.survey_region is not None:
             result['survey_region'] = self.survey_region
+        if self.revealed_cells:
+            result['expected_occluded_cells'] = self.revealed_cells
         return result
+
+
+@dataclass
+class CorridorRecovery:
+    """Bound retries at one search position, including the handoff from survey to verification."""
+
+    RETRY_S = 3.0
+    WINDOW_S = 9.0
+    MAX_REJECTIONS = 5
+
+    started: float = field(default_factory=time.monotonic)
+    last_stamp: float | None = None
+    rejected: CandidateView | None = None
+    blocked_until: dict[Cell, float] = field(default_factory=dict)
+    failures: int = 0
+    scans: int = 0
+    waiting: bool = False
+
+    def reject(self, view: CandidateView, stamp: float | None) -> None:
+        self.rejected = view
+        self.blocked_until[view.cell] = time.monotonic() + self.RETRY_S
+        self.failures += 1
+        self.waiting = False
+        if type(stamp) in (int, float) and math.isfinite(stamp):
+            self.last_stamp = stamp if self.last_stamp is None else max(stamp, self.last_stamp)
+
+    def updated(self, local: dict) -> bool:
+        stamp = local.get('free_stamp_s')
+        if (
+            local.get('status') != 'ready'
+            or local.get('free_status') != 'ready'
+            or not local.get('free')
+            or type(stamp) not in (float, int)
+            or not math.isfinite(stamp)
+            or (self.last_stamp is not None and stamp <= self.last_stamp)
+        ):
+            return False
+        self.last_stamp = stamp
+        self.scans += 1
+        return True
+
+    def remaining(self) -> float:
+        if self.failures >= self.MAX_REJECTIONS:
+            return 0.0
+        return max(0.0, self.started + self.WINDOW_S - time.monotonic())
 
 
 @dataclass
 class ExplorationMap:
     """Generate new viewing poses inside the mission volume from measured pose and occupied voxels."""
 
+    camera_range_m = 1.45
     mission: InstructionMission
     camera_horizontal_fov_deg: float = 72.0
     visited: set[tuple[int, int]] = field(default_factory=set)
@@ -74,6 +127,9 @@ class ExplorationMap:
     seen: set[tuple[int, int]] = field(default_factory=set)
     scanned_sectors: set[tuple[int, int]] = field(default_factory=set)
     observed_neighbors: dict[tuple[int, int], tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    transit_since_view: set[tuple[Cell, Cell]] = field(default_factory=set)
+    recovery: CorridorRecovery | None = None
+    departure_gap: bool = False
     frontier: FrontierMap = field(default_factory=FrontierMap)
     capture_slice: FrontierMap | None = None
     survey: SurveyCoverage = field(default_factory=SurveyCoverage)
@@ -82,6 +138,18 @@ class ExplorationMap:
     frontier_unknown_cells: int = 0
     attempted_frontier_legs: set[tuple[Cell, Cell]] = field(default_factory=set)
     failed_frontier_legs: dict[tuple[Cell, Cell], str] = field(default_factory=dict)
+    camera: CameraCoverage | None = None
+
+    @property
+    def directions(self) -> int:
+        # Keep map surveys and saved-map routing on their original compass grid.
+        return max(8, 4 * math.ceil(90 / (0.8 * self.camera_horizontal_fov_deg))) if self.camera else 4
+
+    def direction(self, heading_deg: float) -> int:
+        return round(heading_deg * self.directions / 360) % self.directions
+
+    def yaw(self, direction: int) -> float:
+        return math.remainder(direction * 360 / self.directions, 360)
 
     def cell(self, position: tuple[float, float, float]) -> tuple[int, int]:
         return tuple(round(pos / self.mission.spacing_m) for pos in position[:2])
@@ -99,11 +167,18 @@ class ExplorationMap:
     ) -> None:
         cell = self.cell(position)
         self.visited.add(cell)
-        self.looked.add((cell, round(heading_deg / 90) % 4))
+        look = cell, self.direction(heading_deg)
+        if look not in self.looked:
+            self.transit_since_view.clear()
+        self.looked.add(look)
         self.seen.add(tuple(round(value / (self.mission.spacing_m / 2)) for value in position[:2]))
         if frame and local_map and local_map.get('status') == 'ready':
             obstacles = self._obstacles(frame, local_map)
             self.seen.update(self._camera_footprint(position, heading_deg, obstacles))
+            if self.camera:
+                self.camera.observe(
+                    position, heading_deg, self.camera_horizontal_fov_deg, obstacles, self.mission
+                )
 
     def contains_view(self, offset: tuple[float, float, float]) -> bool:
         if not self.mission.contains(offset):
@@ -212,7 +287,7 @@ class ExplorationMap:
     ) -> set[tuple[int, int]]:
         step = self.mission.spacing_m / 2
         cell = tuple(round(value / step) for value in origin[:2])
-        steps = math.ceil(1.45 / step)
+        steps = math.ceil(self.camera_range_m / step)
         nearby = obstacles[np.abs(obstacles[:, 2] - origin[2]) < 0.28, :2] - np.array(origin[:2])
         seen = set()
         for x in range(cell[0] - steps, cell[0] + steps + 1):
@@ -224,7 +299,7 @@ class ExplorationMap:
                 length = math.hypot(*ray)
                 angle = math.degrees(math.atan2(ray[1], ray[0]))
                 if (
-                    not 0.25 <= length <= 1.45
+                    not 0.25 <= length <= self.camera_range_m
                     or abs(math.remainder(angle - yaw, 360)) > self.camera_horizontal_fov_deg / 2
                 ):
                     continue
@@ -390,6 +465,69 @@ class ExplorationMap:
             )
         return summaries
 
+    def _short_search_leg(self, frame, current, height, live, obstacles, guidance) -> CandidateView | None:
+        """When normal replanning has no view, try a shorter, independently verified leg."""
+        rejected = self.recovery.rejected
+        if rejected is None or live is None:
+            return None
+        target = rejected.waypoint.offset
+        bearing = math.atan2(target[1] - current[1], target[0] - current[0])
+        reach = math.dist(current[:2], target[:2])
+        # Stay on the planned route when using a survey. The saved-map planner
+        # has already considered alternative first hops on the connected component.
+        turns = (0,) if guidance else (0, 30, -30, 60, -60, 90, -90)
+        origin = self.cell(current)
+        now = time.monotonic()
+        best = None
+        for fraction in (0.65, 0.5, 0.35):
+            distance = reach * fraction
+            if distance < 0.25:
+                continue
+            for turn in turns:
+                angle = bearing + math.radians(turn)
+                point = (
+                    current[0] + distance * math.cos(angle),
+                    current[1] + distance * math.sin(angle),
+                    height,
+                )
+                grid = self.cell(point)
+                length = math.dist(current, point)
+                if (
+                    grid == origin
+                    or grid in self.visited
+                    or grid in self.unreachable
+                    or self.recovery.blocked_until.get(grid, 0) > now
+                    or self.retry_after.get(grid, 0) > now
+                    or not self.contains_view(point)
+                    or length > self.mission.max_leg_m
+                    or (guidance and not guidance.contains_leg(current, point))
+                    or not live.supports_leg(
+                        frame.to_world(current), frame.to_world(point), clearance_m=self.mission.clearance_m
+                    )
+                ):
+                    continue
+                yaw = math.remainder(rejected.waypoint.yaw_deg + turn, 360)
+                gain = len(self._camera_footprint(point, yaw, obstacles) - self.seen)
+                score = (gain, -abs(turn), length)
+                if best is not None and score <= best[0]:
+                    continue
+                clearance = float(np.linalg.norm(obstacles - point, axis=1).min()) if len(obstacles) else None
+                remaining = None
+                if guidance:
+                    remaining = round((rejected.saved_map_distance_m or 0) + math.dist(point, target), 2)
+                view = CandidateView(
+                    Waypoint(f'rescan_{grid[0]}_{grid[1]}', point, yaw),
+                    length,
+                    clearance,
+                    grid,
+                    new_visible_cells=gain,
+                    saved_map_goal_m=rejected.saved_map_goal_m,
+                    saved_map_distance_m=remaining,
+                    transit=bool(guidance),
+                )
+                best = (score, view)
+        return best[1] if best else None
+
     def candidates(
         self,
         frame: MissionFrame,
@@ -400,7 +538,7 @@ class ExplorationMap:
         trace: dict | None = None,
         subject_bearing_deg: float | None = None,
         retreat_from_subject: bool = False,
-        map_guidance=None,
+        map_guidance: SavedSearchPlane | None = None,
         continuous: bool = False,
         predicted: bool = False,
         blocked_details: dict | None = None,
@@ -425,6 +563,8 @@ class ExplorationMap:
         if continuous and self.mission.map_limited and free_space:
             departure = self.frontier.confirmed_departure(local_map, state, state['position'])
         now = time.monotonic()
+        recovery = None if continuous else self.recovery
+        self.departure_gap = False
         if not self.mission.contains(current):
             raise SkillError('robot position is outside the instruction volume')
         step = self.mission.spacing_m
@@ -437,9 +577,20 @@ class ExplorationMap:
         checks = {} if blocked_details is not None else None
         score_trace = {}
         contains_endpoint = self.mission.contains if continuous else self.contains_view
+        visual = self.camera is not None and not continuous and map_guidance is None
+        headings = tuple(self.yaw(i) for i in range(self.directions))
 
         def position(grid: tuple[int, int]) -> tuple[float, float, float]:
             point = round(grid[0] * step, 4), round(grid[1] * step, 4), height
+            if visual and not self.mission.map_limited:
+                # Fit the last row into narrow side strips without aliasing another cell.
+                xy = []
+                for value, low, high in zip(point[:2], self.mission.lower[:2], self.mission.upper[:2]):
+                    margin = min(0.10, (high - low) / 4)
+                    xy.append(min(high - margin, max(low + margin, value)))
+                adjusted = (*xy, height)
+                if self.cell(adjusted) == grid:
+                    return adjusted
             if endpoint_margin_m and self.mission.lower is not None and self.mission.contains(point):
                 xy = []
                 for value, low, high in zip(point[:2], self.mission.lower[:2], self.mission.upper[:2]):
@@ -475,7 +626,9 @@ class ExplorationMap:
                         reason = 'range'
                     elif grid in self.unreachable:
                         reason = 'unreachable'
-                    elif self.retry_after.get(grid, 0) > now:
+                    elif self.retry_after.get(grid, 0) > now or (
+                        recovery and recovery.blocked_until.get(grid, 0) > now
+                    ):
                         reason = 'awaiting_rescan'
                     elif not clear(grid)[0]:
                         reason = 'occupied'
@@ -490,6 +643,20 @@ class ExplorationMap:
                             )
                             if detail is not None:
                                 reason = 'unconfirmed'
+                                if (
+                                    not continuous
+                                    and origin == current
+                                    and grid not in self.visited
+                                    and (
+                                        map_guidance is None
+                                        or (
+                                            grid in map_guidance.grids
+                                            and map_guidance.to_cell(endpoint) in map_guidance.traversable
+                                        )
+                                    )
+                                    and detail.startswith('incomplete LiDAR free-space coverage')
+                                ):
+                                    self.departure_gap = True
                     if diagnostics is not None:
                         diagnostics.append([*endpoint[:2], reason])
                     if checks is not None and origin == current:
@@ -516,7 +683,7 @@ class ExplorationMap:
             if not transit:
                 gains = {
                     option: len(self._camera_footprint(endpoint, option, obstacles) - self.seen)
-                    for option in (0.0, 90.0, 180.0, -90.0)
+                    for option in headings
                 }
                 yaw = max(gains, key=lambda option: (gains[option], -abs(math.remainder(option - yaw, 360))))
                 gain = gains[yaw]
@@ -540,10 +707,6 @@ class ExplorationMap:
                 - 0.002 * turn
                 + approach
             )
-            map_bonus, map_distance = (
-                map_guidance(endpoint) if map_guidance and subject_bearing_deg is None else (0, None)
-            )
-            priority += map_bonus
             prefix = 'transit' if transit else 'view'
             id_ = f'{prefix}_{grid[0]}_{grid[1]}'
             if trace is not None:
@@ -563,15 +726,20 @@ class ExplorationMap:
                 transit=transit,
                 new_visible_cells=gain,
                 priority=priority,
-                saved_map_distance_m=map_distance,
             )
 
         near = list(neighbors(current, grid_trace))
         if free_space:
             self.observed_neighbors[cell] = tuple(near)
+        if not continuous and subject_bearing_deg is None:
+            near = [grid for grid in near if (cell, grid) not in self.transit_since_view]
         ranked = None
 
         def finish(views: list[CandidateView], branch: str) -> list[CandidateView]:
+            if not views and recovery and subject_bearing_deg is None:
+                short = self._short_search_leg(frame, current, height, free_space, obstacles, map_guidance)
+                if short:
+                    views, branch = [short], 'short_search_leg'
             if trace is not None:
                 coverage_step = step / 2
                 shortlist = []
@@ -606,13 +774,35 @@ class ExplorationMap:
                     ],
                     visited_xy=[list(position(grid)[:2]) for grid in sorted(self.visited)],
                     viewed_headings=[
-                        [*position(grid)[:2], direction * 90] for grid, direction in sorted(self.looked)
+                        [*position(grid)[:2], self.yaw(direction)] for grid, direction in sorted(self.looked)
                     ],
                     ranked=ranked,
                     shortlist=shortlist,
                     branch=branch,
                 )
+                if visual:
+                    trace['pending_occluded_cells'] = len(self.camera.pending)
             return views
+
+        if map_guidance is not None and subject_bearing_deg is None and not continuous:
+            leg = map_guidance.plan(self, current, heading, position, near, obstacles)
+            if leg is None:
+                return finish([], 'saved_map_no_view')
+            x, y = leg.grid
+            turn = leg.grid == cell
+            endpoint = current if turn else position(leg.grid)
+            candidate = CandidateView(
+                Waypoint(f'saved_{x}_{y}_{round(leg.yaw)}', endpoint, leg.yaw),
+                math.dist(current, endpoint),
+                None if turn else clear(leg.grid)[1],
+                leg.grid,
+                orientation=round(leg.yaw / 90) % 4 if turn else None,
+                new_visible_cells=leg.gain,
+                transit=leg.grid != leg.destination,
+                saved_map_distance_m=leg.remaining_m,
+                saved_map_goal_m=position(leg.destination),
+            )
+            return finish([candidate], 'saved_map_coverage')
 
         exploring_frontiers = self.mission.exploration_strategy == 'frontier' and subject_bearing_deg is None
         if self.mission.exploration_strategy == 'frontier' and free_space is not None:
@@ -631,7 +821,7 @@ class ExplorationMap:
                 # Registered scans also cover time between decisions. Their longer
                 # rays never enter live corridor, departure or recent-reverse checks.
                 coverage = self.frontier
-                if global_survey and self.capture_slice is not None:
+                if (global_survey or not continuous) and self.capture_slice is not None:
                     occupied = self.frontier.occupied | self.capture_slice.occupied
                     coverage = FrontierMap(
                         voxel=self.frontier.voxel,
@@ -682,6 +872,47 @@ class ExplorationMap:
                 visible_targets = {}
                 checked = self.visited | self.survey.passed if global_survey else self.visited
                 unvisited = [grid for grid in near if grid not in checked]
+                if visual and not recovery and self.camera.pending:
+                    # Only a checked turn or one of the live corridor-approved neighbours.
+                    # The target of the sight line itself need not be flyable.
+                    reveals = []
+                    for grid in [cell, *unvisited]:
+                        turn = grid == cell
+                        endpoint = current if turn else position(grid)
+                        aim = self.camera.aim(endpoint, heading, self.camera_horizontal_fov_deg, obstacles)
+                        if not aim:
+                            continue
+                        yaw, count = aim
+                        direction = self.direction(yaw)
+                        change = abs(math.remainder(yaw - heading, 360))
+                        if (grid, direction) in self.failed_looks or (grid, direction) in self.looked:
+                            continue
+                        if turn and change < 20:
+                            continue
+                        distance = math.dist(current, endpoint)
+                        gain = len(self._camera_footprint(endpoint, yaw, obstacles) - self.seen)
+                        priority = count / (1 + 0.3 * distance + 0.002 * change)
+                        waypoint = Waypoint(f'reveal_{grid[0]}_{grid[1]}_{direction}', endpoint, yaw)
+                        candidate = CandidateView(
+                            waypoint,
+                            distance,
+                            None if turn else clear(grid)[1],
+                            grid,
+                            orientation=direction if turn else None,
+                            new_visible_cells=gain,
+                            priority=priority,
+                            revealed_cells=count,
+                        )
+                        if turn:
+                            return finish([candidate], 'occlusion_turn')
+                        reveals.append(candidate)
+                    if reveals:
+                        reveals.sort(key=lambda item: -item.priority)
+                        ranked = [item.context() for item in reveals] if trace is not None else None
+                        return finish(
+                            [v for v in reveals[:3] if v.priority >= 0.8 * reveals[0].priority],
+                            'occlusion_view',
+                        )
                 for grid in unvisited:
                     endpoint = position(grid)
                     distance = math.dist(endpoint, current)
@@ -740,8 +971,7 @@ class ExplorationMap:
                         fine = step / 2
                         footprint = self._camera_footprint(endpoint, angle, obstacles) - self.seen
                         return sum(
-                            self.frontier.cell(frame.to_world((x * fine, y * fine, height)))
-                            in self.frontier.free
+                            self.frontier.cell(frame.to_world((x * fine, y * fine, height))) in coverage.free
                             for x, y in footprint
                         )
 
@@ -761,11 +991,10 @@ class ExplorationMap:
                                 - 0.008 * abs(math.remainder(angle - heading, 360))
                             )
 
-                        yaw = max((boundary_yaw, heading, 0.0, 90.0, 180.0, -90.0), key=look_value)
+                        yaw = max((boundary_yaw, heading, *headings), key=look_value)
                         gain = camera_gain(yaw)
                         turn = abs(math.remainder(yaw - heading, 360))
                         cost = 1 + 0.30 * distance + 0.65 * observation.distance_m + 0.006 * turn
-                        map_bonus, map_distance = map_guidance(endpoint) if map_guidance else (0, None)
                         frontier_views.append(
                             CandidateView(
                                 Waypoint(f'frontier_{grid[0]}_{grid[1]}', endpoint, yaw),
@@ -773,11 +1002,10 @@ class ExplorationMap:
                                 clear(grid)[1],
                                 grid,
                                 new_visible_cells=gain,
-                                priority=(gain + 0.65 * observation.unknown_cells) / cost + map_bonus,
+                                priority=(gain + 0.65 * observation.unknown_cells) / cost,
                                 frontier_unknown_cells=observation.unknown_cells,
                                 frontier_distance_m=observation.distance_m,
                                 map_candidate_count=len(unvisited),
-                                saved_map_distance_m=map_distance,
                             )
                         )
                 finishing = False
@@ -875,7 +1103,7 @@ class ExplorationMap:
                             if sight_only is None or origin in distances:
                                 break
                     else:
-                        distances = self.frontier.distances(groups)
+                        distances = coverage.distances(groups)
                     remaining = distances.get(origin, math.inf)
 
                     def frontier_distance(grid):
@@ -956,15 +1184,14 @@ class ExplorationMap:
         def unobserved_bearings(grid: tuple[int, int]) -> list[tuple[int, int]]:
             origin = current if grid == cell else position(grid)
             options = []
-            for direction in range(4):
-                yaw = direction * 90.0
+            for direction, yaw in enumerate(headings):
                 if (grid, direction) not in self.looked and (grid, direction) not in self.failed_looks:
                     gain = len(self._camera_footprint(origin, yaw, obstacles) - self.seen)
                     options.append((gain, direction))
             return sorted(options, reverse=True)
 
         def look_view(gain: int, direction: int) -> CandidateView:
-            yaw = math.remainder(direction * 90, 360)
+            yaw = self.yaw(direction)
             return CandidateView(
                 Waypoint(f'look_{cell[0]}_{cell[1]}_{direction}', current, yaw),
                 0.0,
@@ -984,9 +1211,9 @@ class ExplorationMap:
             if self.mission.lower is not None and self.mission.upper is not None:
                 extent = max(abs(value) for value in (*self.mission.lower[:2], *self.mission.upper[:2]))
                 if math.hypot(*current[:2]) >= 0.72 * extent:
-                    outward = round(math.atan2(current[1], current[0]) / (math.pi / 2)) % 4
+                    outward = self.direction(math.degrees(math.atan2(current[1], current[0])))
                     boundary = next((option for option in options if option[1] == outward), None)
-                    if boundary is not None:
+                    if boundary is not None and (not visual or boundary[0] > 0):
                         return finish([look_view(*boundary)], 'boundary_look')
             if options and options[0][0] >= 3:
                 return finish([look_view(*options[0])], 'sector_look')
@@ -1041,7 +1268,7 @@ class ExplorationMap:
             if first_hop is not None:
                 return finish([view(first_hop, transit=True)], 'transit_to_bearing')
             for gain, direction in options:
-                yaw = math.remainder(direction * 90, 360)
+                yaw = self.yaw(direction)
                 if abs(math.remainder(yaw - heading, 360)) >= 20:
                     candidates.append(look_view(gain, direction))
             if candidates:

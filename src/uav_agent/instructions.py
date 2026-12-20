@@ -13,7 +13,8 @@ ACTION_CLAUSE = re.compile(
     r'[,，]?\s*(?:然后|接着|最后|随后|并且|再(?=飞|去|找|拍|返回))\s*|'
     r'(?:[,，]\s*|\band\s+|并(?=返回|降落|起飞|移动|悬停|拍照))(?='
     r'find\b|search\b|survey\b|inspect\b|turn\b|move\b|go\b|return\b|land\b|take\s*off\b|wait\b|'
-    r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|前进|后退|向|左转|右转|转向|返回|降落|起飞|(?:原地)?悬停|等待|拍照|观察|报告|找)',
+    r'look\b|hold\b|describe\b|report\b|check\b|飞|移动|前进|后退|向|左转|右转|转向|返回|降落|起飞|(?:原地)?悬停|等待|拍照|观察|报告|找|'
+    r'寻找|搜索|搜寻|(?:加载|使用|基于|导入)(?:已保存的|全局)?地图)',
     re.IGNORECASE,
 )
 TAKEOFF_WITH_HOLD = re.compile(
@@ -88,7 +89,7 @@ def map_action(clause: str) -> dict | None:
     for skill, pattern in (
         (
             'load_map',
-            r'(?:load|import|use)\s+(?:the\s+)?(?:saved\s+)?map\s+(.+)|(?:加载|导入|使用)(?:全局|已保存的)?地图\s*(.+)',
+            r'(?:load|import|use)\s+(?:the\s+)?(?:saved\s+)?map\s+(.+)|(?:加载|导入|使用|基于)(?:全局|已保存的)?地图\s*(.+)',
         ),
         (
             'save_map',
@@ -107,6 +108,12 @@ def instruction_clauses(instruction: str) -> list[str]:
     for part in ACTION_CLAUSE.split(instruction):
         part = part.strip(' ,，.。')
         if not part:
+            continue
+        # Keep the map name explicit even when the search follows without a comma.
+        if match := re.fullmatch(
+            r'((?:加载|导入|使用|基于)(?:全局|已保存的)?地图\s*.+?)\s+((?:寻找|搜寻|搜索|找|拍摄).+)', part
+        ):
+            clauses.extend(match.groups())
             continue
         if match := TAKEOFF_WITH_HOLD.fullmatch(part):
             clauses.extend(match.groups())

@@ -116,7 +116,9 @@ def _visual_skills(cfg: dict) -> tuple:
                 raise ValueError('cloud_vision.overview.share must be 0.1-0.8')
             if type(overview.get('object_pass', True)) is not bool:
                 raise ValueError('cloud_vision.overview.object_pass must be a boolean')
-            for key in ('object_pass_s', 'frontier_max_s'):
+            if not 0 <= number(overview.get('scan_battery_estimate', 0), 'scan_battery_estimate') <= 1:
+                raise ValueError('cloud_vision.overview.scan_battery_estimate must be 0-1')
+            for key in ('object_pass_s', 'frontier_max_s', 'return_time_reserve_s'):
                 if key in overview and number(overview[key], key) < 0:
                     raise ValueError(f'cloud_vision.overview.{key} must be nonnegative')
         token = require_env(label(raw['token_env'], 'cloud_vision.token_env')) if 'token_env' in raw else ''

@@ -162,6 +162,36 @@ class EgoTest(unittest.TestCase):
         self.send(trajectory(2, self.new_trajectory_time(), 0.0, vx=0.25))
         self.assertIsNotNone(self.ctrl._pending)
 
+    def test_only_an_unstarted_bounds_rejection_with_live_planner_allows_replanning(self):
+        bounds = dict(origin=[0, 0, 0], heading=0, min_m=[-0.2, -0.2, 0], max_m=[1.0, 0.2, 1.4])
+        for case in ('planning', 'stale_cloud', 'executing', 'outside', 'invalid', 'timeout'):
+            with self.subTest(case=case):
+                self.pose(0, 0)
+                self.robot.set_goal(0.5, 0, 1, trajectory_bounds=bounds)
+                candidate = trajectory(1, self.new_trajectory_time(), 0, vx=0.25)
+                candidate.coef_y = [0, 0, 0, -0.4, 0.8, 0]
+                self.send(candidate)
+                self.assertIsNone(self.ctrl._pending)
+                request = self.ctrl._request
+                request.plan_by = 0
+                if case == 'stale_cloud':
+                    self.ctrl._cloud_stamp = 0
+                elif case == 'executing':
+                    request.state, request.finish_by = 'executing', 0
+                elif case == 'outside':
+                    self.pose(0, 0.25)
+                elif case == 'invalid':
+                    candidate.order = 4
+                    self.send(candidate)
+                elif case == 'timeout':
+                    request.finish_by = 0
+                self.ctrl._navigation_tick(self.robot.tele.snapshot(), time.monotonic())
+                status = self.ctrl.navigation_status()
+                self.assertEqual(status['state'], 'failed')
+                self.assertEqual(
+                    status['failure_reason'] == 'mission_bounds_plan_rejected', case == 'planning'
+                )
+
     def test_global_survey_rejects_a_climbing_curve_with_level_endpoints(self):
         bounds = dict(origin=[0, 0, 0], heading=0, min_m=[None, None, 0.85], max_m=[None, None, 1.15])
         self.robot.set_goal(0.5, 0.0, 1.0, trajectory_bounds=bounds)
@@ -700,7 +730,8 @@ class EgoTest(unittest.TestCase):
         self.assertIn('blocked by LiDAR', result['error'])
 
     def test_in_place_turn_near_column_includes_room_for_drift(self):
-        self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(0.46, 0, 1)])
+        # 40 cm sweep radius plus the full 15 cm turn drift allowance.
+        self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(0.54, 0, 1)])
         with self.assertRaisesRegex(SafetyError, 'in-place turn clearance blocked'):
             self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
 
@@ -758,15 +789,15 @@ class EgoTest(unittest.TestCase):
             self.robot.set_goal(0.054, 0, 1, yaw=math.pi / 4, turn_only=True)
             self.assertIs(c._hold, ref)
             self.assertEqual(c._request.xyz, (0.0, 0.0, 1.0))
-            for x, paused in ((0.083, True), (0.061, True), (0.045, False)):
+            for x, paused in ((0.12, True), (0.105, True), (0.08, False)):
                 state['position'] = (x, 0.0, 1.0)
                 c._last_out = time.monotonic() - 0.05
                 c._tick()
                 self.assertEqual(c._request.turn_paused, paused)
                 self.assertEqual(c._hold['yaw'] == 0.0, paused)
                 self.assertEqual(c._hold['x'], 0.0)
-            # Only 7 cm from the hold, but 12.4 cm from the actual turn start.
-            state['position'] = (-0.07, 0.0, 1.0)
+            # Only 9.6 cm from the hold, but 15 cm from the actual turn start.
+            state['position'] = (-0.096, 0.0, 1.0)
             c._tick()
             self.assertIn('horizontal drift limit', c.navigation_status()['error'])
 
@@ -796,16 +827,45 @@ class EgoTest(unittest.TestCase):
         state['position'] = (0.03, 0.0, 1.0)
         with patch.object(self.robot.tele, 'snapshot', return_value=state):
             self.robot.set_goal(0.03, 0, 1, yaw=math.pi / 4, turn_only=True)
-            for offset, paused in ((0.093, True), (0.064, True), (0.045, False)):
+            start = time.monotonic()
+            finish_by = c._request.finish_by
+            for elapsed, offset, paused in (
+                (0.05, 0.097, False),
+                (0.10, 0.1171, False),
+                (0.15, 0.12, True),
+                (1.15, 0.149, True),
+                (22.15, 0.081, True),
+                (23.61, 0.08, False),
+                (23.66, 0.12, True),
+                (23.86, 0.079, False),
+            ):
                 state['vision_height']['position'] = (2.0 + offset, 0.0, 1.0)
-                c._last_out = time.monotonic() - 0.05
-                c._tick()
+                c._navigation_tick(state, start + elapsed)
                 self.assertEqual(c._request.turn_paused, paused)
                 self.assertEqual(c._hold['yaw'] == 0.0, paused)
                 self.assertIs(c._hold, ref)
-            state['vision_height']['position'] = (2.121, 0.0, 1.0)
-            c._tick()
+                self.assertIsNone(c._horizontal_compensation.status()['drift_trip_m'])
+            self.assertAlmostEqual(c.navigation_status()['turn_paused_s'], 23.46 + 0.20)
+            self.assertEqual(c._request.finish_by, finish_by)
+            self.assertAlmostEqual(c.navigation_status()['turn_peak_m'], 0.149)
+            state['vision_height']['position'] = (2.15, 0.0, 1.0)
+            c._navigation_tick(state, start + 24.0)
             self.assertIn('horizontal drift limit', c.navigation_status()['error'])
+
+    def test_paused_turn_still_checks_obstacles_and_sdk_deadline(self):
+        for trigger in ('deadline', 'obstacle'):
+            with self.subTest(trigger=trigger):
+                self.pose(0.0, 0.0)
+                self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
+                self.ctrl._request.turn_paused = True
+                if trigger == 'deadline':
+                    self.ctrl._request.finish_by = time.monotonic()
+                else:
+                    self.spy.point_cloud('/ego_planner_node/grid_map/cloud', [(0.54, 0, 1)])
+                self.ctrl._tick()
+                result = self.ctrl.navigation_status()
+                self.assertEqual(result['state'], 'failed')
+                self.assertIn('blocked' if trigger == 'obstacle' else 'deadline', result['error'])
 
     def test_demo_turn_warns_for_biased_speed_only_with_fresh_bounded_poses(self):
         c = self.ctrl
@@ -850,7 +910,7 @@ class EgoTest(unittest.TestCase):
         self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)
         self.ctrl._tick()
         self.assertEqual(self.robot.state()['navigation']['state'], 'executing')
-        self.pose(0.14, 0)
+        self.pose(0.15, 0)
         self.ctrl._tick()
         result = self.robot.state()['navigation']
         self.assertEqual(result['state'], 'failed')
@@ -864,9 +924,9 @@ class EgoTest(unittest.TestCase):
         self.assertEqual(self.ctrl._request.xyz, (0, 0, 1))
         self.assertEqual(self.ctrl._hold['x'], 0)
         self.ctrl._finish('arrived')
-        self.pose(0.13, 0)
+        self.pose(0.151, 0)
         with self.assertRaisesRegex(SafetyError, 'horizontal drift limit'):
-            self.robot.set_goal(0.13, 0, 1, yaw=-math.pi / 2, turn_only=True)
+            self.robot.set_goal(0.151, 0, 1, yaw=-math.pi / 2, turn_only=True)
 
     def test_explicit_hover_starts_a_new_turn_anchor(self):
         self.robot.set_goal(0, 0, 1, yaw=math.pi / 2, turn_only=True)

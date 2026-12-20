@@ -15,7 +15,7 @@ import numpy as np
 
 from .cloud_vision import CloudVisionDetector, bearing_ray, triangulate
 from .edge import EdgeAgent, PlanChanged
-from .exploration import CandidateView, ExplorationMap
+from .exploration import CandidateView, CorridorRecovery, ExplorationMap
 from .free_space import FreeSpace
 from .instructions import (
     EXPLORATION_SKILLS,
@@ -33,6 +33,7 @@ from .open_vocabulary import OpenVocabularyDetector
 from .photo_range import PhotoRange, estimate_photo_range, horizontal_angle, photo_approach_distance
 from .robot import (
     Observation,
+    PlanBoundsRejected,
     RobotProfile,
     RobotSkills,
     RobotUnavailable,
@@ -42,12 +43,17 @@ from .robot import (
     SurveyPlanRejected,
     UnconfirmedCorridor,
 )
+from .visibility import CameraCoverage
 
 # Match the precise EGO waypoint radius when carrying a target into the next leg.
 PRECISE_ARRIVAL_M = 0.06
 
 
-def _inscription_match(required: str, parts: dict) -> bool | None:
+class _ReturnDue(Exception):
+    """End verification while there is still time for the planned return."""
+
+
+def _inscription_match(required: str, parts: dict, box=None) -> bool | None:
     """Compare a blind transcription from this box only, preserving unreadable hints."""
     text = parts.get('text')
     if not isinstance(text, dict) or text.get('visible') is not True:
@@ -57,7 +63,12 @@ def _inscription_match(required: str, parts: dict) -> bool | None:
     wanted = ocr_text(required)
     if not wanted or read in ('', 'unknown', 'unreadable', '未知', '看不清'):
         return None
-    return wanted in read
+    if wanted in read:
+        return True
+    # A clipped label or a fragment of the requested text is still unresolved.
+    if read in wanted or (box and min(box[0], box[1], 1000 - box[2], 1000 - box[3]) < 25):
+        return None
+    return False
 
 
 def approach_bearing(
@@ -74,7 +85,7 @@ class _CandidateHistory:
     """Evidence against one description, shared by its survey and subsequent search."""
 
     rejected: list[tuple] = field(default_factory=list)
-    closeup_votes: list[tuple] = field(default_factory=list)
+    closeup_votes: list[tuple[tuple, str | None]] = field(default_factory=list)
     recall_pending: bool = False
 
 
@@ -168,6 +179,7 @@ class InstructionAgent(EdgeAgent):
         self.results: list[dict] = []
         self.captures: list[dict] = []
         self.actions = 0
+        self.scan_actions = 0
         self._continuous_actions = 0
         self._survey_battery = _SurveyBattery()
         self._step_waypoints: dict[int, Waypoint] = {}
@@ -181,7 +193,7 @@ class InstructionAgent(EdgeAgent):
         self._search_height: float | None = None
         self._initial_search_scan_done = False
         self._return_route: list[tuple[float, float, float]] = []
-        self._return_height_retry_used = False
+        self._return_plan_retry_used = False
         self._view_frames: dict[tuple, dict] = {}
         self._photo_references: dict[int, dict] = {}
         self._range_references: dict[int, list[dict]] = {}
@@ -199,14 +211,17 @@ class InstructionAgent(EdgeAgent):
         self._detector_misses: Counter[tuple[str, str | None, bool]] = Counter()
         self._visual_checks: OrderedDict[tuple, Detection] = OrderedDict()
         self.view_traces: list[dict] | None = [] if trace_views else None
-        # Mapping prerequisite (WRP indoor agent): before any visual search, map the reachable area once while the
-        # cloud surveys the keyframes, so the search starts from an overview instead of the first nearby look-alike.
+        # The overview and the target check share camera coverage, never flight clearance.
         self.overview = overview
         self._survey_tasks: set[asyncio.Task] = set()
+        self._survey_latencies: deque[float] = deque(maxlen=8)
         self._survey_slots = asyncio.Semaphore(3)
         self._keyframes: list[dict] = []
         self._map_deadline: float | None = None
         self._mapped_exploration: ExplorationMap | None = None
+        self._search_capture = False
+        self._search_mode: str | None = None
+        self._object_views: list[tuple[tuple, float]] = []
         # A distractor for one target can be a match for another in the very same keyframe.
         self._candidates: dict[tuple[str, str], _CandidateHistory] = defaultdict(_CandidateHistory)
         self._object_pass_done = False
@@ -223,6 +238,8 @@ class InstructionAgent(EdgeAgent):
             'results': self.results,
             'captures': self.captures,
             'exploration_actions': self.actions + self._continuous_actions,
+            'initial_scan_actions': self.scan_actions,
+            'search_mode': self._search_mode,
             'saved_map': self.skills.maps.summary() if self.skills.maps else None,
             **({'map_area': self.map_area_call} if self.map_area_call else {}),
         }
@@ -305,6 +322,15 @@ class InstructionAgent(EdgeAgent):
                 self.skills.require('flight')
             if step.skill == 'move' and math.hypot(*step.offset) > mission.max_leg_m:
                 raise SkillError('the requested move exceeds the configured maximum leg')
+        # A map requested alongside takeoff must align on the ground. A newly
+        # captured map later in a compound mission is loaded where requested.
+        if (
+            len(steps) >= 3
+            and steps[0].skill == 'takeoff'
+            and steps[1].skill == 'load_map'
+            and any(s.skill in VISUAL_TARGET_SKILLS for s in steps[2:])
+        ):
+            steps = (steps[1], steps[0], *steps[2:])
         if self.overview:  # a find directly followed by a photo of the same object
             steps = tuple(
                 step
@@ -317,27 +343,25 @@ class InstructionAgent(EdgeAgent):
                     and steps[i + 1].required_text == step.required_text
                 )
             )
-        if (
-            self.overview
-            and self.open_detector is not None
-            and any(step.skill in VISUAL_TARGET_SKILLS for step in steps)
-        ):
-            first = next(i for i, step in enumerate(steps) if step.skill in EXPLORATION_SKILLS)
+        first = next((i for i, step in enumerate(steps) if step.skill in VISUAL_TARGET_SKILLS), None)
+        if first is not None and any(s.skill == 'return_home' for s in steps[first + 1 :]):
+            # Only visual searches change the reserve. Continuous surveys keep their own deadlines.
+            reserve = max(
+                mission.return_time_reserve_s,
+                min(30.0, mission.timeout_s / 4) if mission.occlusion_aware else 0,
+                (self.overview or {}).get('return_time_reserve_s', 0) if self.open_detector else 0,
+            )
+            if reserve >= mission.timeout_s:
+                raise SkillError('search return time reserve must be shorter than the mission timeout')
+            mission = replace(mission, return_time_reserve_s=reserve)
+        if first is not None and self.overview and self.open_detector is not None:
             if len(steps) >= 8:
                 raise SkillError('the instruction leaves no room for the mapping prerequisite')
-            # Public map_area commands have already expanded into a named, saved survey.
-            # This internal step only gathers keyframes for the following visual search.
-            overview_step = Step('map_area', text='Map the reachable area and look at everything once.')
+            # The internal overview is distinct from the standalone, named survey.
+            overview_step = Step('map_area', text='Search from views that reveal new areas.')
             steps = steps[:first] + (overview_step,) + steps[first:]
             self.skills.require('map3d')
         heights = {step.height_m for step in steps if step.skill == 'takeoff' and step.height_m is not None}
-        if (
-            mission.initial_search_scan
-            and 'flight' in self.skills.profile.capabilities
-            and any(step.skill in VISUAL_TARGET_SKILLS for step in steps)
-            and mission.max_actions < 2 * self._initial_scan_sectors()
-        ):
-            raise SkillError('exploration.max_actions is too small for the initial 360-degree search scan')
         if len(heights) > 1:
             raise SkillError('the instruction requests conflicting takeoff heights')
         if heights:
@@ -490,10 +514,14 @@ class InstructionAgent(EdgeAgent):
         return False
 
     def _sighting_fresh(self, step: Step, item: dict, fov: float) -> bool:
-        if step.required_text and item.get('source') == 'cloud_survey':
-            # Old category-only sightings cannot establish the identity of a written sign.
-            if item.get('confirmed') and not item.get('inscription_verified'):
+        if item.get('confirmed'):
+            # Direct evidence selects the view to recheck. A nearby rejected ray
+            # can filter a hint, but cannot overrule a verified identity.
+            if item.get('target') != (step.required_text or step.text):
                 return False
+            if step.required_text and item.get('source') == 'cloud_survey':
+                return item.get('inscription_verified') is True
+            return True
         key = (step.text, step.required_text)
         if not self._candidates[key].rejected:
             return True
@@ -509,6 +537,9 @@ class InstructionAgent(EdgeAgent):
     def _reject_contradictions(self, key, plan, observation: Observation, objects: list[dict]) -> None:
         """Look-alikes seen with a visibly wrong attribute (e.g. a blue handle) in any view are excluded by position, so a
         later view in which that part is hidden cannot promote them."""
+        if key[1] or self._cloud_lock(key):
+            # A wide OCR miss can exclude this box, never the surrounding location.
+            return
         if getattr(self.open_detector, 'compact', False):
             return  # compact answers misread parts too often to exclude on
         for item in objects:
@@ -522,21 +553,68 @@ class InstructionAgent(EdgeAgent):
                 )
                 self._reject(key, plan, xy, 'visible contradicting attribute')
 
-    def _reject(self, key: tuple[str, str], plan: Assignment | None, xy, why: str) -> None:
+    def _reject(self, key: tuple[str, str], plan: Assignment | None, xy, why: str, *, image=None) -> None:
         if xy is None or self._is_rejected(key, xy=xy):
             return
         history = self._candidates[key]
         detail = dict(target=key[0], required_text=key[1], xy=_rounded(xy), reason=why)
         if 'close-up' in why:
             # a close-up can misread one frame (shadow, trim); two independent votes at one place are required
-            votes = any(self._same_object(v, xy) for v in history.closeup_votes)
-            history.closeup_votes.append(tuple(xy))
+            if image is not None and any(prev == image for _, prev in history.closeup_votes):
+                return
+            votes = any(self._same_object(v, xy) for v, _ in history.closeup_votes)
+            history.closeup_votes.append((tuple(xy), image))
             if not votes:
                 self.record('candidate_doubted', plan.revision if plan else None, **detail)
                 return
         history.rejected.append(tuple(xy))
-        history.recall_pending = True
+        history.recall_pending = self._cloud_lock(key) is None
         self.record('candidate_rejected', plan.revision if plan else None, **detail)
+
+    def _cloud_lock(self, key):
+        index = self._exploration_step
+        if not isinstance(self.open_detector, CloudVisionDetector) or index not in self._approach_targets:
+            return None
+        step = self.steps[index]
+        return self._approach_targets[index] if key == (step.text, step.required_text) else None
+
+    def _lock_error(self, locked, observation, box):
+        """Associate detections with the locked object, accounting for camera translation."""
+        expected = self._object_xy(
+            locked['observer_pose_m'],
+            locked['heading_rad'],
+            locked['box_1000'],
+            locked.get('subject_depth_m'),
+            locked.get('gimbal_pitch_rad'),
+        )
+        bearing = math.radians(locked['bearing_deg'])
+        if expected:
+            dx, dy = expected[0] - observation.pose[0], expected[1] - observation.pose[1]
+            distance = math.hypot(dx, dy)
+            measured = observation.subject_depth_m(box)
+            if measured is not None and abs(measured - distance) > max(0.6, distance * 0.35):
+                return math.inf
+            bearing = math.atan2(dy, dx)
+        fov = self.skills.profile.camera_horizontal_fov_deg
+        actual = observation.heading + horizontal_angle(box, fov)
+        error = abs(math.degrees(math.remainder(actual - bearing, math.tau)))
+        tolerance = min(24, 10 + (box[2] - box[0]) * fov / 2000)
+        return error if error <= tolerance else math.inf
+
+    async def _check_crop(self, key, jpeg, box):
+        target, required = key
+        options = (
+            {'read_text': True} if required and isinstance(self.open_detector, CloudVisionDetector) else {}
+        )
+        try:
+            check = await self.open_detector.verify_closeup(target, jpeg, box, **options)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.record('closeup_unavailable', target=target, error=str(exc)[:160])
+            return {'match': None, 'is_item': False}
+        if options and check['match'] is not False:
+            inscription = _inscription_match(required, check['parts'], box)
+            return {**check, 'match': inscription if check['match'] is True else None}
+        return check
 
     async def _final_check(self, plan: Assignment, step: Step) -> bool:
         """Before a photo or a finding is accepted: the cloud re-checks the close-up crop part by part (the edge yes/no
@@ -547,8 +625,8 @@ class InstructionAgent(EdgeAgent):
         if not current.get('box_1000'):
             return True
         check = await self._current(
-            self.open_detector.verify_closeup(
-                step.text, self.memory.load_image(current['image']), current['box_1000']
+            self._check_crop(
+                (step.text, step.required_text), self.memory.load_image(current['image']), current['box_1000']
             ),
             plan,
         )
@@ -568,6 +646,7 @@ class InstructionAgent(EdgeAgent):
                     current.get('gimbal_pitch_rad'),
                 ),
                 'final close-up',
+                image=current['image'],
             )
         return bool(check['match'])
 
@@ -707,6 +786,7 @@ class InstructionAgent(EdgeAgent):
         if index not in self._approach_targets:
             self.record('approach_target_locked', plan.revision, target=step.text, image=sighting['image'])
         self._approach_targets[index] = sighting
+        self._candidates[step.text, step.required_text].recall_pending = False
         self._approach_failures[index, 'lost'] = 0
 
     def _locked_target_unavailable(
@@ -768,6 +848,7 @@ class InstructionAgent(EdgeAgent):
             'subject_depth_m': observed.get('subject_depth_m'),
             'gimbal_pitch_rad': observed.get('gimbal_pitch_rad'),
             'observed_at_s': observed['observed_at_s'],
+            'camera_stamp_s': observed.get('camera_stamp_s'),
             **extra,
         }
         if self.skills.frame.epoch is not None:
@@ -860,7 +941,19 @@ class InstructionAgent(EdgeAgent):
         viewpoint = frame.to_local(point3(sighting['observer_pose_m'], 'semantic viewpoint'))
         yaw = frame.local_yaw_deg(math.radians(sighting['bearing_deg']))
         ego = state.get('backend') == 'ego_planner'
+        if self._search_reserve_reached(plan, state):
+            return False
         self.record('target_recalled', plan.revision, **sighting)
+        if (
+            self.overview
+            and sighting.get('confirmed')
+            and math.dist(current, viewpoint) <= 0.15
+            and abs(math.remainder(yaw - frame.local_yaw_deg(state['heading']), 360)) <= 8
+        ):
+            # Keep a good view. The normal inspection loop still takes a fresh frame.
+            self.last_state = state
+            self.record('target_view_retained', plan.revision, image=sighting['image'])
+            return True
         try:
             if not ego and math.dist(current, viewpoint) > self.mission.max_leg_m:
                 candidates = [(math.dist(point, viewpoint), i) for i, point in enumerate(self._return_route)]
@@ -1028,16 +1121,48 @@ class InstructionAgent(EdgeAgent):
             )
         return partial(self._detect_target, index_only=index_only)
 
+    async def _verify_before_return(self, plan: Assignment, verify):
+        """Bound stationary vision work only. Never cancel a flight command on a vision timeout."""
+        if not (
+            isinstance(self.open_detector, CloudVisionDetector)
+            and self.skills.flight_owned
+            and self.mission.return_time_reserve_s
+            and any(s.skill == 'return_home' for s in self.steps[len(self.results) + 1 :])
+        ):
+            return await verify()
+        reserve = self._search_return_seconds(self.last_state)
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(verify(), max(0, self.deadline - loop.time() - reserve))
+        except asyncio.TimeoutError:
+            self._assert_current(plan)
+            remaining = self.deadline - loop.time()
+            if remaining > reserve:
+                raise
+            self._return_reason = 'return_time_reserve_reached'
+            self.record(
+                self._return_reason,
+                plan.revision,
+                remaining_s=round(remaining, 2),
+                required_s=round(reserve, 2),
+                during='visual_verification',
+            )
+            raise _ReturnDue from None
+
     async def _inspect_visual_target(
         self, plan: Assignment, view_id: str, step: Step, detector, *, prechecked=None
     ) -> bool:
-        return await self._inspect(
+        return await self._verify_before_return(
             plan,
-            view_id,
-            step.text,
-            detector=detector,
-            prechecked=prechecked,
-            confirm_frames=1 if step.skill == 'photograph_object' else 2,
+            partial(
+                self._inspect,
+                plan,
+                view_id,
+                step.text,
+                detector=detector,
+                prechecked=prechecked,
+                confirm_frames=1 if step.skill == 'photograph_object' else 2,
+            ),
         )
 
     async def _verify_observation(
@@ -1048,7 +1173,19 @@ class InstructionAgent(EdgeAgent):
         key = subject, observation.epoch, hashlib.sha256(observation.jpeg).digest()
         if getattr(self.open_detector, 'authoritative', False):
             # Re-evaluate a cached match once a later view rules out its location.
-            key += (len(self._candidates[subject[0], subject[1] or ''].rejected),)
+            identity = (subject[0], subject[1] or '')
+            locked = self._cloud_lock(identity)
+            if locked and (
+                observation.epoch != self.skills.frame.epoch
+                or observation.time_s <= locked['observed_at_s']
+                or (
+                    locked.get('camera_stamp_s') is not None
+                    and observation.camera_stamp is not None
+                    and observation.camera_stamp <= locked['camera_stamp_s']
+                )
+            ):
+                return Detection(False, detail='waiting for a fresh locked-target frame', uncertain=True)
+            key += (len(self._candidates[identity].rejected), locked['image'] if locked else None)
         if key in self._visual_checks:
             self._visual_checks.move_to_end(key)
             return self._visual_checks[key]
@@ -1064,12 +1201,53 @@ class InstructionAgent(EdgeAgent):
     ) -> Detection:
         target = subject[0]
         key = (target, subject[1] or '')
+        locked = self._cloud_lock(key)
         unresolved = Detection(False, detail='no verified open-vocabulary candidate', uncertain=True)
         try:
-            if key[1] and isinstance(self.open_detector, CloudVisionDetector):
+            if isinstance(self.open_detector, CloudVisionDetector):
                 objects = await self._survey_objects(target, key[1], observation.jpeg)
-                self._reject_contradictions(key, None, observation, objects)
-                # An unreadable wide view can still be verified by the local crop OCR.
+                if locked:
+                    aligned = [
+                        (self._lock_error(locked, observation, obj['box_1000']), obj) for obj in objects
+                    ]
+                    aligned = [(error, obj) for error, obj in aligned if math.isfinite(error)]
+                    if not aligned:
+                        self.record('locked_target_not_visible', target=target, candidates=len(objects))
+                        return Detection(False, detail='no candidate aligned with locked target')
+                    error, obj = min(aligned, key=lambda pair: pair[0])
+                    box = obj['box_1000']
+                    # A whole-frame miss or an unreadable part is a reason to zoom,
+                    # never a reason to switch to another object in the same frame.
+                    if obj['match'] is not True:
+                        check = await self._check_crop(key, observation.jpeg, box)
+                        self.record(
+                            'locked_target_crop',
+                            target=target,
+                            box=box,
+                            error_deg=round(error, 2),
+                            wide_match=obj['match'],
+                            **check,
+                        )
+                        if check['match'] is not True:
+                            if check['match'] is False and max(box[2] - box[0], box[3] - box[1]) < 700:
+                                xy = self._object_xy(
+                                    observation.pose,
+                                    observation.heading,
+                                    box,
+                                    observation.subject_depth_m(box),
+                                    observation.metadata.get('gimbal_pitch_rad'),
+                                )
+                                self._reject(
+                                    key,
+                                    None,
+                                    xy,
+                                    'locked close-up',
+                                    image=hashlib.sha256(observation.jpeg).hexdigest(),
+                                )
+                            return unresolved
+                    objects = [{**obj, 'match': True}]
+                else:
+                    self._reject_contradictions(key, None, observation, objects)
                 candidates = self.open_detector.candidates(target, objects)
             else:
                 candidates = await self.open_detector.detect(target, observation)
@@ -1081,7 +1259,7 @@ class InstructionAgent(EdgeAgent):
                     )
         except (OSError, RuntimeError, ValueError) as exc:
             self.record('open_detection_unavailable', target=target, error=str(exc)[:160])
-            return unresolved if index_only else await verify()
+            return unresolved if index_only or locked else await verify()
         self.record(
             'open_detection_result',
             target=target,
@@ -1104,6 +1282,10 @@ class InstructionAgent(EdgeAgent):
                 reframe=True,
             )
         authoritative = getattr(self.open_detector, 'authoritative', False)
+        if authoritative and not candidates:
+            # A successful empty survey is negative evidence for this frame.
+            # Unreadable attributes and request failures still remain distinct.
+            return Detection(False, detail='no matching candidate in cloud survey')
         for candidate in candidates[: 1 if index_only else 2]:
             self.record(
                 'open_detection_candidate',
@@ -1131,7 +1313,14 @@ class InstructionAgent(EdgeAgent):
                     candidate.box, self.skills.profile.camera_horizontal_fov_deg
                 )
                 ray = observation.pose[:2], (math.cos(angle), math.sin(angle))
-            if located is not None and self._is_rejected(key, xy=located, ray=ray):
+            verified_text = (
+                key[1] and isinstance(self.open_detector, CloudVisionDetector) and candidate.score >= 0.5
+            )
+            if (
+                not (locked or verified_text)
+                and located is not None
+                and self._is_rejected(key, xy=located, ray=ray)
+            ):
                 self.record(
                     'rejected_candidate_skipped', target=target, box=candidate.box, xy=_rounded(located)
                 )
@@ -1165,14 +1354,14 @@ class InstructionAgent(EdgeAgent):
                 and min(box_[2] - box_[0], box_[3] - box_[1]) >= 40
             ):  # tiny and far: approach first, verify nearer
                 # the edge yes/no check accepts look-alikes; the cloud re-checks the zoomed crop part by part
-                check = await self.open_detector.verify_closeup(
-                    target, observation.jpeg, result.box or candidate.box
-                )
+                check = await self._check_crop(key, observation.jpeg, box_)
                 self.record('closeup_checked', target=target, box=result.box or candidate.box, **check)
                 if not check['match']:
                     # too close to judge (the subject fills the frame: shadow and table read as its colours)
                     if check['match'] is False and max(box_[2] - box_[0], box_[3] - box_[1]) < 700:
-                        self._reject(key, None, located, 'close-up')
+                        self._reject(
+                            key, None, located, 'close-up', image=hashlib.sha256(observation.jpeg).hexdigest()
+                        )
                     result = Detection(
                         False,
                         result.box,
@@ -1181,6 +1370,11 @@ class InstructionAgent(EdgeAgent):
                         reframe=check['is_item'] and check['match'] is None,
                     )
             if result.confirmed:
+                if located is not None:
+                    history = self._candidates[key]
+                    history.closeup_votes = [
+                        (p, image) for p, image in history.closeup_votes if not self._same_object(p, located)
+                    ]
                 self._detector_misses.pop(subject, None)
                 return result
             if reframe is None and result.reframe:
@@ -1927,6 +2121,129 @@ class InstructionAgent(EdgeAgent):
         # Overlapping camera views, with turns no larger than 45 degrees.
         return max(8, math.ceil(360 / (0.8 * self.skills.profile.camera_horizontal_fov_deg)))
 
+    @property
+    def _has_reference(self) -> bool:
+        return self.skills.maps is not None and self.skills.maps.reference is not None
+
+    async def _start_search(self, plan: Assignment) -> None:
+        """Choose the map only after the scan, before the first search translation."""
+        mode = 'saved_map' if self._has_reference else 'live_mapping'
+        if self._search_mode == mode:
+            return
+        self._search_mode = mode
+        self.record(
+            'search_mode_selected',
+            plan.revision,
+            mode=self._search_mode,
+            map=self.skills.maps.summary() if self._has_reference else None,
+            remaining_actions=self.mission.max_actions - self.actions,
+        )
+        # Explicit mapping steps own their capture and destination. The frontier map
+        # also works on robots with map3d but no registered scan stream.
+        if (
+            self._has_reference
+            or self.skills.maps is None
+            or any(item.skill in SAVED_MAP_SKILLS for item in self.steps)
+            or not callable(getattr(self.skills.robot, 'survey_scan', None))
+        ):
+            return
+        try:
+            await self._current(self.skills.map_skill('start_mapping'), plan)
+        except SkillError as exc:
+            self.record('search_map_unavailable', plan.revision, error=str(exc)[:240])
+        else:
+            self._search_capture = True
+            self.record('search_mapping_started', plan.revision)
+
+    async def _wait_for_survey(self, plan: Assignment, seconds: float) -> None:
+        if self._survey_tasks:
+            available = (
+                self.deadline
+                - asyncio.get_running_loop().time()
+                - self._search_return_seconds(self.last_state)
+            )
+            if available > 0:
+                await self._current(
+                    asyncio.wait(set(self._survey_tasks), timeout=min(seconds, available)), plan
+                )
+
+    async def _takeoff_if_needed(self, plan: Assignment) -> None:
+        if (
+            not self.skills.flight_owned
+            and 'flight' in self.skills.profile.capabilities
+            and self.mission.initial_search_scan
+            and not self._initial_search_scan_done
+            and any(s.skill in VISUAL_TARGET_SKILLS for s in self.steps)
+        ):
+            state = await self._current(self.skills.get_state(), plan)
+            battery = self.skills.motion_battery(state)
+            threshold = self.skills.profile.return_battery_threshold
+            if battery <= threshold + 1e-7:
+                raise SkillError(f'搜索起飞前电量已达返航阈值 {threshold:.0%}')
+            estimate = (self.overview or {}).get('scan_battery_estimate', 0)
+            if battery - threshold <= estimate:
+                self.record(
+                    'initial_scan_battery_warning',
+                    plan.revision,
+                    battery_fraction=battery,
+                    return_battery_threshold=threshold,
+                    scan_battery_estimate=estimate,
+                )
+        await super()._takeoff_if_needed(plan)
+
+    def _search_return_seconds(self, state: dict, next_view: CandidateView | None = None) -> float:
+        reserve = self.mission.return_time_reserve_s
+        if (
+            not self.mission.occlusion_aware
+            or not reserve
+            or not self.skills.flight_owned
+            or not self.skills.frame
+            or 'position' not in state
+        ):
+            return reserve
+        here = self.skills.frame.to_local(self.skills.navigation_position(state))
+        distance = math.hypot(*here[:2])
+        if state.get('backend') != 'ego_planner':
+            backtrack = sum(math.dist(a, b) for a, b in zip(self._return_route, self._return_route[1:]))
+            distance = max(distance, backtrack) + (next_view.distance_m if next_view else 0.0)
+        if next_view:
+            # Budget for the proposed leg and observation before committing to it.
+            reserve += 8.0 + next_view.distance_m / 0.30
+            distance = max(distance, math.hypot(*next_view.waypoint.offset[:2]))
+        return reserve + distance / 0.35
+
+    def _search_reserve_reached(
+        self, plan: Assignment, state: dict, next_view: CandidateView | None = None
+    ) -> bool:
+        if self._return_reason:
+            return True
+        if not self.skills.flight_owned:
+            return False
+        battery = self.skills.motion_battery(state)
+        threshold = self.skills.profile.return_battery_threshold
+        remaining = self.deadline - asyncio.get_running_loop().time()
+        if battery <= threshold + 1e-7:
+            self._return_reason = 'return_battery_reserve_reached'
+            self.record(
+                self._return_reason,
+                plan.revision,
+                battery_fraction=battery,
+                return_battery_threshold=threshold,
+            )
+        elif any(s.skill == 'return_home' for s in self.steps[len(self.results) + 1 :]):
+            reserve = self._search_return_seconds(state, next_view)
+            if remaining > reserve:
+                return False
+            self._return_reason = 'return_time_reserve_reached'
+            self.record(
+                self._return_reason,
+                plan.revision,
+                remaining_s=round(remaining, 2),
+                required_s=round(reserve, 2),
+                next_view=next_view.waypoint.id if next_view else None,
+            )
+        return self._return_reason is not None
+
     async def _initial_search_scan(
         self, plan: Assignment, step: Step, detector, *, overview_index: int | None = None
     ) -> None:
@@ -1937,8 +2254,6 @@ class InstructionAgent(EdgeAgent):
         ):
             return
         sectors = self._initial_scan_sectors()
-        if self.actions + 2 * sectors > self._exploration_limit:
-            raise SkillError('insufficient exploration budget for a complete initial search scan')
         frame = self.skills.frame
         state = await self._current(self.skills.get_state(), plan)
         initial_heading = frame.local_yaw_deg(state['heading'])
@@ -1950,26 +2265,31 @@ class InstructionAgent(EdgeAgent):
             step_deg=360 / sectors,
             rotation_deg=360,
         )
+        observed = []
+        turns = 0
         for sector in range(sectors):
             state = await self._current(self.skills.get_state(), plan)
-            if self.skills.motion_battery(state) <= self.skills.profile.return_battery_threshold:
-                raise SkillError('battery reserve reached during initial search scan')
-            if self.deadline - asyncio.get_running_loop().time() <= self.mission.return_time_reserve_s:
-                raise SkillError('return time reserve reached during initial search scan')
+            if self._search_reserve_reached(plan, state):
+                return
+            if step.required_text and overview_index is not None and self._overview_settled(overview_index):
+                break
             position = frame.to_local(self.skills.navigation_position(state))
             heading = frame.local_yaw_deg(state['heading'])
-            look = self.exploration.cell(position), round(heading / 90) % 4
+            look = self.exploration.cell(position), self.exploration.direction(heading)
             view_id = f'initial_scan_{sector}'
             self.active = view_id
-            self.actions += 1
+            self.scan_actions += 1
+            matched = False
             try:
                 if overview_index is not None:
                     # Survey these same headings for all upcoming targets before translating.
                     await self._keyframe(plan, view_id, overview_index)
                 elif await self._inspect_visual_target(plan, view_id, step, detector):
+                    matched = True
                     for evidence in self.evidence:
                         if evidence.get('box_1000'):
                             self._remember_sighting(step, evidence)
+                observed.append((position, heading))
             except RobotUnavailable:
                 raise
             except SkillError as exc:
@@ -1980,7 +2300,6 @@ class InstructionAgent(EdgeAgent):
                     error=str(exc)[:240],
                 )
             self._remember_view(look, view_id, step.text)
-            self.exploration.mark_observed(position, heading)
             self.record(
                 'initial_search_scan_view',
                 plan.revision,
@@ -1990,18 +2309,62 @@ class InstructionAgent(EdgeAgent):
                 heading_deg=heading,
                 offset_m=position,
             )
+            # Detection can take seconds. Recheck before dispatching the next turn.
+            if self._search_reserve_reached(plan, await self._current(self.skills.get_state(), plan)):
+                return
+            if step.required_text and (
+                matched or (overview_index is not None and self._overview_settled(overview_index))
+            ):
+                break
             yaw = math.remainder(initial_heading + (sector + 1) * 360 / sectors, 360)
-            self.actions += 1
+            self.scan_actions += 1
             # Use the existing checked in-place-turn path; no translation fallback.
             await self._navigate_waypoint(
                 plan, Waypoint(f'initial_scan_turn_{sector + 1}', position, yaw), turn_only=True
             )
+            turns += 1
         self._initial_search_scan_done = True
-        self.record('initial_search_scan_completed', plan.revision, sectors=sectors, rotation_deg=360)
+        local = await self._current(self.skills.read_exploration_map(), plan)
+        for position, heading in observed:
+            self.exploration.mark_observed(position, heading, frame, local)
+        self.record(
+            'initial_search_scan_completed',
+            plan.revision,
+            sectors=len(observed),
+            rotation_deg=turns * 360 / sectors,
+            scan_actions=self.scan_actions,
+            pending_occluded_cells=len(self.exploration.camera.pending) if self.exploration.camera else 0,
+            remaining_actions=self.mission.max_actions - self.actions,
+        )
+
+    async def _wait_for_search_scan(self, plan: Assignment, mapping: bool) -> bool:
+        """Stay in the normal mission loop so a hold, cancellation or reserve always wins."""
+        retry = self.exploration.recovery
+        now = asyncio.get_running_loop().time()
+        available = self.deadline - now - self._search_return_seconds(self.last_state)
+        if mapping:
+            available = min(available, self._map_deadline - now)
+        delay = min(0.35, retry.remaining(), available)
+        if delay <= 0:
+            return False
+        if not retry.waiting:
+            self.record(
+                'search_corridor_wait',
+                plan.revision,
+                failures=retry.failures,
+                remaining_actions=self.mission.max_actions - self.actions,
+                free_stamp_s=retry.last_stamp,
+                wait_limit_s=round(retry.remaining(), 2),
+            )
+            retry.waiting = True
+        await self._current(asyncio.sleep(delay), plan)
+        return True
 
     async def _explore(self, plan: Assignment, step: Step, index: int) -> dict:
         initial_map = await self._current(self.skills.read_exploration_map(), plan)
-        if initial_map.get('status') != 'ready':
+        if initial_map.get('status') != 'ready' and not (
+            self.skills.flight_owned and self.exploration.recovery
+        ):
             raise SkillError('a fresh occupancy map is required before starting exploration')
         await self._takeoff_if_needed(plan)
         frame = self.skills.frame
@@ -2014,6 +2377,28 @@ class InstructionAgent(EdgeAgent):
         if mapping:
             target = self._upcoming_targets(index)[0]
             await self._initial_search_scan(plan, target, None, overview_index=index)
+            if self._return_reason:
+                return self._exploration_result(step, self._return_reason, captures_before)
+            if self._map_deadline is None:
+                # The last heading may still be in the cloud queue when the turn ends.
+                if not self._overview_settled(index):
+                    await self._wait_for_survey(plan, 8)
+                self.last_state = await self._current(self.skills.get_state(), plan)
+                if self._search_reserve_reached(plan, self.last_state):
+                    return self._exploration_result(step, self._return_reason, captures_before)
+                if self._overview_settled(index):
+                    return await self._finish_map_area(plan, index, captures_before, 'overview_settled')
+                await self._start_search(plan)
+                if self._has_reference:
+                    # Reuse the ring of images, then spend the entire remaining budget
+                    # on the saved-map route and target verification, not another survey.
+                    return await self._finish_map_area(plan, index, captures_before, 'saved_map_search')
+                now = asyncio.get_running_loop().time()
+                self._map_deadline = now + min(
+                    self.overview.get('share', 0.5)
+                    * max(0, self.deadline - now - self._search_return_seconds(self.last_state)),
+                    self.overview.get('frontier_max_s', 60),
+                )
         if detector:
             detector_name = 'owlv2_then_visual_verification' if self.open_detector else 'visual_model_only'
             if getattr(self.open_detector, 'authoritative', False):
@@ -2021,6 +2406,8 @@ class InstructionAgent(EdgeAgent):
             self.record('visual_detector_selected', plan.revision, target=step.text, detector=detector_name)
             await self._initial_search_scan(plan, step, detector)
             self.last_state = await self._current(self.skills.get_state(), plan)
+            if self._search_reserve_reached(plan, self.last_state):
+                return self._exploration_result(step, self._return_reason, captures_before)
         rear_view_pending = (
             detector is not None
             and not self.mission.initial_search_scan
@@ -2031,10 +2418,14 @@ class InstructionAgent(EdgeAgent):
         if detector and index not in self._recall_attempted:
             history.recall_pending = False
             recalled = await self._recall_visual_target(plan, step)
+            if recalled is None:
+                await self._start_search(plan)
             if recalled is None and self.overview and not self._object_pass_done:
                 recalled = await self._object_pass_then_recall(plan, step, index)
             if recalled is not None:
-                if step.approach and recalled.get('confirmed'):
+                if (step.approach or isinstance(self.open_detector, CloudVisionDetector)) and recalled.get(
+                    'confirmed'
+                ):
                     self._lock_approach_target(plan, step, index, recalled)
                 revisited = await self._revisit_visual_sighting(plan, recalled, index)
                 rear_view_pending = rear_view_pending and not revisited
@@ -2043,7 +2434,7 @@ class InstructionAgent(EdgeAgent):
                     position = frame.to_local(self.skills.navigation_position(state))
                     heading = frame.local_yaw_deg(state['heading'])
                     self.exploration.looked.discard(
-                        (self.exploration.cell(position), round(heading / 90) % 4)
+                        (self.exploration.cell(position), self.exploration.direction(heading))
                     )
             self._recall_attempted.add(index)
         prechecked = None
@@ -2053,53 +2444,34 @@ class InstructionAgent(EdgeAgent):
         # A recalled view is inspected even when the mapping prerequisite already looked from that cell.
         approach_view_id = f'recall_{index + 1}' if revisited else None
         while self.actions < self._exploration_limit:
-            if detector and history.recall_pending and self.overview:
+            if detector and history.recall_pending and self.overview and index not in self._approach_targets:
                 history.recall_pending = False
                 recalled = await self._recall_visual_target(plan, step)
                 if recalled is None and not self._object_pass_done:
                     recalled = await self._object_pass_then_recall(plan, step, index)
                 if recalled is not None and await self._revisit_visual_sighting(plan, recalled, index):
+                    if (
+                        step.approach or isinstance(self.open_detector, CloudVisionDetector)
+                    ) and recalled.get('confirmed'):
+                        self._lock_approach_target(plan, step, index, recalled)
                     approach_view_id = f'recall_{index + 1}_{len(history.rejected)}'
                     approach_source = None
-            if mapping and (
-                asyncio.get_running_loop().time() > self._map_deadline or self._overview_settled(index)
-            ):
+                    prechecked = None
+            if mapping and self._overview_settled(index):
                 return await self._finish_map_area(
                     plan,
                     index,
                     captures_before,
-                    'overview_settled' if self._overview_settled(index) else 'map_time_share_reached',
+                    'overview_settled',
                 )
-            self.last_state = await self._current(self.skills.get_state(), plan)
-            battery = self.last_state.get('battery_fraction')
-            threshold = self.skills.profile.return_battery_threshold
-            remaining = self.deadline - asyncio.get_running_loop().time()
-            if (
-                self.skills.flight_owned
-                and 0 < self.mission.return_time_reserve_s
-                and remaining <= self.mission.return_time_reserve_s
-                and any(item.skill == 'return_home' for item in self.steps[index + 1 :])
-            ):
-                self._return_reason = 'return_time_reserve_reached'
-                self.record(self._return_reason, plan.revision, remaining_s=round(remaining, 2))
-                return self._exploration_result(step, self._return_reason, captures_before)
-            if (
-                self.skills.flight_owned
-                and battery is not None
-                and (battery <= threshold or math.isclose(battery, threshold, abs_tol=1e-7))
-            ):
-                self._return_reason = 'return_battery_reserve_reached'
-                self.record(
-                    self._return_reason,
-                    plan.revision,
-                    battery_fraction=battery,
-                    return_battery_threshold=threshold,
-                )
+            state_read = self.skills.check_hold if self.exploration.recovery else self.skills.get_state
+            self.last_state = await self._current(state_read(), plan)
+            if self._search_reserve_reached(plan, self.last_state):
                 return self._exploration_result(step, self._return_reason, captures_before)
             local_position = frame.to_local(self.skills.navigation_position(self.last_state))
             local_heading = frame.local_yaw_deg(self.last_state['heading'])
             local_map = None
-            look = self.exploration.cell(local_position), round(local_heading / 90) % 4
+            look = self.exploration.cell(local_position), self.exploration.direction(local_heading)
             if approach_view_id or index in self._approach_targets or look not in self.exploration.looked:
                 id_ = approach_view_id or f'current_{look[0][0]}_{look[0][1]}_{look[1]}'
                 approach_view_id = None
@@ -2119,7 +2491,10 @@ class InstructionAgent(EdgeAgent):
                                     self.skills.navigation_position(self.last_state)
                                 )
                                 local_heading = frame.local_yaw_deg(self.last_state['heading'])
-                                look = self.exploration.cell(local_position), round(local_heading / 90) % 4
+                                look = (
+                                    self.exploration.cell(local_position),
+                                    self.exploration.direction(local_heading),
+                                )
                         self._remember_view(look, id_, step.text)
                         if matched:
                             rear_view_pending = False
@@ -2146,7 +2521,9 @@ class InstructionAgent(EdgeAgent):
                                 prechecked = None
                                 await self._current(asyncio.sleep(0.35), plan)
                                 continue
-                            if ready and not await self._final_check(plan, step):
+                            if ready and not await self._verify_before_return(
+                                plan, partial(self._final_check, plan, step)
+                            ):
                                 if step.approach:
                                     # A negative final vote must never request a closer flight leg.
                                     final_misses += 1
@@ -2187,7 +2564,8 @@ class InstructionAgent(EdgeAgent):
                                 self.record('target_found', plan.revision, **result)
                                 return result
                     elif mapping:
-                        await self._keyframe(plan, id_, index)
+                        tasks = await self._keyframe(plan, id_, index)
+                        await self._await_view_results(plan, index, id_, tasks)
                     else:
                         await self._describe(plan, step.text, id_)
                     self.exploration.mark_observed(local_position, local_heading)
@@ -2197,6 +2575,14 @@ class InstructionAgent(EdgeAgent):
                         return {'status': 'completed', 'views': self.captures[captures_before:]}
                     local_map = await self._current(self.skills.read_exploration_map(), plan)
                     self.exploration.mark_observed(local_position, local_heading, frame, local_map)
+                    if camera := self.exploration.camera:
+                        self.record(
+                            'camera_coverage',
+                            plan.revision,
+                            waypoint=id_,
+                            checked_cells=len(camera.checked),
+                            pending_occluded_cells=len(camera.pending),
+                        )
                 except RobotUnavailable:
                     raise
                 except SkillError as exc:
@@ -2207,6 +2593,11 @@ class InstructionAgent(EdgeAgent):
                     if self._current_attempts[id_] < 2:
                         continue
                     self.exploration.mark_observed(local_position, local_heading)
+            if mapping and self._overview_settled(index):
+                return await self._finish_map_area(plan, index, captures_before, 'overview_settled')
+            # Complete the camera observation for a leg that straddled the time limit.
+            if mapping and asyncio.get_running_loop().time() >= self._map_deadline:
+                return await self._finish_map_area(plan, index, captures_before, 'map_time_share_reached')
             if self.actions + 2 > self._exploration_limit:
                 # Reserve the observation after each navigation. Arriving with no camera budget wastes the leg.
                 break
@@ -2433,7 +2824,7 @@ class InstructionAgent(EdgeAgent):
             if rear_view_pending and bearing is None:
                 rear_view_pending = False
                 yaw = math.remainder(local_heading + 180, 360)
-                direction = round(yaw / 90) % 4
+                direction = self.exploration.direction(yaw)
                 if (look[0], direction) not in self.exploration.looked:
                     rear = CandidateView(
                         Waypoint(f'rear_view_{index + 1}', local_position, yaw), 0.0, None, look[0], direction
@@ -2446,35 +2837,87 @@ class InstructionAgent(EdgeAgent):
                 views = [rear]
                 trace = None
             else:
-                views = self.exploration.candidates(
-                    frame,
-                    {**self.last_state, 'position': list(self.skills.navigation_position(self.last_state))},
-                    local_map,
-                    self._search_height,
-                    trace=trace,
-                    subject_bearing_deg=bearing,
-                    retreat_from_subject=retreat,
-                    map_guidance=self.skills.map_guidance(
-                        self.last_state, self.exploration, self._search_height
-                    ),
-                )
-                if trace is not None:
-                    self.view_traces.append(trace)
-            if not views:
-                if mapping:
-                    return await self._finish_map_area(
-                        plan, index, captures_before, 'reachable_views_exhausted'
+                if (mapping or detector) and bearing is None:
+                    await self._start_search(plan)
+                if self.skills.maps is not None and self.skills.maps.capture is not None:
+                    self.exploration.capture_slice = self.skills.maps.capture_slice(
+                        self.last_state, local_map, frame.to_world((0, 0, self._search_height))[2]
                     )
-                return self._exploration_result(step, 'reachable_views_exhausted', captures_before)
+                retry = self.exploration.recovery
+                if retry and (not retry.remaining() or not retry.updated(local_map)):
+                    views = []
+                else:
+                    views = self.exploration.candidates(
+                        frame,
+                        {
+                            **self.last_state,
+                            'position': list(self.skills.navigation_position(self.last_state)),
+                        },
+                        local_map,
+                        self._search_height,
+                        trace=trace,
+                        subject_bearing_deg=bearing,
+                        retreat_from_subject=retreat,
+                        map_guidance=self.skills.map_guidance(
+                            self.last_state, self.exploration, self._search_height
+                        ),
+                    )
+                    if trace is not None:
+                        self.view_traces.append(trace)
+                    if not views and not retry and (mapping or detector) and self.exploration.departure_gap:
+                        self.exploration.recovery = CorridorRecovery(last_stamp=local_map.get('free_stamp_s'))
+            if not views:
+                retry = self.exploration.recovery
+                if retry:
+                    if await self._wait_for_search_scan(plan, mapping):
+                        continue
+                    reason = 'search_corridor_unconfirmed'
+                    if not mapping:
+                        self.record(
+                            reason,
+                            plan.revision,
+                            failures=retry.failures,
+                            fresh_scans=retry.scans,
+                            remaining_actions=self.mission.max_actions - self.actions,
+                        )
+                elif self._has_reference and bearing is None:
+                    reason = 'saved_map_no_reachable_view'
+                else:
+                    reason = 'reachable_views_exhausted'
+                if mapping:
+                    return await self._finish_map_area(plan, index, captures_before, reason)
+                return self._exploration_result(step, reason, captures_before)
             try:
                 view = await self._choose_view(plan, views, step.text, trace)
             except PlanChanged:
                 if trace is not None:
                     trace['superseded'] = True
                 raise
-            if view is not rear and await self._skip_cached_bearing(plan, view, step, detector):
+            if (
+                view is not rear
+                and not view.revealed_cells
+                and await self._skip_cached_bearing(plan, view, step, detector)
+            ):
                 continue
+            if self._search_reserve_reached(plan, await self._current(self.skills.get_state(), plan), view):
+                return self._exploration_result(step, self._return_reason, captures_before)
+            # A late answer may have arrived while ranking candidates or reading telemetry.
+            if mapping and self._overview_settled(index):
+                return await self._finish_map_area(plan, index, captures_before, 'overview_settled')
             self.active = view.waypoint.id
+            dispatches = self.skills.waypoints_dispatched
+            retry = self.exploration.recovery
+            if retry and view.orientation is None:
+                self.record(
+                    'search_corridor_replan',
+                    plan.revision,
+                    waypoint=self.active,
+                    offset_m=view.waypoint.offset,
+                    distance_m=round(view.distance_m, 2),
+                    fresh_scans=retry.scans,
+                    retry=view.cell in retry.blocked_until,
+                    shortened=view.waypoint.id.startswith('rescan_'),
+                )
             self.actions += 1
             prechecked = None
             if (
@@ -2487,6 +2930,8 @@ class InstructionAgent(EdgeAgent):
                 prechecked = await self._navigate_view(
                     plan, view, step, detector, subject_approach=view is approach
                 )
+                if view.transit:
+                    self.exploration.transit_since_view.add((look[0], view.cell))
                 if view is approach:
                     range_rechecked = False
                     approach_view_id = view.waypoint.id
@@ -2500,10 +2945,22 @@ class InstructionAgent(EdgeAgent):
                 raise
             except UnconfirmedCorridor as exc:
                 self._view_failures += 1
-                if view is not approach:
+                if (mapping or detector) and view is not approach and view.orientation is None:
+                    if self.skills.waypoints_dispatched == dispatches:
+                        self.actions -= 1  # Preview rejected the leg before it reached the aircraft.
+                    retry = self.exploration.recovery = retry or CorridorRecovery()
+                    stamp = (
+                        exc.free_stamp_s if exc.free_stamp_s is not None else local_map.get('free_stamp_s')
+                    )
+                    retry.reject(view, stamp)
+                elif view is not approach:
                     self.exploration.retry_after[view.cell] = time.monotonic() + 3.0
                 self.record(
-                    'view_corridor_unconfirmed', plan.revision, waypoint=self.active, error=str(exc)[:240]
+                    'view_corridor_unconfirmed',
+                    plan.revision,
+                    waypoint=self.active,
+                    error=str(exc)[:240],
+                    remaining_actions=self.mission.max_actions - self.actions,
                 )
                 if view is approach and locked:
                     self._approach_failures[index, 'path'] += 1
@@ -2534,10 +2991,12 @@ class InstructionAgent(EdgeAgent):
         return [step for step in self.steps[index + 1 :] if step.skill in VISUAL_TARGET_SKILLS]
 
     def _overview_settled(self, index: int) -> bool:
-        """Every later visual target already has an attribute-matched sighting from the survey."""
+        """Stop for the requested inscription while its verified view is available."""
         epoch = self.skills.frame.epoch
         fov = self.skills.profile.camera_horizontal_fov_deg
         targets = self._upcoming_targets(index)
+        if targets and targets[0].required_text:
+            targets = targets[:1]
         return bool(targets) and all(
             any(
                 self._sighting_fresh(step, item, fov)
@@ -2548,7 +3007,32 @@ class InstructionAgent(EdgeAgent):
             for step in targets
         )
 
-    async def _keyframe(self, plan: Assignment, id_: str, index: int) -> None:
+    async def _await_view_results(self, plan, index, waypoint, tasks):
+        """Wait only for this stop. Keep the initial ring pipelined and never spend the return reserve."""
+        if not tasks:
+            return
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        budget = min(8.0, max(5.0, max(self._survey_latencies, default=0.0) + 1.0))
+        end = min(started + budget, self.deadline - self._search_return_seconds(self.last_state))
+        if self._map_deadline is not None:
+            end = min(end, self._map_deadline)
+        pending = set(tasks)
+        while pending and loop.time() < end and not self._overview_settled(index):
+            _, pending = await self._current(
+                asyncio.wait(pending, timeout=max(0, end - loop.time()), return_when=asyncio.FIRST_COMPLETED),
+                plan,
+            )
+        self.record(
+            'survey_view_wait',
+            plan.revision,
+            waypoint=waypoint,
+            waited_s=round(loop.time() - started, 3),
+            pending=len(pending),
+            settled=self._overview_settled(index),
+        )
+
+    async def _keyframe(self, plan: Assignment, id_: str, index: int) -> list[asyncio.Task]:
         observation = await self._current(self.skills.observe(), plan)
         image_id = self.memory.store_image(observation)
         frame = {
@@ -2572,10 +3056,13 @@ class InstructionAgent(EdgeAgent):
             depth_projection=observation.metadata.get('depth_projection'),
             depth_valid_cells=observation.metadata.get('depth_valid_cells'),
         )
+        tasks = []
         for step in self._upcoming_targets(index):
             task = asyncio.create_task(self._survey_keyframe(plan, step, frame, observation))
+            tasks.append(task)
             self._survey_tasks.add(task)
             task.add_done_callback(self._survey_tasks.discard)
+        return tasks
 
     async def _survey_objects(self, target: str, required: str, jpeg: bytes) -> list[dict]:
         options = (
@@ -2587,27 +3074,29 @@ class InstructionAgent(EdgeAgent):
         checked = []
         for item in objects:
             # Survey results are cached across different inscriptions on the same category.
-            match = _inscription_match(required, item['parts'])
-            checked.append(
-                {**item, 'inscription_match': match, 'match': False if match is False else item['match']}
-            )
+            text_match = _inscription_match(required, item['parts'], item['box_1000'])
+            # Both the attributes and the inscription must match on this same box.
+            match = False if text_match is False else item['match'] and text_match
+            checked.append({**item, 'match': match})
         return checked
 
     async def _survey_keyframe(
         self, plan: Assignment, step: Step, frame: dict, observation: Observation
     ) -> None:
+        started = asyncio.get_running_loop().time()
         async with self._survey_slots:
             try:
                 objects = await self._survey_objects(step.text, step.required_text, observation.jpeg)
             except (OSError, RuntimeError, ValueError) as exc:
                 self.record('survey_unavailable', plan.revision, image=frame['image'], error=str(exc)[:200])
                 return
+        if self.inbox.current.revision != plan.revision or observation.epoch != self.skills.frame.epoch:
+            return
+        self._survey_latencies.append(asyncio.get_running_loop().time() - started)
         self._reject_contradictions((step.text, step.required_text), plan, observation, objects)
         for item in objects:
             box = tuple(item['box_1000'])
             match = item['match']
-            if step.required_text and match is True:
-                match = item['inscription_match']
             self.record(
                 'survey_detection',
                 plan.revision,
@@ -2625,7 +3114,7 @@ class InstructionAgent(EdgeAgent):
                 step,
                 {**frame, 'box_1000': box, 'subject_depth_m': observation.subject_depth_m(box)},
                 confirmed=bool(match),
-                inscription_verified=item.get('inscription_match') is True,
+                inscription_verified=bool(step.required_text and match),
                 score=round(extent / 1000, 3),
                 source='cloud_survey',
             )
@@ -2676,26 +3165,49 @@ class InstructionAgent(EdgeAgent):
         for k in self._keyframes:
             pose = frame.to_local(tuple(k['observer_pose_m']))
             dx, dy = cluster['center'][0] - pose[0], cluster['center'][1] - pose[1]
-            if math.hypot(dx, dy) < cluster['extent'] / 2 + 1.6 and abs(
+            if math.hypot(dx, dy) <= cluster['extent'] / 2 + 1.6 + self.skills.profile.arrival_m and abs(
                 math.remainder(math.atan2(dy, dx) - (k['heading_rad'] - frame.heading), math.tau)
             ) < math.radians(30):
                 return True
         return False
 
-    async def _object_overview(self, plan: Assignment, index: int, budget_s: float) -> int:
+    def _duplicate_object_view(self, frame, goal: tuple, yaw: float) -> bool:
+        # Pose jitter and the next clustering pass can move a nominal stand-off
+        # point across a cell boundary. Compare metric poses, including wraparound.
+        def close(position, heading):
+            return math.dist(position[:2], goal) < 0.30 and abs(math.remainder(heading - yaw, 360)) < 20
+
+        return any(close(p, h) for p, h in self._object_views) or any(
+            close(frame.to_local(k['observer_pose_m']), frame.local_yaw_deg(k['heading_rad']))
+            for k in self._keyframes
+        )
+
+    async def _object_overview(
+        self, plan: Assignment, index: int, budget_s: float, *, reserve_actions: int = 0
+    ) -> int:
         """Close look at every piece of furniture (WRP object-overview pass): far frontier views leave small items on
         tables too small for recognition. Viewpoints ~1.6 m beyond each cluster's edge, camera aimed at table height;
         each view is a keyframe for the cloud survey. Ends when the target is matched or the budget is spent."""
         loop = asyncio.get_running_loop()
-        end = loop.time() + budget_s
+        end = min(loop.time() + budget_s, self.deadline - self._search_return_seconds(self.last_state))
         frame = self.skills.frame
         visited: list[tuple[float, float]] = []
         views = 0
         while (
-            self.actions < self._exploration_limit and loop.time() < end and not self._overview_settled(index)
+            self.actions + reserve_actions < self._exploration_limit
+            and loop.time() < end
+            and not self._overview_settled(index)
         ):
             self.last_state = await self._current(self.skills.get_state(), plan)
-            local_map = await self._current(self.skills.read_map(), plan)
+            if self._search_reserve_reached(plan, self.last_state):
+                break
+            local_map = await self._current(self.skills.read_exploration_map(), plan)
+            if local_map.get('status') != 'ready':
+                break
+            try:
+                live = FreeSpace(local_map) if self.mission.require_observed_free else None
+            except ValueError:
+                break
             here = frame.to_local(self.skills.navigation_position(self.last_state))
             height = self._search_height or here[2]
             pts = self.exploration._obstacles(frame, local_map)
@@ -2717,14 +3229,28 @@ class InstructionAgent(EdgeAgent):
             for turn in (0, 30, -30, 60, -60, 90, -90, 135, -135, 180):
                 a = back + math.radians(turn)
                 q = (target['center'][0] + stand * math.cos(a), target['center'][1] + stand * math.sin(a))
-                if not len(near) or float(np.min(np.hypot(near[:, 0] - q[0], near[:, 1] - q[1]))) >= 0.8:
-                    goal = q
+                offset = (*q, height)
+                if (
+                    not self.exploration.contains_view(offset)
+                    or math.dist(here, offset) > self.mission.max_leg_m
+                ):
+                    continue
+                yaw = math.degrees(math.atan2(target['center'][1] - q[1], target['center'][0] - q[0]))
+                if self._duplicate_object_view(frame, q, yaw):
+                    # Do not generate a new orbit around an already checked cluster.
                     break
+                if len(near) and float(np.min(np.hypot(near[:, 0] - q[0], near[:, 1] - q[1]))) < 0.8:
+                    continue
+                if live and not live.supports_leg(
+                    frame.to_world(here), frame.to_world(offset), clearance_m=self.mission.clearance_m
+                ):
+                    continue
+                goal = q
+                break
             if goal is None:
                 continue
-            yaw = math.degrees(math.atan2(target['center'][1] - goal[1], target['center'][0] - goal[0]))
-            id_ = f'object_view_{len(visited)}'
-            self.actions += 1
+            id_ = f'object_view_{self.actions + 1}'
+            self._object_views.append((goal, yaw))
             self.record(
                 'object_view',
                 plan.revision,
@@ -2733,38 +3259,45 @@ class InstructionAgent(EdgeAgent):
                 extent=round(target['extent'], 2),
                 goal=[round(c, 2) for c in goal],
             )
+            dispatches = self.skills.waypoints_dispatched
             try:
-                await self._navigate_waypoint(
-                    plan, Waypoint(id_, (goal[0], goal[1], height), yaw), returning=True, view_pose=True
-                )
+                await self._navigate_waypoint(plan, Waypoint(id_, (*goal, height), yaw), view_pose=True)
             except RobotUnavailable:
                 raise
             except SkillError as exc:
+                if self.skills.waypoints_dispatched > dispatches:
+                    self.actions += 1
                 self.record('object_view_failed', plan.revision, waypoint=id_, error=str(exc)[:200])
                 continue
+            self.actions += 1
             pitch = self.last_state.get('gimbal_pitch')
             if self._can_aim_camera and pitch is not None:
                 aim = math.atan2(height - 0.8, max(0.5, stand))  # table-top height, positive pitch looks down
                 if abs(aim - pitch) > math.radians(3):
                     await self._finish_dispatch(self.skills.aim_camera(aim))
             await self._keyframe(plan, id_, index)
+            captured = self._keyframes[-1]
+            self.exploration.mark_observed(
+                frame.to_local(captured['observer_pose_m']),
+                frame.local_yaw_deg(captured['heading_rad']),
+                frame,
+                local_map,
+            )
             views += 1
-            if self._survey_tasks:  # let this view's survey finish before deciding
-                await self._current(asyncio.wait(set(self._survey_tasks), timeout=10), plan)
+            await self._wait_for_survey(plan, 10)
         return views
 
     async def _object_pass_then_recall(self, plan: Assignment, step: Step, index: int) -> dict | None:
         """No usable sighting left (all rejected or none): look at the furniture up close, then recall again.
         Resumable: furniture already seen from close by is skipped; the pass is over once nothing is left to look at."""
-        if not self.overview.get('object_pass', True):
+        if self._has_reference or not self.overview.get('object_pass', True):
             return None
         remaining = self.deadline - asyncio.get_running_loop().time()
         budget = min(self.overview.get('object_pass_s', 150), 0.5 * remaining)
         # Include the current target and any later ones, just like the initial survey.
-        views = await self._object_overview(plan, index - 1, budget)
+        views = await self._object_overview(plan, index - 1, budget, reserve_actions=2)
         self._object_pass_done = self._object_pass_exhausted
-        if self._survey_tasks:
-            await self._current(asyncio.wait(set(self._survey_tasks), timeout=10), plan)
+        await self._wait_for_survey(plan, 10)
         self.record(
             'object_overview_done', plan.revision, views=views, budget_s=round(budget, 1), from_step=index + 1
         )
@@ -2773,6 +3306,7 @@ class InstructionAgent(EdgeAgent):
     async def _finish_map_area(self, plan: Assignment, index: int, captures_before: int, reason: str) -> dict:
         if (
             reason != 'overview_settled'
+            and not self._has_reference
             and self.overview.get('object_pass', True)
             and not self._object_pass_done
             and self._upcoming_targets(index)
@@ -2790,8 +3324,8 @@ class InstructionAgent(EdgeAgent):
             )
             if self._overview_settled(index):
                 reason = 'overview_settled_after_object_pass'
-        if self._survey_tasks:
-            await self._current(asyncio.wait(set(self._survey_tasks), timeout=8), plan)
+        if not self._overview_settled(index):
+            await self._wait_for_survey(plan, 8)
         epoch = self.skills.frame.epoch
         fov = self.skills.profile.camera_horizontal_fov_deg
         objects = {}
@@ -2825,6 +3359,9 @@ class InstructionAgent(EdgeAgent):
             'status': 'completed',
             'reason': reason,
             'keyframes': len(self._keyframes),
+            'search_mode': self._search_mode,
+            'initial_scan_actions': self.scan_actions,
+            'remaining_actions': self.mission.max_actions - self.actions,
             'frame': 'world',
             'visited_cells': len(self.exploration.visited),
             'estimated_visible_cells': len(self.exploration.seen),
@@ -2839,7 +3376,8 @@ class InstructionAgent(EdgeAgent):
         return summary
 
     def _exploration_result(self, step: Step, reason: str, captures_before: int) -> dict:
-        exhausted = reason == 'reachable_views_exhausted' and not self._view_failures
+        pending = len(self.exploration.camera.pending) if self.exploration.camera else 0
+        exhausted = reason == 'reachable_views_exhausted' and not self._view_failures and not pending
         status = (
             'not_found'
             if step.skill == 'find' and exhausted and not self.mission.map_limited
@@ -2849,6 +3387,7 @@ class InstructionAgent(EdgeAgent):
             'status': status,
             'reason': reason,
             'views': self.captures[captures_before:],
+            'pending_occluded_cells': pending,
             'visited_cells': len(self.exploration.visited),
             'estimated_visible_cells': len(self.exploration.seen),
         }
@@ -2909,6 +3448,9 @@ class InstructionAgent(EdgeAgent):
                     )
             raise
         if not turn_only:
+            # A successful translation (including a recalled or close-up view)
+            # changes the departure corridor. Never transfer the old cooldown.
+            self.exploration.recovery = None
             offset = (
                 self.skills.frame.to_local(self.skills.navigation_position(self.last_state))
                 if self.last_state.get('reached_view_pose') or redirect or transit
@@ -2932,10 +3474,18 @@ class InstructionAgent(EdgeAgent):
     async def _navigate_return_leg(self, plan: Assignment, waypoint: Waypoint, *, returning=False) -> None:
         try:
             await self._navigate_waypoint(plan, waypoint, returning=returning)
-        except SurveyPlanRejected as exc:
-            if not self.skills.limit_global_survey_height or self._return_height_retry_used:
+        except PlanBoundsRejected as exc:
+            survey = isinstance(exc, SurveyPlanRejected)
+            if self._return_plan_retry_used or survey != self.skills.limit_global_survey_height:
                 raise
-            await self._current(self.skills.wait_until_settled(survey=True), plan)
+            if not survey and not (
+                returning
+                and waypoint.id == 'home'
+                and not self.mission.map_limited
+                and self.skills.requires_free_space
+            ):
+                raise
+            settled = await self._current(self.skills.wait_until_settled(survey=True), plan)
             held = await self._current(self.skills.check_hold(), plan)
             start = self.skills.frame.to_local(self.skills.navigation_position(held))
             distance = math.dist(start, waypoint.offset)
@@ -2944,16 +3494,18 @@ class InstructionAgent(EdgeAgent):
                 or held.get('backend') != 'ego_planner'
                 or (held.get('navigation') or {}).get('state') != 'failed'
                 or (held.get('navigation') or {}).get('id') != exc.navigation['id']
+                or (settled or {}).get('action') == 'warn'
+                or not self.mission.contains(start)
                 or self.skills.motion_battery(held) <= self.skills.profile.return_battery_threshold + 1e-7
                 or not 0.5 <= distance <= self.mission.max_leg_m
             ):
                 raise
-            self._return_height_retry_used = True
+            self._return_plan_retry_used = True
             midpoint = Waypoint(
                 'home_midpoint', tuple((a + b) / 2 for a, b in zip(start, waypoint.offset)), waypoint.yaw_deg
             )
             self.record(
-                'return_height_replan',
+                'return_height_replan' if survey else 'return_bounds_replan',
                 plan.revision,
                 waypoint=waypoint.id,
                 goal_id=exc.navigation['id'],
@@ -2969,7 +3521,7 @@ class InstructionAgent(EdgeAgent):
                 self.active = waypoint.id
                 await self._navigate_waypoint(plan, waypoint)
             except UnconfirmedCorridor as gap:
-                raise SkillError(f'return height replan lost its verified corridor: {gap}') from gap
+                raise SkillError(f'return replan lost its verified corridor: {gap}') from gap
 
     async def _follow_return_route(self, plan: Assignment, stop_index: int = 0) -> None:
         partial_legs = 0
@@ -3110,7 +3662,7 @@ class InstructionAgent(EdgeAgent):
             if not ego_return and distance > self.mission.max_leg_m:
                 raise SkillError('no known short leg from the current position to the start')
             self.active = home.id
-            await self._navigate_waypoint(plan, home, returning=ego_return)
+            await self._navigate_return_leg(plan, home, returning=ego_return)
         return {'status': 'completed', 'waypoint': home.id, 'state': self.last_state}
 
     def _level_height(self, index: int, measured: float) -> float:
@@ -3258,37 +3810,39 @@ class InstructionAgent(EdgeAgent):
         if step.skill in EXPLORATION_SKILLS:
             if self._exploration_step != index:
                 self.exploration = ExplorationMap(self.mission, self.skills.profile.camera_horizontal_fov_deg)
+                if (
+                    (step.skill in VISUAL_TARGET_SKILLS or step.skill == 'map_area')
+                    and self.mission.occlusion_aware
+                    and self.mission.exploration_strategy == 'frontier'
+                    and not self._has_reference
+                ):
+                    self.exploration.camera = CameraCoverage()
                 self._current_attempts.clear()
                 self._view_failures = 0
                 self._exploration_step = index
                 self._captures_before = len(self.captures)
                 self.evidence = []
-                if self._mapped_exploration is not None:
-                    self.exploration = self._mapped_exploration  # the survey already covered the mapped views
+                if self._mapped_exploration is not None and step.skill in VISUAL_TARGET_SKILLS:
+                    # Only the common keyframes have been checked for every target.
+                    self.exploration = (
+                        deepcopy(self._mapped_exploration)
+                        if self._upcoming_targets(index)
+                        else self._mapped_exploration
+                    )
                 remaining = sum(
                     item.skill in EXPLORATION_SKILLS and item.skill != 'continuous_survey'
                     for item in self.steps[index:]
                 )
                 budget = self.mission.max_actions - self.actions
-                scan_budget = (
-                    2 * self._initial_scan_sectors()
-                    if (step.skill in VISUAL_TARGET_SKILLS or step.skill == 'map_area')
-                    and self.mission.initial_search_scan
-                    and not self._initial_search_scan_done
-                    and 'flight' in self.skills.profile.capabilities
-                    else 0
-                )
-                available = max(0, budget - scan_budget)
-                allocation = available // remaining
+                allocation = budget // remaining
                 if step.skill == 'map_area':
-                    share = self.overview.get('share', 0.5)
-                    allocation = max(2, int(available * share))
-                    now = asyncio.get_running_loop().time()
-                    self._map_deadline = now + min(
-                        share * (self.deadline - now), self.overview.get('frontier_max_s', 60)
-                    )
-                self._exploration_limit = self.actions + min(budget, scan_budget + allocation)
-            return await self._explore(plan, step, index)
+                    # A short mission still needs a chance to verify the subject.
+                    allocation = min(int(budget * self.overview.get('share', 0.5)), max(0, budget - 2))
+                self._exploration_limit = self.actions + allocation
+            try:
+                return await self._explore(plan, step, index)
+            except _ReturnDue:
+                return self._exploration_result(step, self._return_reason, self._captures_before)
         if step.skill in ('move', 'return_home'):
             if continuous and step.skill == 'return_home':
                 try:
@@ -3398,6 +3952,28 @@ class InstructionAgent(EdgeAgent):
         )
 
     async def _finalize_after_flight(self) -> None:
+        if (
+            self._search_capture
+            and self.inbox.current.mode != 'cancel'
+            and self.cleanup == 'grounded'
+            and self.status != 'cancelled'
+            and not self.operator_interrupted
+        ):
+            maps = self.skills.maps
+            await maps.close()
+            capture = maps.capture
+            try:
+                name = time.strftime('search-%Y%m%d-%H%M%S')
+                result = await self.skills.map_skill('save_map', name)
+                self.record(
+                    'search_map_saved',
+                    path=result['path'],
+                    frames=capture.count,
+                    partial=True,
+                    stop_reason=capture.stop_reason,
+                )
+            except SkillError as exc:
+                self.record('search_map_unavailable', error=str(exc)[:240])
         index = self._deferred_map_save
         plan = self.inbox.current
         if index is None or self.operator_interrupted or self.status == 'cancelled' or plan.mode == 'cancel':

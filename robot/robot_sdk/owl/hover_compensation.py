@@ -5,6 +5,8 @@ import threading
 
 from ..hover_velocity import HoverVelocity, _limit
 
+TURN_DRIFT_LIMIT_M = 0.15
+
 
 class HoverCompensation:
     ENTRY_M = 0.10
@@ -117,7 +119,9 @@ class HoverCompensation:
             if not self.enabled:
                 return 0.0
             if self._trip_radius is not None:
-                return self._trip_radius
+                # A previous takeoff/hold trip has latched compensation off.
+                # Its frozen distance is not a live turn recovery measurement.
+                return None
             if self._reference is None or self._reference[0] is not reference:
                 return 0.0
             _, frame, epoch, points = self._reference
@@ -205,10 +209,13 @@ class HoverCompensation:
             self._output = tuple(v - d for v, d in zip(self._output, step))
         return self._output
 
-    def check_drift(self, radius, now):
+    def check_drift(self, radius, now, *, turn_recovery=False):
         """Latch a single crossing from either the publisher or takeoff loop."""
         with self._lock:
-            if radius >= self.EXIT_M and self._trip_at is None:
+            # During a paused turn the controller is still actively recovering.
+            # Takeoff and ordinary holds retain their independent 12 cm cutoff.
+            limit = TURN_DRIFT_LIMIT_M if turn_recovery else self.EXIT_M
+            if radius >= limit and self._trip_at is None:
                 self._trip_radius, self._trip_at = radius, now
                 self._decay_at = now + self.HANDOVER_GRACE_S
             return self._trip_radius
@@ -250,7 +257,7 @@ class HoverCompensation:
                         return self._clear('invalid_sample')
                     errors.append(tuple(a - b for a, b in zip(origin, current)))
                 radius = max(math.hypot(*error) for error in errors)
-                self.check_drift(radius, now)
+                self.check_drift(radius, now, turn_recovery=turn_recovery)
                 # t is the last odometry receipt, not the snapshot time. A
                 # newer vision frame can arrive between odometry callbacks.
                 now_source = s['t'] + s.get('odom_age_s', 0.0)

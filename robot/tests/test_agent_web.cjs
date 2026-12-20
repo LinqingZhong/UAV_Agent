@@ -54,6 +54,17 @@ test('global survey distinguishes transit, forecast, unobserved targets and back
     context.appendEvent({ id: 'run' }, turn, { event, data, timestamp: 0 });
     return turn.events.children.at(-1).children[0].children[0].textContent;
   }
+  assert.match(title('initial_search_scan_completed', { remaining_actions: 24 }), /剩余探索动作 24 次/);
+  assert.match(title('search_corridor_wait', {}), /等待新雷达扫描/);
+  assert.match(title('search_corridor_replan', { retry: true, distance_m: 1.43 }), /重新验证原航点.*1.43 米/);
+  assert.match(title('search_corridor_replan', { shortened: true, distance_m: 0.6 }), /更短.*0.6 米/);
+  assert.match(title('search_corridor_unconfirmed', { fresh_scans: 0 }), /仍无法确认可飞通道.*0 次新扫描/);
+  assert.match(title('search_mode_selected', { mode: 'saved_map' }), /按已加载地图规划搜索/);
+  assert.match(title('search_mode_selected', { mode: 'live_mapping' }), /边建图边搜索/);
+  assert.match(title('view_selected', { saved_map_goal_m: [1.3, 1.95, 0.9] }), /地图目标点 \(1.3, 1.95\)/);
+  assert.match(title('search_map_saved', { path: 'D:\\maps\\search-test.uavmap' }), / · search-test.uavmap$/);
+  assert.match(title('initial_scan_battery_warning', { battery_fraction: 0.32, return_battery_threshold: 0.3 }),
+    /仅剩 2 个百分点/);
   assert.match(title('view_selected', { transit: true }), /中转/);
   assert.equal(title('map_area_planned', { survey_guide: '4091全局建图' }), '4091全局建图');
   assert.match(title('view_selected', { rescan_targets: [[2, 3]] }), /换角度补扫/);
@@ -192,6 +203,37 @@ test('a stalled presence call cannot delay another aircraft or queue duplicates'
   await vm.runInContext('presence()', context);
   await vm.runInContext('presence()', context);
   assert.deepEqual(Array.from(context.calls), ['one', 'two', 'two']);
+});
+
+test('paced replies drive fresh page beats without timers and never outlive the page or run', async () => {
+  for (const stop of ['pageOpen = false', 'state.activeRuns = []', 'state.connected = false']) {
+    const { context } = boot();
+    vm.runInContext(`
+      document.visibilityState = 'hidden';
+      state.activeRuns = [{id:'one'}];
+      var beats = [];
+      api = async (path, body) => {
+        beats.push(body);
+        if (beats.length === 3) { ${stop}; }
+        return {ok:true, paced:beats.length < 5};
+      };
+    `, context);
+    await vm.runInContext('pulse(state.activeRuns[0])', context);
+    assert.equal(context.beats.length, 3);
+    assert.ok(context.beats.every(body => body.paced && body.visibility === 'hidden'));
+    assert.equal(vm.runInContext('pendingPulses.size', context), 0);
+  }
+});
+
+test('a refused pulse waits for the fallback tick', async () => {
+  const { context } = boot();
+  vm.runInContext(`
+    state.activeRuns = [{id:'one'}];
+    var calls = 0;
+    api = async () => ({ok:false, paced:++calls < 4});
+  `, context);
+  await vm.runInContext('pulse(state.activeRuns[0])', context);
+  assert.equal(context.calls, 1);
 });
 
 test('OWL telemetry distinguishes lost RC from lost console without disabling landing', () => {

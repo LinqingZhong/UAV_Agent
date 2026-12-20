@@ -258,6 +258,23 @@ class FlightConsoleTest(unittest.TestCase):
         self.request('/api/agent/runs/' + run['id'] + '/land', {})
         self.status(run, 'cancelled')
 
+    def test_paced_presence_only_forwards_real_requests_and_still_lands_on_loss(self):
+        self.presence_enabled = False
+        run = self.submit('起飞')
+        path = '/api/agent/runs/' + run['id'] + '/presence'
+        for _ in range(4):
+            started = time.monotonic()
+            reply = self.request(path, {'paced': True, 'visibility': 'hidden'})
+            self.assertTrue(reply['ok'] and reply['paced'])
+            self.assertGreaterEqual(time.monotonic() - started, 0.23)
+        self.assertTrue(self.aircraft.airborne)
+        control = self.console.controls[run['id']]
+        self.assertEqual(control.presence_sequence, 4)
+        self.assertEqual(control.page_visibility, 'hidden')
+        until(lambda: 'failsafe_land' in self.aircraft.commands)
+        self.assertEqual(control.presence_sequence, 4)
+        self.status(run, 'cancelled')
+
     def test_console_heartbeat_forwarding_stops_and_onboard_monitor_still_lands(self):
         self.submit('起飞')
         until(lambda: self.aircraft.airborne)

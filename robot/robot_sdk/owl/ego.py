@@ -16,6 +16,7 @@ import numpy as np
 from ..turn_stability import TurnStability
 from . import topics
 from .control import ControlError, SafetyError
+from .hover_compensation import TURN_DRIFT_LIMIT_M
 from .map_feed import cloud_xyz
 from .native import PHYSICAL_VZ_BIAS_MAX_MPS, TAKEOFF_OVERSHOOT_M, NativeControl
 
@@ -36,9 +37,8 @@ SURVEY_HEIGHT_REJOIN_M = 0.10  # require 5 cm of recovery before resuming adapti
 LOOKAHEAD_S = 1.5
 SWEEP_SAMPLE_S = 0.10
 OBSTACLE_HISTORY_S = 1.0
-TURN_DRIFT_LIMIT_M = 0.12
-TURN_PAUSE_M = 0.08
-TURN_RESUME_M = 0.05
+TURN_PAUSE_M = 0.12
+TURN_RESUME_M = 0.08
 
 
 @dataclass(frozen=True)
@@ -260,6 +260,7 @@ class Goal:
     failure_reason: str | None = None
     rejection: str | None = None
     rejected_height: dict | None = None
+    bounds_rejected: bool = False
     poses: deque = field(default_factory=deque)
     height_difference: dict | None = None
     height_log_at: float = -math.inf
@@ -267,6 +268,7 @@ class Goal:
     terminal_hold: dict | None = None
     turn_start_xy: tuple | None = None
     turn_paused: bool = False
+    turn_paused_s: float = 0.0
     turn_peak_m: float = 0.0
 
     def status(self):
@@ -287,7 +289,15 @@ class Goal:
             arrival_mode=self.arrival_mode,
             previous_goal_id=self.previous_goal_id,
             height_difference=self.height_difference,
-            **({'turn_peak_m': self.turn_peak_m, 'turn_paused': self.turn_paused} if self.turn_only else {}),
+            **(
+                dict(
+                    turn_peak_m=self.turn_peak_m,
+                    turn_paused=self.turn_paused,
+                    turn_paused_s=self.turn_paused_s,
+                )
+                if self.turn_only
+                else {}
+            ),
         )
 
 
@@ -566,9 +576,12 @@ class EgoControl(NativeControl):
             return 'in-place turn lost its horizontal hold reference'
         xy = snapshot['position'][:2]
         if (
-            hold_radius >= TURN_DRIFT_LIMIT_M
-            or math.dist(position[:2], xy) > TURN_DRIFT_LIMIT_M
-            or (start_xy is not None and math.dist(start_xy, xy) > TURN_DRIFT_LIMIT_M)
+            max(
+                hold_radius,
+                math.dist(position[:2], xy),
+                math.dist(start_xy, xy) if start_xy is not None else 0.0,
+            )
+            >= TURN_DRIFT_LIMIT_M - 1e-9
         ):
             return 'in-place turn exceeded the horizontal drift limit'
         measured = snapshot['position']
@@ -612,6 +625,7 @@ class EgoControl(NativeControl):
             except (ValueError, OverflowError) as exc:
                 request.rejection = str(exc)
                 request.rejected_height = None
+                request.bounds_rejected = False
                 return
             now = self._ros.Time.now().to_sec()
             # The vendor resets traj_id when a new global waypoint is accepted.
@@ -625,6 +639,7 @@ class EgoControl(NativeControl):
                 return
             if request.trajectory_bounds is not None:
                 envelope = request.trajectory_bounds
+                request.bounds_rejected = False
                 # A curve grazing the hard altitude limit leaves no room for physical
                 # tracking error. Reject it before execution, without clipping its XYZ
                 # geometry/derivatives or changing the measured-position safety band.
@@ -638,6 +653,7 @@ class EgoControl(NativeControl):
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                     inside = False
                 if not inside:
+                    request.bounds_rejected = bool(violation) and not envelope.height_only
                     if envelope.height_only and violation:
                         request.rejected_height = dict(violation, trajectory_id=candidate.id)
                         LOGGER.warning(
@@ -759,7 +775,7 @@ class EgoControl(NativeControl):
                 keep_hold = self._horizontal_compensation.enabled and self._settled_hold_valid(s)
                 if keep_hold:
                     # Keep the pre-arm / verified arrival setpoint. The measured
-                    # start of the turn remains a separate 12 cm safety reference.
+                    # start of the turn remains a separate drift reference.
                     xyz = (self._hold['x'], self._hold['y'], xyz[2])
                 previous_turn = self._request or self._last_request
                 if (
@@ -1249,6 +1265,10 @@ class EgoControl(NativeControl):
                 return True
             vision = s['vision_height'] if reference is not None else None
             measured = (*s['position'][:2], vision['z']) if vision is not None else s['position']
+            if request.turn_paused:
+                # Count the preceding hold interval once, including the tick
+                # that resumes yaw. The SDK's wall-clock deadline stays fixed.
+                request.turn_paused_s += max(0.0, now - self._last_out)
             plan_expired = request.plan_required and request.state == 'planning' and now >= request.plan_by
             planner_lost = request.plan_required and not self._planner_ready(s, stamp, now)
             if now >= request.finish_by or plan_expired or planner_lost:
@@ -1261,11 +1281,15 @@ class EgoControl(NativeControl):
                     and not planner_lost
                     and self._active is None
                     and self._pending is None
-                    and request.rejected_height
+                    and (request.rejected_height or request.bounds_rejected)
                     and not height_exceeded
                     and request.trajectory_bounds.contains((measured,))
                 ):
-                    reason = 'survey_height_plan_rejected'
+                    reason = (
+                        'survey_height_plan_rejected'
+                        if request.rejected_height
+                        else 'mission_bounds_plan_rejected'
+                    )
                 self._finish(
                     'failed',
                     request.rejection or 'planner, cloud or trajectory deadline expired',
@@ -1467,7 +1491,12 @@ class EgoControl(NativeControl):
                     drift = max(px4_drift, radius)
                     request.turn_peak_m = max(request.turn_peak_m, drift)
                     if self._horizontal_compensation.enabled and vision is not None:
-                        paused = drift > TURN_RESUME_M if request.turn_paused else drift >= TURN_PAUSE_M
+                        # Subtracting world coordinates can shift an exact boundary by a few ulps.
+                        paused = (
+                            drift > TURN_RESUME_M + 1e-9
+                            if request.turn_paused
+                            else drift >= TURN_PAUSE_M - 1e-9
+                        )
                         if not paused and drift > TURN_RESUME_M:
                             # Slow down before pausing, without stalling just below the threshold.
                             yaw_rate *= max(0.25, (TURN_PAUSE_M - drift) / (TURN_PAUSE_M - TURN_RESUME_M))
@@ -1475,12 +1504,14 @@ class EgoControl(NativeControl):
                             self._hold['yaw'] = s['heading']
                         if paused != request.turn_paused or issue:
                             LOGGER.info(
-                                'turn_hold goal=%s paused=%s drift_m=%.3f px4_m=%.3f peak_m=%.3f issue=%s',
+                                'turn_hold goal=%s paused=%s drift_m=%.3f px4_m=%.3f peak_m=%.3f '
+                                'paused_s=%.3f issue=%s',
                                 request.id,
                                 paused,
                                 drift,
                                 px4_drift,
                                 request.turn_peak_m,
+                                request.turn_paused_s,
                                 issue,
                             )
                         request.turn_paused = paused

@@ -641,6 +641,69 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event['waypoint'] for event in arrivals], ['move_1', 'move_2', 'home'])
         self.assertEqual(arrivals[-1]['map_status'], 'ego_live_return')
 
+    async def test_bounded_home_replans_once_only_for_an_unstarted_plan_with_clear_corridor(self):
+        scene = RoomScene((-1, -1.5, 0), (2.5, 3, 1.4), (), None, map_radius_m=2.5)
+        spec = replace(
+            mission(scene),
+            lower=(-0.4, -0.6, 0),
+            upper=(2, 3, 1.4),
+            max_leg_m=1.5,
+            require_observed_free=True,
+        )
+        for case in ('clear', 'new_obstacle', 'second_rejection', 'unclassified', 'low_battery'):
+            with self.subTest(case=case):
+                agent, robot = self.agent([], spec, scene)
+                agent.skills.profile = replace(
+                    agent.skills.profile, allowed_backends=frozenset({'ego_planner'}), require_planner=True
+                )
+                state, goal, read = robot.state, robot.goal, robot.local_map
+
+                async def ego_state():
+                    data = await state()
+                    if case == 'low_battery' and robot.navigation:
+                        data['battery_fraction'] = 0.29
+                    return dict(data, backend='ego_planner', mode='OFFBOARD')
+
+                async def dispatch(position, yaw):
+                    attempts.append(position)
+                    if len(attempts) > 1 and case != 'second_rejection':
+                        return await goal(position, yaw)
+                    robot.navigation = dict(
+                        id='refused', state='failed', error='EGO trajectory leaves the mission bounds'
+                    )
+                    if case != 'unclassified':
+                        robot.navigation['failure_reason'] = 'mission_bounds_plan_rejected'
+                    return robot.navigation.copy()
+
+                async def current_map():
+                    data = await read()
+                    if case == 'new_obstacle' and robot.routes:
+                        data['occupied'] = [(0.0, 0.0, spec.takeoff_height)]
+                    return data
+
+                attempts = []
+                robot.state, robot.goal, robot.local_map = ego_state, dispatch, current_map
+                await agent.skills.initialize()
+                await agent.skills.takeoff()
+                try:
+                    robot.position = (1.248, -0.557, 0.886)
+                    agent.last_state = await agent.skills.get_state()
+                    agent.deadline = asyncio.get_running_loop().time() + 8
+                    if case == 'clear':
+                        result = await agent._return_home(agent.inbox.current)
+                        self.assertEqual(result['status'], 'completed')
+                        self.assertEqual(attempts[0], attempts[2])
+                        self.assertAlmostEqual(attempts[1][0], 0.624)
+                        self.assertAlmostEqual(attempts[1][1], -0.2785)
+                        self.assertEqual(robot.position, attempts[0])
+                    else:
+                        with self.assertRaises(SkillError):
+                            await agent._return_home(agent.inbox.current)
+                        self.assertEqual(len(attempts), 1 if case in ('unclassified', 'low_battery') else 2)
+                    self.assertTrue(all(spec.contains(pos) for pos in attempts))
+                finally:
+                    await agent.skills.land()
+
     async def test_return_repreviews_when_recovery_candidate_loses_free_space(self):
         spec = InstructionMission.parse({'instruction': 'Move forward and return'})
         scene = RoomScene((-0.6, -1.1, 0.0), (1.6, 1.1, 1.4), (), None, map_radius_m=2.5)

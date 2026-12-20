@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -67,6 +68,42 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         metadata['aligned_depth_mm'] = [[2000] * 20] * 20
         self.obs = Observation(jpeg, metadata, (0, 0, 1), 0, self.agent.skills.frame.epoch, time.time())
 
+    async def test_cloud_ring_match_skips_mapping_and_furniture_pass(self):
+        self.model.compile_instruction.return_value = {
+            'steps': [{'skill': 'find', 'object': BLUE}, {'skill': 'land'}]
+        }
+        self.robot.step_s = 0.001
+        result = await asyncio.wait_for(self.agent.run(initialized=True), 25)
+        self.assertEqual(result['status'], 'found', result)
+        self.assertEqual(result['initial_scan_actions'], 16)
+        self.assertIsNone(result['search_mode'])
+        names = {e['event'] for e in self.memory.context('SIM', 500)['recent']}
+        self.assertFalse(names & {'search_mapping_started', 'object_overview_done', 'view_selected'})
+
+    async def test_object_pass_skips_jitter_and_out_of_bounds_without_spending_actions(self):
+        agent = self.agent
+        agent.steps = (Step('map_area'), Step('find', BLUE))
+        agent.mission = agent.exploration.mission = replace(
+            agent.mission,
+            lower=(-0.4, -0.6, 0),
+            upper=(2, 3, 1.4),
+            max_leg_m=1.5,
+            require_observed_free=False,
+        )
+        agent._search_height = 0.9
+        agent.skills.get_state = AsyncMock(return_value={'position': (0.18, 1.74, 0.9)})
+        agent.skills.read_exploration_map = AsyncMock(return_value={'status': 'ready', 'occupied': []})
+        agent._furniture = lambda *_: [
+            {'center': (-0.5, 3.72), 'extent': 1.0},
+            {'center': (0.64, 8.98), 'extent': 3.4},
+        ]
+        agent._object_views.append(((0.198, 1.742), 109.4))
+        self.assertTrue(agent._duplicate_object_view(agent.skills.frame, (0.166, 1.73), 108))
+        agent._navigate_waypoint = AsyncMock()
+        self.assertEqual(await agent._object_overview(self.plan, 0, 5), 0)
+        self.assertEqual(agent.actions, 0)
+        agent._navigate_waypoint.assert_not_called()
+
     async def test_rejecting_blue_during_red_search_still_allows_blue_at_same_position(self):
         self.assertFalse((await self.agent._detect_target(RED, self.obs)).confirmed)
         self.assertTrue((await self.agent._detect_target(BLUE, self.obs)).confirmed)
@@ -103,6 +140,53 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(sign.required_text, self.cloud.complete.call_args.args[0])
         self.assertFalse(self.agent._sighting_fresh(sign, dict(source='cloud_survey', confirmed=True), 90))
 
+    async def test_partial_label_then_full_match_overrides_an_older_rejected_position(self):
+        step = Step('photograph_object', 'parcel', required_text='Depot B204')
+        self.agent.steps = (Step('map_area'), step)
+        self.detector.specs[step.text] = TargetSpec('parcel', ())
+        key = step.text, step.required_text
+
+        async def survey(box, read):
+            obs = replace(self.obs, jpeg=self.obs.jpeg + read.encode())
+            self.agent.skills.observe = AsyncMock(return_value=obs)
+            self.cloud.complete.return_value = {
+                'objects': [{'bbox_2d': box, 'parts': {'text': dict(visible=True, value=read)}}]
+            }
+            await asyncio.gather(*await self.agent._keyframe(self.plan, 'view', 0))
+
+        await survey([830, 300, 1000, 600], 'North\nDepot B\nStation')
+        await survey(list(BOX), 'B204')
+        hints = self.memory.semantic_sightings('SIM', self.obs.epoch, key[1], confirmed_only=False)
+        self.assertEqual([h['confirmed'] for h in hints], [False, False])
+        self.assertFalse(self.agent._overview_settled(0))
+        self.assertFalse(self.agent._candidates[key].rejected)
+        self.agent._reject(key, self.plan, (2, 0, 1), 'historical exclusion')
+        await survey(list(BOX), 'Depot B204')
+        self.assertTrue(self.agent._overview_settled(0))
+        chosen = await self.agent._recall_visual_target(self.plan, step)
+        self.assertTrue(chosen['inscription_verified'])
+        self.assertEqual(tuple(chosen['box_1000']), BOX)
+        self.model.frame_object.return_value = Detection(True, BOX, 'label and outline')
+        self.cloud.complete.return_value.update(
+            is_item=True, parts={'text': dict(visible=True, value='Depot B204')}
+        )
+        result = await self.agent._visual_detector(step)(step.text, self.obs)
+        self.assertTrue(result.confirmed)
+        self.model.frame_object.assert_awaited_once()
+
+    async def test_confirmed_inscription_stops_sweep_for_fresh_verification(self):
+        step = Step('photograph_object', 'parcel', required_text='Zone 17')
+        self.agent.steps = (Step('map_area'), step)
+        self.detector.specs[step.text] = TargetSpec('parcel', ())
+        parts = {'text': dict(visible=True, value='Zone 17')}
+        self.cloud.complete.return_value = {'objects': [{'bbox_2d': list(BOX), 'parts': parts}]}
+        self.agent.skills.observe = AsyncMock(return_value=self.obs)
+        self.agent._navigate_waypoint = AsyncMock()
+        await self.agent._initial_search_scan(self.plan, step, None, overview_index=0)
+        self.assertTrue(self.agent._overview_settled(0))
+        self.assertLess(self.agent.scan_actions, 16)
+        self.assertFalse(self.agent.captures)
+
     async def test_parallel_surveys_isolate_sighting_recall_and_rejection(self):
         _, red, blue = await self.agent.compile()
         self.agent.skills.observe = AsyncMock(return_value=self.obs)
@@ -137,6 +221,148 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(spec.match(self.parts))
         self.assertFalse(spec.match({**self.parts, 'handle': dict(value='red', visible=True)}))
         self.assertTrue(spec.match({**self.parts, 'handle': dict(value='black', visible=True)}))
+
+    def lock(self, step):
+        agent = self.agent
+        agent.steps = (Step('map_area'), step)
+        agent._exploration_step = 1
+        sighting = dict(
+            image='prior',
+            observer_pose_m=self.obs.pose,
+            heading_rad=0,
+            bearing_deg=0,
+            box_1000=BOX,
+            subject_depth_m=2,
+            observed_at_s=self.obs.time_s - 1,
+            confirmed=True,
+        )
+        agent._lock_approach_target(self.plan, step, 1, sighting)
+
+    async def test_delayed_confirmation_keeps_the_camera_at_the_current_stop(self):
+        self.agent._profile_mission = replace(self.agent.mission, initial_search_scan=False)
+        self.model.compile_instruction.return_value = {
+            'steps': [{'skill': 'find', 'object': BLUE}, {'skill': 'return_home'}, {'skill': 'land'}]
+        }
+        response = self.cloud.complete.return_value
+
+        async def delayed(*args, **kwargs):
+            await asyncio.sleep(0.08)
+            return response
+
+        self.cloud.complete.side_effect = delayed
+        result = await asyncio.wait_for(self.agent.run(initialized=True), 12)
+        self.assertEqual(result['status'], 'found', result.get('error'))
+        events = self.memory.context('SIM', 200)['recent']
+        names = [ev['event'] for ev in events]
+        self.assertIn('survey_view_wait', names)
+        self.assertIn('target_view_retained', names)
+        self.assertNotIn('waypoint_submitted', names)
+        self.assertEqual(result['cleanup'], 'grounded')
+
+    async def test_view_wait_does_not_block_on_old_frames_or_consume_the_reserve(self):
+        self.agent.steps = (Step('map_area'), Step('find', BLUE))
+        late = asyncio.create_task(asyncio.sleep(60))
+        self.agent._survey_tasks.add(late)
+        try:
+            fresh = asyncio.create_task(asyncio.sleep(0))
+            await asyncio.wait_for(self.agent._await_view_results(self.plan, 0, 'fresh', [fresh]), 1)
+            self.agent.mission = replace(self.agent.mission, return_time_reserve_s=31)
+            await asyncio.wait_for(self.agent._await_view_results(self.plan, 0, 'late', [late]), 1)
+            self.assertFalse(late.done())
+        finally:
+            late.cancel()
+            await asyncio.gather(late, return_exceptions=True)
+
+    async def test_wrong_wide_read_is_rechecked_blind_on_same_box(self):
+        step = Step('photograph_object', 'parcel', required_text='B-204', approach=True)
+        self.lock(step)
+        self.detector.specs['parcel'] = TargetSpec('parcel', ())
+        wrong = {'text': dict(visible=True, value='B-209')}
+        correct = {'text': dict(visible=True, value='B-204')}
+        self.cloud.complete.side_effect = [
+            {'objects': [{'bbox_2d': list(BOX), 'parts': wrong}]},
+            {'is_item': True, 'parts': correct},
+        ]
+        self.model.frame_object.return_value = Detection(True, BOX, 'outline and text')
+        result = await self.agent._visual_detector(step)(step.text, self.obs)
+        self.assertTrue(result.confirmed)
+        self.agent.evidence = [dict(image=self.memory.store_image(self.obs), box_1000=BOX)]
+        self.assertTrue(await self.agent._final_check(self.plan, step))
+        self.assertEqual(self.cloud.complete.await_count, 2)
+        self.assertNotIn('B-204', self.cloud.complete.call_args.args[0])
+        self.model.frame_object.assert_awaited_once()
+        self.assertFalse(self.agent._candidates['parcel', 'B-204'].rejected)
+
+    async def test_unreadable_crop_cannot_confirm_an_inscription(self):
+        step = Step('photograph_object', 'parcel', required_text='P300', approach=True)
+        self.lock(step)
+        self.detector.specs['parcel'] = TargetSpec('parcel', ())
+        self.cloud.complete.return_value = {
+            'objects': [{'bbox_2d': list(BOX), 'parts': {}}],
+            'is_item': True,
+            'parts': {},
+        }
+        result = await self.agent._visual_detector(step)(step.text, self.obs)
+        self.assertFalse(result.confirmed)
+        self.assertFalse(self.agent._candidates['parcel', 'P300'].rejected)
+        self.model.frame_object.assert_not_awaited()
+
+    async def test_color_conflict_never_diverts_lock_to_other_match_or_counts_one_image_twice(self):
+        self.lock(Step('find', BLUE, approach=True))
+        wrong = {'body': dict(visible=True, value='red')}
+        self.cloud.complete.return_value = {
+            'objects': [
+                {'bbox_2d': [0, 350, 100, 590], 'parts': self.parts},
+                {'bbox_2d': list(BOX), 'parts': wrong},
+            ],
+            'is_item': True,
+            'parts': wrong,
+        }
+        history = self.agent._candidates[BLUE, '']
+        for _ in range(2):
+            self.agent._visual_checks.clear()
+            self.assertFalse((await self.agent._detect_target(BLUE, self.obs)).confirmed)
+        self.assertEqual(len(history.closeup_votes), 1)
+        self.assertFalse(history.rejected)
+        self.assertFalse(history.recall_pending)
+        another = replace(self.obs, jpeg=self.obs.jpeg + b'next', time_s=self.obs.time_s + 1)
+        self.assertFalse((await self.agent._detect_target(BLUE, another)).confirmed)
+        self.assertEqual(len(history.rejected), 1)
+        self.assertFalse(history.recall_pending)
+        self.model.detect.assert_not_awaited()
+
+    async def test_stale_survey_cannot_invalidate_or_replace_current_evidence(self):
+        step = Step('find', BLUE)
+        await self.agent._survey_keyframe(Assignment(0, 'execute'), step, {}, self.obs)
+        self.assertFalse(self.memory.semantic_sightings('SIM', self.obs.epoch, BLUE))
+
+    async def test_reused_sensor_frame_cannot_reconfirm_lock(self):
+        self.lock(Step('find', BLUE))
+        self.agent._approach_targets[1]['camera_stamp_s'] = 42
+        frame = replace(self.obs, metadata={**self.obs.metadata, 'stamp_s': 42})
+        self.assertFalse((await self.agent._detect_target(BLUE, frame)).confirmed)
+        self.cloud.complete.assert_not_awaited()
+
+    async def test_slow_cloud_verification_yields_to_return_and_landing(self):
+        agent = self.agent
+        agent.steps = (Step('find', BLUE), Step('return_home'), Step('land'))
+        agent.mission = replace(agent.mission, initial_search_scan=False, return_time_reserve_s=10)
+        self.robot.step_s = 0.001
+        await agent.skills.takeoff()
+        agent.last_state = await agent.skills.get_state()
+        agent.deadline = asyncio.get_running_loop().time() + 10.15
+        agent._recall_attempted.add(0)
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        self.cloud.complete.side_effect = slow
+        await asyncio.wait_for(agent._execute_instruction(), timeout=4)
+        self.cloud.complete.assert_awaited()
+        self.assertEqual(agent.results[0]['reason'], 'return_time_reserve_reached')
+        self.assertEqual([r['status'] for r in agent.results[1:]], ['completed', 'completed'])
+        self.assertEqual(agent.cleanup, 'grounded')
+        self.assertFalse(agent.captures)
 
     async def test_explicit_mapping_stays_a_single_saved_survey(self):
         self.model.compile_instruction.return_value = {

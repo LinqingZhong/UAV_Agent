@@ -33,6 +33,11 @@ const eventNames = {
   initial_search_scan_started: '开始原地环视', initial_search_scan_view: '环视方向检测',
   initial_search_scan_completed: '完成360°环视', initial_scan_observation_unresolved: '环视目标待确认',
   visual_detector_selected: '识别流程', open_detection_result: '检测器结果',
+  view_corridor_unconfirmed: '航段通道未确认', search_corridor_wait: '等待新雷达扫描',
+  search_corridor_replan: '重新选择探索航点', search_corridor_unconfirmed: '仍无法确认可飞通道',
+  search_mode_selected: '选择搜索方式', search_mapping_started: '开始同步采集雷达地图',
+  search_map_saved: '已保存搜索局部地图', search_map_unavailable: '搜索局部地图未能保存',
+  return_time_reserve_reached: '已到预留返航时间', return_battery_reserve_reached: '已到返航电量阈值',
   area_mapped: '关键帧普查完成', object_overview_done: '家具巡视完成',
   candidate_rejected: '排除干扰物', final_closeup_checked: '近距复核', survey_unavailable: '云端普查不可用',
   approach_target_locked: '锁定抵近目标', approach_path_recheck: '复核目标抵近路径',
@@ -47,7 +52,7 @@ const skillNames = {
   takeoff: '起飞', land: '降落', wait: '悬停等待', move: '移动或转向', find: '寻找目标',
   photograph_object: '拍照', inspect: '查看画面', survey: '巡检', continuous_survey: '连续探索', return_home: '返航',
   status: '读取状态', load_map: '加载地图', start_mapping: '开始建图', save_map: '保存地图',
-  map_area: '自主建图',
+  map_area: '环视与关键帧普查',
 };
 const frontierEndReasons = {
   frontiers_exhausted: '可达前沿已耗尽', frontiers_blocked: '仍有受阻前沿',
@@ -278,6 +283,37 @@ function appendEvent(run, turn, event) {
   let name = eventNames[event.event] || event.event;
   if (event.event === 'map_area_planned' && event.data.survey_guide) {
     name = event.data.survey_guide;
+  }
+  if (event.event === 'initial_scan_battery_warning') {
+    const margin = Math.round((event.data.battery_fraction - event.data.return_battery_threshold) * 100);
+    name = `环视可能提前结束 · 距返航阈值仅剩 ${margin} 个百分点`;
+  }
+  if (event.event === 'initial_search_scan_completed' && Number.isFinite(event.data.remaining_actions)) {
+    name += ` · 剩余探索动作 ${event.data.remaining_actions} 次`;
+  }
+  if (event.event === 'search_corridor_replan') {
+    if (event.data.shortened) name = '尝试更短的探索航段';
+    else if (event.data.retry) name = '重新验证原航点';
+    if (Number.isFinite(event.data.distance_m)) name += ` · ${event.data.distance_m} 米`;
+  }
+  if (event.event === 'search_corridor_unconfirmed' && Number.isInteger(event.data.fresh_scans)) {
+    name += ` · 收到 ${event.data.fresh_scans} 次新扫描`;
+  }
+  if (event.event === 'instruction_step' && event.data.reason === 'search_corridor_unconfirmed') {
+    name += ' · 未确认可飞通道';
+  }
+  if (event.event === 'search_mode_selected') {
+    if (event.data.mode === 'saved_map') name = '按已加载地图规划搜索';
+    if (event.data.mode === 'live_mapping') name = '边建图边搜索';
+  }
+  if (event.event === 'search_map_saved' && event.data.path) {
+    name += ' · ' + event.data.path.split(/[\\/]/).pop();
+  }
+  if (event.event === 'instruction_step' && event.data.reason === 'saved_map_no_reachable_view') {
+    name += ' · 地图内暂无可达的新视点';
+  }
+  if (event.event === 'view_selected' && Array.isArray(event.data.saved_map_goal_m)) {
+    name += ` · 地图目标点 (${event.data.saved_map_goal_m.slice(0, 2).join(', ')}) 米`;
   }
   if (event.event === 'view_selected' && event.data.rescan_targets?.length) name += ' · 换角度补扫';
   if (event.event === 'view_selected' && Number.isFinite(event.data.lidar_gain)) {
@@ -562,13 +598,20 @@ $('land-run').addEventListener('click', () => operator('land'));
 
 const pendingPulses = new Set();
 const delayedUntil = new Map();
+let pageOpen = true;
 
 async function pulse(run) {
   if (pendingPulses.has(run.id)) return;
   pendingPulses.add(run.id);
   try {
-    const reply = await api('/api/agent/runs/' + run.id + '/presence', {}, 650);
-    if (!reply?.ok || reply.delayed) delayedUntil.set(run.id, Date.now() + 3000);
+    // Only this page can issue the next beat. A frozen/closed page, changed
+    // run, failed reply or legacy server cannot renew the watch in a loop.
+    while (pageOpen && state.connected && state.activeRuns.some(item => item.id === run.id)) {
+      const reply = await api('/api/agent/runs/' + run.id + '/presence',
+        { paced: true, visibility: document.visibilityState }, 650);
+      if (!reply?.ok || reply.delayed) delayedUntil.set(run.id, Date.now() + 3000);
+      if (!reply?.ok || reply.paced !== true) break;
+    }
   } catch {
     delayedUntil.set(run.id, Date.now() + 3000);
   } finally {
@@ -576,9 +619,8 @@ async function pulse(run) {
   }
 }
 
-function presence() {
-  // Schedule before sending. A slow device cannot delay the other aircraft.
-  setTimeout(presence, 250);
+function checkPresence() {
+  if (!pageOpen) return;
   const warnings = [];
   for (const run of state.activeRuns) {
     if (state.connected) pulse(run);
@@ -591,6 +633,14 @@ function presence() {
     ? warnings.join('、') + ' 心跳延迟，请检查连接。机上连续 2 秒未收到有效心跳将自动降落。' : '';
   if ($('link-notice').textContent !== message) notify(message, 'link-notice');
 }
+function presence() {
+  // Bootstrap new runs and recover from failed requests independently per device.
+  setTimeout(presence, 250);
+  checkPresence();
+}
+window.addEventListener('pagehide', () => { pageOpen = false; });
+window.addEventListener('pageshow', () => { pageOpen = true; checkPresence(); });
+document.addEventListener('visibilitychange', checkPresence);
 presence();
 
 async function poll() {

@@ -15,6 +15,7 @@ from .mission import InstructionMission, MissionFrame, SearchMission, Waypoint, 
 DEFAULT_BATTERY_FRACTION = 0.20
 DEFAULT_RETURN_BATTERY_RESERVE = 0.10
 GLOBAL_SURVEY_HEIGHT_MARGIN_M = 0.15
+MAX_TURN_PAUSE_CREDIT_S = 30.0
 
 
 class SkillError(RuntimeError):
@@ -32,13 +33,21 @@ class RobotUnavailable(SkillError):
 class UnconfirmedCorridor(SkillError):
     """Latest map evidence is insufficient for this translation."""
 
+    def __init__(self, message: str, *, free_stamp_s: float | None = None):
+        super().__init__(message)
+        self.free_stamp_s = free_stamp_s
 
-class SurveyPlanRejected(SkillError):
-    """EGO could not plan within the survey altitude band before starting the leg."""
+
+class PlanBoundsRejected(SkillError):
+    """The planner rejected an initial trajectory before starting the leg."""
 
     def __init__(self, navigation: dict):
         self.navigation = navigation
-        super().__init__(navigation.get('error') or 'survey height plan rejected')
+        super().__init__(navigation.get('error') or navigation['failure_reason'])
+
+
+class SurveyPlanRejected(PlanBoundsRejected):
+    """EGO could not plan within the survey altitude band before starting the leg."""
 
 
 class TurnNotSettled(SkillError):
@@ -403,6 +412,9 @@ def compact_state(state: dict) -> dict:
         result['planner_ready'] = state['planner'].get('ready')
     if isinstance(state.get('navigation'), dict):
         result['navigation'] = {key: state['navigation'].get(key) for key in ('id', 'state', 'error')}
+        for key in ('turn_peak_m', 'turn_paused', 'turn_paused_s'):
+            if key in state['navigation']:
+                result['navigation'][key] = state['navigation'][key]
         if reason := state['navigation'].get('failure_reason'):
             result['navigation']['failure_reason'] = reason
         if rejection := state['navigation'].get('trajectory_rejection'):
@@ -410,6 +422,37 @@ def compact_state(state: dict) -> dict:
         if rejected_height := state['navigation'].get('rejected_height'):
             result['navigation']['rejected_height'] = rejected_height
     return result
+
+
+@dataclass
+class _TurnPause:
+    """Bound the extra wait for one yaw goal, independently of the mission deadline."""
+
+    started: float
+    credit_s: float = 0.0
+    previous_pause: float | None = None
+
+    def observe(self, goal: dict, navigation: dict, now: float) -> bool:
+        previous, self.previous_pause = self.previous_pause, None
+        if not (
+            goal.get('id')
+            and navigation.get('id') == goal['id']
+            and navigation.get('state') == 'executing'
+            and navigation.get('turn_only') is True
+        ):
+            return False
+        paused = navigation.get('turn_paused') is True
+        if 'turn_paused_s' in navigation:
+            # Cumulative on the aircraft, including pauses between two polls.
+            total = navigation['turn_paused_s']
+            if type(total) in (int, float) and math.isfinite(total) and total >= 0:
+                self.credit_s = max(self.credit_s, min(total, now - self.started, MAX_TURN_PAUSE_CREDIT_S))
+        elif paused:
+            # Older SDKs only expose the flag. Never credit a long telemetry gap.
+            if previous is not None and 0 < now - previous <= 0.5:
+                self.credit_s = min(MAX_TURN_PAUSE_CREDIT_S, self.credit_s + (now - previous))
+            self.previous_pause = now
+        return paused
 
 
 class RobotSkills:
@@ -1050,7 +1093,7 @@ class RobotSkills:
             try:
                 free = FreeSpace.from_recent_maps(local, recent)
             except ValueError as exc:
-                raise UnconfirmedCorridor(str(exc)) from exc
+                raise UnconfirmedCorridor(str(exc), free_stamp_s=local.get('free_stamp_s')) from exc
             departure = None
             if self.survey_frontier is not None and self.limit_global_survey_height:
                 departure = self.survey_frontier.confirmed_departure(local, state, start)
@@ -1063,7 +1106,7 @@ class RobotSkills:
                 state = await self._localized(moving=True)
                 start = self.navigation_position(state)
                 local = await self.read_map()
-        raise UnconfirmedCorridor(issue)
+        raise UnconfirmedCorridor(issue, free_stamp_s=local.get('free_stamp_s'))
 
     async def preview_return_recovery(
         self, route: list[tuple[float, float, float]], *, allow_progress: bool = True
@@ -1141,18 +1184,25 @@ class RobotSkills:
         view_height_tolerance_m: float = 0.15,
     ) -> dict:
         timeout = self.profile.timeout_s if timeout_s is None else timeout_s
-        deadline = time.monotonic() + timeout
+        pause = _TurnPause(time.monotonic())
+        deadline = pause.started + timeout
         settled_since = None
         anchor = None
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline + pause.credit_s:
             state = await self._localized(moving=True)
             if 'flight' in self.profile.capabilities and not state.get('airborne'):
                 raise RobotUnavailable('flight ended during waypoint execution')
             navigation = state.get('navigation') or {}
             if handover and (successor := await handover(goal, state)) is not None:
                 goal, position, yaw = successor
-                deadline = time.monotonic() + timeout
+                pause = _TurnPause(time.monotonic())
+                deadline = pause.started + timeout
             measured = self.navigation_position(state)
+            if pause.observe(goal, navigation, time.monotonic()):
+                # A protective hold is not arrival, even when close to the desired view.
+                anchor = settled_since = None
+                await asyncio.sleep(0.16)
+                continue
             distance = math.dist(measured, position)
             yaw_error = abs(math.remainder(state['heading'] - yaw, 2 * math.pi))
             if on_approach and distance < 0.15 and yaw_error < math.radians(8):
@@ -1166,6 +1216,11 @@ class RobotSkills:
                         and navigation.get('failure_reason') == 'survey_height_plan_rejected'
                     ):
                         raise SurveyPlanRejected(navigation)
+                    if (
+                        navigation['state'] == 'failed'
+                        and navigation.get('failure_reason') == 'mission_bounds_plan_rejected'
+                    ):
+                        raise PlanBoundsRejected(navigation)
                     if navigation.get('failure_reason') in (
                         'trajectory_bounds_violation',
                         'localization_unavailable',
@@ -1181,6 +1236,7 @@ class RobotSkills:
                     replacement = await reconsider(goal, state)
                     if replacement is not None:
                         goal, position, yaw = replacement
+                        pause = _TurnPause(time.monotonic())
                         anchor = settled_since = None
                         continue
                 if view_pose and navigation.get('state') == 'executing':
@@ -1210,6 +1266,10 @@ class RobotSkills:
                 else:
                     settled_since = None
             await asyncio.sleep(0.16)
+        if pause.credit_s:
+            raise SkillError(
+                f'waypoint did not settle before its deadline (turn pause credit {pause.credit_s:.2f}s)'
+            )
         raise SkillError('waypoint did not settle before its deadline')
 
     async def _job(self, op: str, timeout: float, **params: Any) -> dict:

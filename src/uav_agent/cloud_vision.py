@@ -148,6 +148,7 @@ class CloudVisionDetector:
         self.specs: dict[str, TargetSpec] = {}
         self._lock = threading.Lock()
         self._cache: OrderedDict = OrderedDict()
+        self._closeups: OrderedDict = OrderedDict()
         self.calls = 0
 
     def prepare_targets(self, targets: list[str]) -> None:
@@ -225,7 +226,7 @@ class CloudVisionDetector:
                 self._cache.popitem(last=False)
         return objects
 
-    async def verify_closeup(self, target: str, jpeg: bytes, box) -> dict:
+    async def verify_closeup(self, target: str, jpeg: bytes, box, *, read_text: bool = False) -> dict:
         """Close-up check of one detection on a zoomed crop: every distinguishing part must itself be visible and match.
         A part hidden under furniture or cut off is 'not visible', never assumed."""
         import io
@@ -233,6 +234,12 @@ class CloudVisionDetector:
         from PIL import Image
 
         spec = await self.spec(target)
+        # Rechecking the exact same pixels is not an independent observation.
+        key = hashlib.sha256(jpeg).digest(), spec, tuple(box), read_text
+        with self._lock:
+            if key in self._closeups:
+                self._closeups.move_to_end(key)
+                return self._closeups[key]
         with Image.open(io.BytesIO(jpeg)) as source:
             image = source.convert('RGB')
         w, h = image.size
@@ -250,14 +257,26 @@ class CloudVisionDetector:
             crop = crop.resize((336, max(1, round(crop.height * 336 / crop.width))))
         buffer = io.BytesIO()
         crop.save(buffer, 'JPEG', quality=92)
-        parts = ', '.join(part for part, _ in spec.attributes) or 'none'
+        names = [part for part, _ in spec.attributes]
+        if read_text and 'text' not in names:
+            names.append('text')
+        prompt = CLOSEUP.format(category=spec.category, parts=', '.join(names) or 'none')
+        if read_text:
+            prompt += (
+                ' For parts.text transcribe the full inscription on the central object verbatim in its'
+                ' original language. Use visible=false and value="unknown" for unreadable or partial text.'
+            )
         self.calls += 1
-        raw = await self.cloud.complete(
-            CLOSEUP.format(category=spec.category, parts=parts), buffer.getvalue(), tokens=250
-        )
+        raw = await self.cloud.complete(prompt, buffer.getvalue(), tokens=250)
         reported = raw.get('parts') if isinstance(raw.get('parts'), dict) else {}
-        is_item = bool(raw.get('is_item'))
-        return {'is_item': is_item, 'parts': reported, 'match': spec.match(reported) if is_item else False}
+        is_item = raw.get('is_item')
+        match = spec.match(reported) if is_item is True else (False if is_item is False else None)
+        result = {'is_item': is_item is True, 'parts': reported, 'match': match}
+        with self._lock:
+            self._closeups[key] = result
+            if len(self._closeups) > 32:
+                self._closeups.popitem(last=False)
+        return result
 
     async def detect(self, target: str, observation: Observation) -> tuple[ObjectCandidate, ...]:
         return self.candidates(target, await self.survey(target, observation.jpeg))

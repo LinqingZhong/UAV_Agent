@@ -347,95 +347,49 @@ class MapSkills:
             self._task = None
 
     def guidance(self, frame, state: dict, exploration, height: float):
-        """Return a potential toward an unsearched area through the saved free-space topology.
-
-        This scores only candidates that have already passed the live-map checks.
-        It never turns historical free cells into current corridor evidence.
-        """
+        """Build the registered, bounded planning plane. Only live scans authorize motion."""
         from robot_sdk.survey_map import CELL_M
         from robot_sdk.survey_registration import apply, inverse
+
+        from .saved_search import SavedSearchPlane
 
         self.check_context(state)
         transform = self.transform
         reference = self.reference
         level = math.floor(apply(transform, frame.to_world((0, 0, height)))[2] / CELL_M)
-        key = reference.id, level
-        if self._plane is None or self._plane[0] != key:
-            blocked = set()
-            radius = math.ceil(exploration.mission.clearance_m / CELL_M) + 1
-            for x, y, z in reference.occupied:
-                if abs(z - level) <= 2:
-                    blocked.update(
-                        (x + dx, y + dy)
-                        for dx in range(-radius, radius + 1)
-                        for dy in range(-radius, radius + 1)
-                        if math.hypot(max(0, abs(dx) - 0.5), max(0, abs(dy) - 0.5)) * CELL_M
-                        <= exploration.mission.clearance_m
-                    )
-            cells = {
-                (x, y)
-                for x, y, z in reference.free
-                if z == level
-                and (x, y) not in blocked
-                and all((x, y, z + dz) in reference.free for dz in (-1, 1))
-                and exploration.mission.contains(
-                    frame.to_local(
-                        tuple(
-                            inverse(
-                                transform, ((x + 0.5) * CELL_M, (y + 0.5) * CELL_M, (level + 0.5) * CELL_M)
-                            )
-                        )
-                    )
-                )
-            }
-            self._plane = key, cells
-        cells = self._plane[1]
-        position = apply(transform, state['position'])
-        origin = tuple(np.floor(position[:2] / CELL_M).astype(int))
-        if origin not in cells:
-            nearby = [cell for cell in cells if math.dist(cell, origin) <= 3]
-            if not nearby:
-                return None
-            origin = min(nearby, key=lambda cell: math.dist(cell, origin))
-        distances = {origin: 0}
-        pending = deque([origin])
-        goal = None
-        while pending:
-            cell = pending.popleft()
-            world = inverse(
-                transform, ((cell[0] + 0.5) * CELL_M, (cell[1] + 0.5) * CELL_M, (level + 0.5) * CELL_M)
-            )
-            local = frame.to_local(tuple(world))
-            if (
-                distances[cell] * CELL_M >= exploration.mission.spacing_m
-                and exploration.cell(local) not in exploration.visited
-                and exploration.mission.contains(local)
-            ):
-                goal = cell
-                break
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                neighbor = cell[0] + dx, cell[1] + dy
-                if neighbor in cells and neighbor not in distances:
-                    distances[neighbor] = distances[cell] + 1
-                    pending.append(neighbor)
-        if goal is None:
-            return None
-        costs = {goal: 0}
-        pending = deque([goal])
-        while pending:
-            x, y = pending.popleft()
-            for neighbor in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-                if neighbor in cells and neighbor not in costs:
-                    costs[neighbor] = costs[x, y] + 1
-                    pending.append(neighbor)
+        key = reference.id, frame, level, exploration.mission
+        if self._plane is not None and self._plane[0] == key:
+            return self._plane[1]
 
-        def score(offset):
-            target = apply(transform, frame.to_world(offset))
-            cell = tuple(np.floor(target[:2] / CELL_M).astype(int))
-            remaining = costs.get(cell)
-            if remaining is None:
-                return 0.0, None
-            progress = (costs[origin] - remaining) * CELL_M
-            return 1.5 * progress / exploration.mission.max_leg_m, round(remaining * CELL_M, 2)
+        def to_cell(offset):
+            x, y, _ = apply(transform, frame.to_world(offset))
+            return math.floor(x / CELL_M), math.floor(y / CELL_M)
 
-        return score
+        def to_local(cell):
+            x, y = cell
+            point = ((x + 0.5) * CELL_M, (y + 0.5) * CELL_M, (level + 0.5) * CELL_M)
+            return frame.to_local(tuple(inverse(transform, point)))
+
+        sight = {(int(x), int(y)) for x, y, z in reference.free if z == level}
+        obstacles = {(int(x), int(y)) for x, y, z in reference.occupied if abs(z - level) <= 2}
+        sight.difference_update(obstacles)
+        clearance = exploration.mission.clearance_m
+        radius = math.ceil(clearance / CELL_M) + 1
+        margin = [
+            (dx, dy)
+            for dx in range(-radius, radius + 1)
+            for dy in range(-radius, radius + 1)
+            if math.hypot(max(0, abs(dx) - 0.5), max(0, abs(dy) - 0.5)) * CELL_M <= clearance
+        ]
+        blocked = {(x + dx, y + dy) for x, y in obstacles for dx, dy in margin}
+        cells = {
+            (x, y)
+            for x, y in sight - blocked
+            if all((x, y, level + dz) in reference.free for dz in (-1, 1))
+            and exploration.mission.contains(to_local((x, y)))
+        }
+        plane = SavedSearchPlane(
+            CELL_M, cells, sight, to_cell, {exploration.cell(to_local(cell)) for cell in cells}
+        )
+        self._plane = key, plane
+        return plane

@@ -51,7 +51,7 @@ class VisualColorTest(unittest.TestCase):
         self.model._generate.assert_called_once()
         self.assertEqual(color_names('redwood tree in a greenhouse'), set())
 
-    def test_sign_rereads_a_tighter_panel_without_prompting_with_the_answer(self):
+    def test_sign_rereads_a_wider_panel_without_prompting_with_the_answer(self):
         self.model._generate = Mock(side_effect=['Yes', '我在中国新院很想你', '北 我在国新院很想你 南'])
         result = self.model._frame_object(
             '路牌', self.observation, '我在国新院很想你', True, (425, 66, 587, 190)
@@ -62,6 +62,30 @@ class VisualColorTest(unittest.TestCase):
         self.assertGreater(second.args[2].width, first.args[2].width)
         for call in (first, second):
             self.assertNotIn('我在国新院很想你', call.args[0])
+
+    def test_local_grounding_uses_the_object_and_recovers_text_outside_a_partial_box(self):
+        # A dark marker stands for a character just left of the detected label.
+        label = Image.new('L', (320, 240), 'white')
+        label.paste(0, (100, 100, 115, 130))
+        buffer = io.BytesIO()
+        label.save(buffer, format='PNG')
+        observation = Observation(buffer.getvalue(), {}, (0, 0, 1), 0, 0, 0)
+        self.model._generate = Mock(side_effect=['Yes', '[[420,400,580,600]]', '204', 'B204'])
+        result = self.model._frame_object('parcel', observation, 'B204', True)
+        self.assertTrue(result.confirmed)
+        self.assertEqual(result.box, (420, 400, 580, 600))
+        _, locate, first, second = self.model._generate.call_args_list
+        self.assertIn('<ref>parcel</ref>', locate.args[0])
+        self.assertEqual(first.args[2].getextrema()[0], (255, 255))
+        self.assertEqual(second.args[2].getextrema()[0], (0, 255))
+        for call in self.model._generate.call_args_list:
+            self.assertNotIn('B204', call.args[0])
+
+    def test_partial_text_alone_does_not_confirm_a_target(self):
+        self.model._generate = Mock(side_effect=['Yes', '[[420,400,580,600]]', '204', '204'])
+        result = self.model._frame_object('parcel', self.observation, 'B204', True)
+        self.assertFalse(result.confirmed)
+        self.assertTrue(result.uncertain)
 
     def test_sign_requires_both_an_intact_outline_and_the_exact_text(self):
         for box, answers in (
