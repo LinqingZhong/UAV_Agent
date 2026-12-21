@@ -9,7 +9,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy", "Pillow"]
 
 [project.optional-dependencies]
-vision = ["transformers>=4.57,<5", "accelerate", "torch>=2.7", "torchvision"]
+vision = ["transformers~=5.4.0", "accelerate", "torch>=2.6", "torchvision", "opencv-python"]
 simulation = ["opencv-python"]
 
 [tool.setuptools.packages.find]

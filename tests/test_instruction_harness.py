@@ -3,6 +3,7 @@ from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from uav_agent.exploration import CandidateView, ExplorationMap
 from uav_agent.free_space import FreeSpace
@@ -538,6 +539,282 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
             await agent._frame_photo('tree', frame, required_text='', approach=True)
         self.assertEqual(calls, [(250, 180, 650, 790), None, None])
 
+    async def test_search_perception_is_local_by_default_and_never_falls_back_on_a_miss(self):
+        from uav_agent.cli import _visual_skills
+
+        detector, _ = _visual_skills({'open_vocabulary': {'model_path': 'unused'},
+                                      'cloud_vision': {'base_url': 'unused', 'token_env': 'UNSET_REVIEW_TOKEN'}})
+        self.assertIsNone(detector.reviewer)
+        agent, _ = self.agent([])
+        agent.open_detector = detector
+        agent.model.detect = AsyncMock(side_effect=AssertionError('unexpected 1B detection'))
+        await agent.skills.initialize()
+        observation = await agent.skills.observe()
+        detector._detect = lambda _jpeg, _queries: ()
+        self.assertFalse((await agent._detect_target('box', observation)).confirmed)
+        candidate = ObjectCandidate('box', .83, (210, 230, 640, 710))
+        detector._detect = lambda _jpeg, _queries: (candidate,)
+        self.assertTrue((await agent._detect_target('box', replace(observation, jpeg=b'next'))).confirmed)
+        self.assertEqual(detector.calls, 0)
+        self.assertEqual(detector.queries['红色方块'], (detector.red_query,))
+        self.assertEqual(detector.thresholds[detector.red_query], detector.red_threshold)
+
+    async def test_opt_in_reviews_only_candidates_and_abstains_on_failure(self):
+        from uav_agent.cli import _visual_skills
+
+        cfg = {'open_vocabulary': {'model_path': 'unused', 'threshold': .3},
+               'cloud_vision': {'base_url': 'http://localhost:1'}, 'cloud_review': True}
+        detector, _ = _visual_skills(cfg)
+        self.assertFalse(detector.thresholds)
+        detector.reviewer.verify_closeup = AsyncMock()
+        detector._detect = lambda _jpeg, _queries: ()
+        self.assertFalse((await detector.recognize_image('box', b'empty')).confirmed)
+        detector.reviewer.verify_closeup.assert_not_awaited()
+        candidates = (ObjectCandidate('box', .8, (40, 100, 230, 500)), ObjectCandidate('box', .7, (510, 40, 800, 700)))
+        detector._detect = lambda _jpeg, _queries: candidates
+        detector.reviewer.verify_closeup.side_effect = [{'match': False}, {'match': True}]
+        result = await detector.recognize_image('box', b'boxes')
+        self.assertTrue(result.confirmed)
+        self.assertEqual(result.box, candidates[1].box)
+        detector.reviewer.verify_closeup.side_effect = TimeoutError('review timeout')
+        result = await detector.recognize_image('box', b'another frame')
+        self.assertTrue(result.uncertain)
+        self.assertFalse(result.confirmed)
+        with self.assertRaisesRegex(ValueError, 'base URL'):
+            _visual_skills({'cloud_review': True})
+
+    async def test_local_ov_photo_keeps_framing_and_reads_required_text(self):
+        from uav_agent.cli import _visual_skills
+
+        detector, _ = _visual_skills({'open_vocabulary': {'model_path': 'unused'}})
+        center = ObjectCandidate('sign', .8, (250, 230, 610, 710))
+        clipped = ObjectCandidate('sign', .9, (0, 150, 220, 600))
+        detector._detect = lambda _jpeg, _queries: (clipped, center)
+        reader = AsyncMock(return_value='国新院')
+        options = dict(photo=True, full_outline=True, required_text='国新院', read_text=reader)
+        result = await detector.recognize_image('sign', b'image', **options)
+        self.assertTrue(result.confirmed)
+        self.assertEqual(result.box, center.box)
+        reader.assert_awaited_once_with(b'image', center.box)
+        reader.return_value = '出口'
+        self.assertFalse((await detector.recognize_image('sign', b'image', **options)).confirmed)
+
+    async def test_toolbox_identity_requires_both_requested_part_colors(self):
+        import io
+        from PIL import Image, ImageDraw
+        from uav_agent.cli import _visual_skills
+
+        detector, _ = _visual_skills({'open_vocabulary': {'model_path': 'unused'}})
+        target = 'the toolbox with a yellow shell and a black handle'
+        def candidates(jpeg, queries, minimum=None):
+            box = (260, 40, 740, 260) if queries == ('a carrying handle',) else (0, 0, 1000, 1000)
+            return (ObjectCandidate(queries[0], .8, box),)
+        detector._detect = candidates
+        for shell, handle, expected in [('yellow', 'black', True), ('orange', 'black', False),
+                                        ('yellow', 'blue', False), ('yellow', 'white', False)]:
+            with self.subTest(shell=shell, handle=handle):
+                image = Image.new('RGB', (100, 80), 'white')
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((0, 22, 100, 80), fill=shell)
+                draw.rectangle((26, 3, 74, 21), fill=handle)
+                draw.rectangle((38, 11, 62, 21), fill='white')
+                data = io.BytesIO()
+                image.save(data, 'PNG')
+                result = await detector.recognize_image(target, data.getvalue())
+                self.assertEqual(result.confirmed, expected)
+                surveyed = await detector.survey(target, data.getvalue())
+                self.assertEqual(surveyed[0]['match'], None if handle == 'white' else expected)
+                self.assertEqual(detector.calls, 0)
+
+    async def test_furniture_view_tries_another_side_after_no_path(self):
+        agent, _ = self.agent([])
+        await agent.skills.initialize()
+        agent.overview, agent.deadline = {'complete': True}, agent._now() + 5
+        agent._search_height = 1.0
+        agent.skills.read_map = AsyncMock(return_value={'occupied': [], 'planner_radius_m': 0.9})
+        agent._furniture = lambda frame, local_map: [{'center': (2.3, 0), 'extent': 0.4}]
+        agent._navigate_waypoint = AsyncMock(side_effect=[SkillError('no collision-free path'), None])
+        agent._keyframe = AsyncMock()
+        self.assertEqual(await agent._object_overview(agent.inbox.current, 0, 4), 1)
+        first, second = [call.args[1] for call in agent._navigate_waypoint.await_args_list]
+        self.assertNotEqual(first.offset, second.offset)
+        agent._keyframe.assert_awaited_once_with(agent.inbox.current, second.id, 0)
+
+    def test_sign_rays_use_each_cameras_mount_once(self):
+        from uav_agent.sign_capture import SignTracker
+
+        tracker = SignTracker(85, 0.60)
+        body = {'position': [1.0, 2.0, 0.325], 'heading': 0.0}
+        camera = [1.38, 2.0, 0.35]
+        for name, meta, expected in [('rover', {'capture_pose': body, 'camera_origin_m': camera}, camera),
+                                     ('drone', {'capture_pose': body}, [1.60, 2.0, 0.325])]:
+            tracker.locate_box(name, (0.4, 0.4, 0.6, 0.6), (640, 360), meta, 0)
+            self.assertEqual(list(tracker.rays[name][1]), expected)
+
+    async def test_moving_camera_uses_the_same_height_for_mapping_slots_and_flight(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from uav_agent.encircle import EncircleTeam
+
+        world = SimpleNamespace(now_sim=lambda: 0.0, done=True, phase={'a': 'airborne', 'b': 'airborne'},
+                                _slice=Mock(return_value=None), blind_until=-1)
+        robots = {name: AsyncMock() for name in world.phase}
+        params = dict(height_m=[1.2, 1.8], radius_m=[1.5, 2.5], hold_s=3, min_angle_deg=140)
+        team = EncircleTeam(world, robots, params, Mock())
+        team._map_room, team._maybe_hold, team._free = AsyncMock(), Mock(), Mock(return_value=True)
+        await team.run(900)
+        height = team._map_room.await_args.args[0]
+        self.assertAlmostEqual(height, 1.65)
+        team.axis = (1, 0)
+        for robot in robots.values():
+            robot.command.assert_awaited_once_with('takeoff', height_m=height)
+            robot.state.return_value = {'position': (2, 0, height), 'gimbal_pitch': 0}
+        await team._encircle_step(((0, 0), (0, 0)), height)
+        world._slice.assert_called_once_with(height)
+        for robot in robots.values():
+            self.assertEqual(robot.goal.await_args.args[0][2], height)
+
+    def test_moving_camera_keeps_headroom_in_other_height_bands(self):
+        from uav_agent.encircle import EncircleTeam
+
+        for band, expected in [([1.3, 1.5], 1.4), ([1.2, 1.6], 1.45), ([1.2, 2.4], 1.95)]:
+            team = EncircleTeam(None, {}, {'height_m': band}, None)
+            self.assertAlmostEqual(team._camera_height(), expected)
+
+    async def test_short_sign_photo_reuses_the_widest_readable_board_view(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.tracker = SimpleNamespace(estimate=lambda: ((0.0, 0.0), (0.0, 0.0)))
+        team.world = SimpleNamespace(step_s=None, now_sim=lambda: 70, done=False)
+        team.required_text, team.log = '房间名称', Mock()
+        team.facing_samples = [(0.6, 0.5), (1.1, 0.8)]
+        team._fly_slots = AsyncMock()
+        await team._find_facing(1.5, 120, 120)
+        team._fly_slots.assert_not_awaited()
+        self.assertEqual(team.axis_angle, 1.1)
+        self.assertEqual(team.log.call_args.args[0]['source'], 'readable_board_view')
+        class ProbeStarted(Exception):
+            pass
+        team._fly_slots.side_effect = ProbeStarted()
+        for deadline, clock_step in ((900, None), (120, 0.2)):
+            with self.subTest(deadline=deadline, clock_step=clock_step):
+                team.world.step_s = clock_step
+                with self.assertRaises(ProbeStarted):
+                    await team._find_facing(1.5, deadline, deadline)
+
+    async def test_sign_survey_uses_a_verified_view_when_no_probe_sees_both_faces(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.tracker = SimpleNamespace(estimate=lambda: ((0.0, 0.0), (0.0, 0.0)))
+        team.world = SimpleNamespace(step_s=0.2, now_sim=lambda: 100, done=False)
+        team.facing_samples = [(0.3, 0.2), (0.9, 0.48)]
+        team.required_text, team.names = '房间名称', ['camera-a', 'camera-b']
+        team._fly_slots, team._look = AsyncMock(), AsyncMock()
+        team._sees, team.log = Mock(return_value=0), Mock()
+        with patch('asyncio.sleep', new_callable=AsyncMock):
+            await team._find_facing(1.5, 900, 900)
+        self.assertEqual(team._fly_slots.await_count, 6)
+        self.assertEqual(team.axis_angle, 0.9)
+
+    async def test_fixed_sign_skips_a_camera_pair_with_no_safe_route(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import numpy as np
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.p = {'height_m': [1.2, 1.8], 'radius_m': [1.5, 2.5]}
+        team.names = ['left', 'right']
+        team.world = SimpleNamespace(_slice=lambda _: np.zeros((4, 4), dtype=bool),
+                                     planner=SimpleNamespace(ij=lambda _: (2, 2)),
+                                     state_of=lambda _: {'position': (4, 4, 1.5)}, to_harness=lambda xyz: xyz,
+                                     _checked_plan=Mock(return_value=None))
+        self.assertFalse(await team._fly_slots((0.0, 0.0), 0.0, 1.5, 25))
+        self.assertIsNone(team.slots)
+        team.world._checked_plan.assert_called()
+
+    def test_fixed_sign_reframes_only_after_unreadable_camera_dwell(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.names, team.slots = ['A', 'B'], [(2.0, 0.0), (-2.0, 0.0)]
+        positions = dict(zip(team.names, team.slots))
+        team.world = SimpleNamespace(to_harness=lambda p: p, state_of=lambda v: {'position': positions[v]})
+        team.required_text, team.p = '我在国新院很想你', {'hold_s': 3}
+        team._air_unreadable_since, team._failed_reading_axes = None, []
+        team._sees = Mock(return_value=0)
+        team.facing_samples = [(0.01, 0.8), (0.6, 0.7), (1.2, 0.6)]
+        new_slots = [(0.72, 1.86), (-0.72, -1.86)]
+        team._drone_slots, team.log = Mock(side_effect=[None, new_slots]), Mock()
+        team._reframe_inscription((0, 0), 2, 0)
+        positions['A'] = (3, 0)
+        team._reframe_inscription((0, 0), 2, 10)
+        positions['A'] = (2, 0)
+        team._sees.return_value = 40
+        team._reframe_inscription((0, 0), 2, 20)
+        team._sees.return_value = 0
+        for time_s in (30, 38.9):
+            team._reframe_inscription((0, 0), 2, time_s)
+        team._drone_slots.assert_not_called()
+        team._reframe_inscription((0, 0), 2, 39)
+        self.assertEqual([call.args[1] for call in team._drone_slots.call_args_list], [0.6, 1.2])
+        self.assertEqual(team.slots, new_slots)
+        self.assertEqual(team.log.call_args.args[0]['what'], 'sign_photo_reframed')
+
+    async def test_fixed_sign_revisits_an_unreadable_ground_camera_view(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.world = SimpleNamespace(rover_nav={'ground': SimpleNamespace(state='arrived')},
+                                     now_sim=Mock(side_effect=[10, 18, 19, 28, 36, 37]))
+        team.names, team.slots = [], []
+        team._drone_slots = Mock(return_value=[])
+        team.axis_angle = 0.0
+        team.p = {'radius_m': [1.5, 2.5], 'hold_s': 3.0}
+        team.required_text = '房间名称'
+        team.rovers = {'ground': SimpleNamespace(goal=AsyncMock())}
+        team.rover_slot, team._rover_failed, team._unreadable_since = (2.0, 0.0), [], None
+        team._sees = Mock(side_effect=[0, 0, 40, 0, 0, 0])
+        team._rover_slot = Mock(return_value=(0.0, 2.0))
+        team._maybe_hold_all, team.log = Mock(), Mock()
+        for _ in range(5):
+            await team._formation_step(((0.0, 0.0), (0.0, 0.0)), 1.5)
+        team._rover_slot.assert_not_called()
+        await team._formation_step(((0.0, 0.0), (0.0, 0.0)), 1.5)
+        self.assertEqual(team._rover_failed, [(2.0, 0.0)])
+        self.assertEqual(team.rover_slot, (0.0, 2.0))
+
+    async def test_fixed_sign_reads_each_camera_and_rechecks_after_box_changes(self):
+        from uav_agent.cli import _visual_skills
+        from uav_agent.instructions import object_text_requirement
+        from uav_agent.sign_capture import SignCaptureTeam
+
+        team = SignCaptureTeam.__new__(SignCaptureTeam)
+        team.detector, _ = _visual_skills({'open_vocabulary': {'model_path': 'unused'}})
+        team.sign_checked, team.p, team.log = {}, {'target': 'sign'}, lambda event: None
+        _, team.required_text = object_text_requirement('找到写有“国新院”的固定路牌')
+        team.read_text = AsyncMock(side_effect=['国新院', '出口', '出口'])
+        center = ObjectCandidate('sign', .8, (200, 200, 600, 700))
+        other = ObjectCandidate('sign', .85, (20, 30, 170, 210))
+        from unittest.mock import Mock
+        team.detector._detect = Mock(side_effect=lambda jpeg, _queries: (other if jpeg == b'other' else center,))
+        self.assertEqual(await team._local_sign_box('camera-a', b'center'), (.2, .2, .6, .7))
+        self.assertIsNotNone(await team._local_sign_box('camera-a', b'center'))
+        self.assertIsNone(await team._local_sign_box('camera-b', b'center'))
+        self.assertIsNone(await team._local_sign_box('camera-a', b'other'))
+        self.assertEqual(team.read_text.await_count, 3)
+        self.assertEqual(team.detector._detect.call_count, 4)
+
     async def test_open_vocabulary_tries_a_distinct_box_and_keeps_background_misses_cheap(self):
         agent, _ = self.agent([])
         await agent.skills.initialize()
@@ -680,6 +957,18 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(agent._subject_is_ready(plan, step, 0))
         self.assertEqual(self.memory.context('SIM', 1)['recent'][0]['data']['range_reference_image'], 'tilted')
 
+    async def test_photo_near_the_distance_limit_accounts_for_map_resolution(self):
+        spec = InstructionMission.parse({'instruction': 'Photograph the toolbox', 'photo_range_source': 'lidar_map',
+                                         'photo_distance_m': (0.4, 2.1)})
+        agent, _ = self.agent([], spec=spec)
+        await agent.skills.initialize()
+        step = Step('photograph_object', 'toolbox', approach=True)
+        view = {'observer_pose_m': (0, 0, 1.2), 'heading_rad': 0, 'box_1000': (415, 345, 575, 605),
+                'observed_at_s': 1, 'image': 'toolbox', 'range_voxel_m': 0.1}
+        for surface_range, accepted in ((2.097, False), (1.75, True), (0.46, False)):
+            agent.evidence = [{**view, 'subject_depth_m': surface_range}]
+            self.assertEqual(agent._subject_is_ready(agent.inbox.current, step, 0), accepted)
+
     async def test_photo_range_reestablishes_the_baseline_after_a_detour(self):
         agent, _ = self.agent([])
         await agent.skills.initialize()
@@ -705,6 +994,43 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(photo_approach_distance(measured, (1, 2), box, retreat=False), 0.586, places=3)
         distant = PhotoRange(6.0, 5.0, 7.0, 'visual_estimate')
         self.assertEqual(photo_approach_distance(distant, (1, 2), (440, 300, 560, 650), retreat=False), 1.5)
+
+    async def test_search_recalls_other_inspection_views_after_checking_first_hint(self):
+        agent, _ = self.agent([])
+        await agent.skills.initialize()
+        step, plan = Step('photograph_object', text='toolbox'), agent.inbox.current
+        hint = {'confirmed': False, 'score': .8, 'observer_pose_m': [0, 0, 1], 'heading_rad': 0,
+                'bearing_deg': 10, 'box_1000': [200, 300, 700, 800], 'observed_at_s': 1, 'image': 'A'}
+        epoch = agent.skills.frame.epoch
+        for item in (hint, dict(hint, score=.2, bearing_deg=90), dict(hint, score=.6, image='B', bearing_deg=90)):
+            agent.memory.remember_sighting(agent.device, epoch, step.text, item)
+        first = await agent._recall_visual_target(plan, step, 2)
+        self.assertEqual((first['image'], first['bearing_deg']), ('A', 10))
+        agent._recalled_views.add(agent._recall_key(first, 2))
+        second = await agent._recall_visual_target(plan, step, 2)
+        self.assertEqual(second['image'], 'B')
+        agent._recalled_views.add(agent._recall_key(second, 2))
+        self.assertIsNone(await agent._recall_visual_target(plan, step, 2))
+
+    async def test_photo_transit_recall_prefers_a_confirmed_view_near_the_required_range(self):
+        spec = replace(mission(), photo_range_source='lidar_map', photo_distance_m=(0.4, 2.1))
+        agent, _ = self.agent([], spec)
+        await agent.skills.initialize()
+        plan, step = agent.inbox.current, Step('photograph_object', text='toolbox', approach=True)
+        sample = dict(heading_rad=0.0, bearing_deg=0.0, box_1000=[400, 350, 550, 600], observed_at_s=1)
+        for image, x, score, depth, confirmed in [('blocked', 7, .838, 2.237, True), ('far', 2, .814, 7.61, True),
+                                                  ('near', 6, .754, 1.994, True), ('hint', 4, .95, 1.5, False)]:
+            sighting = dict(sample, image=image, observer_pose_m=[x, 0, 1], score=score, subject_depth_m=depth,
+                            confirmed=confirmed)
+            self.memory.remember_sighting(agent.device, agent.skills.frame.epoch, step.text, sighting)
+        first = await agent._recall_visual_target(plan, step, 2)
+        self.assertEqual(first['image'], 'blocked')
+        agent._recalled_views.add(agent._recall_key(first, 2))
+        for expected in ('near', 'far'):
+            next_view = await agent._recall_visual_target(plan, step, 2, confirmed_only=True)
+            self.assertEqual(next_view['image'], expected)
+            agent._recalled_views.add(agent._recall_key(next_view, 2))
+        self.assertIsNone(await agent._recall_visual_target(plan, step, 2, confirmed_only=True))
 
     async def test_new_photo_target_revisits_an_earlier_view_from_semantic_memory(self):
         spec = InstructionMission.parse({'instruction': 'Find several photo targets'})
@@ -802,6 +1128,137 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         bottle = (await model.compile_instruction('Find the bottle labeled "WATER"'))['steps'][0]
         self.assertEqual((crate['skill'], crate['object'], crate['required_text']), ('photograph_object', '纸箱', 'A12'))
         self.assertEqual((bottle['skill'], bottle['object'], bottle['required_text']), ('find', 'the bottle', 'WATER'))
+
+    async def test_indoor_search_uses_map_and_local_vision_without_an_auxiliary_model(self):
+        from types import SimpleNamespace
+        from uav_agent.cli import _search_policy, _visual_skills
+
+        cfg = {'open_vocabulary': {'model_path': 'unused/owlv2'}}
+        detector, _ = _visual_skills(cfg)
+        policy = _search_policy(detector, cfg)
+        self.assertIsNone(policy.auxiliary)
+        self.assertIsNone(detector.reviewer)
+        self.assertEqual(Path(detector.reader.path), Path('unused/InternVL3_5-1B-HF'))
+        steps = (await policy.compile_instruction('Find the bottle labeled "WATER"'))['steps']
+        self.assertEqual(steps, [{'skill': 'find', 'object': 'the bottle', 'required_text': 'WATER'}])
+        self.assertEqual(await policy.select('the bottle', [{'id': 'best'}, {'id': 'next'}], {}), 'best')
+        candidate = ObjectCandidate('a bottle', .8, (250, 180, 600, 650))
+        detector.detect_image = AsyncMock(return_value=(candidate,))
+        detector.reader.read_text = AsyncMock(return_value='WATER')
+        photo = await policy.frame_object('the bottle', SimpleNamespace(jpeg=b'frame'), required_text='WATER')
+        self.assertTrue(photo.confirmed)
+        detector.reader.read_text.assert_awaited_once_with(b'frame', candidate.box)
+        self.assertEqual(policy.text_requests, 0)
+
+    def test_ov_counters_skip_cache_hits_and_count_two_camera_batches_once(self):
+        from contextlib import nullcontext
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from PIL import Image
+        from uav_agent.encircle import CarDetector
+        from uav_agent.open_vocabulary import SearchPerception
+
+        jpeg = BytesIO()
+        Image.new('RGB', (80, 40)).save(jpeg, 'JPEG')
+        frame = jpeg.getvalue()
+        sign = SearchPerception({'model_path': 'unused'})
+        moving = CarDetector('unused', ('cart', 'car'))
+        for model in (sign, moving):
+            model._model = Mock()
+            model._model.config.model_type = 'owlv2'
+            model._torch = SimpleNamespace(inference_mode=nullcontext)
+            model._processor = Mock()
+            model._processor.return_value.to.return_value = {}
+            empty = SimpleNamespace(tolist=list)
+            model._processor.post_process_grounded_object_detection.return_value = [
+                {'boxes': empty, 'scores': empty}] * 2
+        for _ in range(2):
+            sign._detect(frame, (sign.sign_query, sign.written_sign_query))
+        self.assertEqual(sign._model.call_count, 2)
+        self.assertEqual(sign.settings()['ov_forward_calls'], 2)
+        self.assertEqual(sign.settings()['ov_cache_hits'], 1)
+        moving.detect_batch([frame, frame])
+        self.assertEqual(moving._model.call_count, 1)
+        self.assertEqual((moving.forward_calls, moving.image_inputs), (1, 2))
+
+    async def test_only_lettered_candidates_use_the_shared_internvl_reader(self):
+        import io
+        from unittest.mock import Mock
+        from PIL import Image
+        from uav_agent.cli import _search_policy, _visual_skills
+
+        root = self.memory.directory
+        (root / 'config.json').write_text('{"model_type":"internvl"}')
+        cfg = {'edge': {'model_path': str(root), 'device': 'cpu'},
+               'open_vocabulary': {'model_path': 'unused/owlv2'}}
+        detector, _ = _visual_skills(cfg)
+        policy = _search_policy(detector, cfg)
+        self.assertIs(detector.reader.vlm, policy.auxiliary)
+        self.assertIsNone(policy.auxiliary.model)
+        generate = policy.auxiliary._generate = Mock(return_value='A12')
+        image = io.BytesIO()
+        Image.new('RGB', (800, 600)).save(image, 'JPEG')
+        frame = image.getvalue()
+        item = ObjectCandidate('a sign', .81, (200, 200, 600, 600))
+        await detector.recognize_image('board', frame, candidates=(), required_text='A12')
+        await detector.recognize_image('board', frame, candidates=(item,))
+        generate.assert_not_called()
+        self.assertEqual(detector.settings()['ocr_calls'], 0)
+        result = await detector.recognize_image('board', frame, candidates=(item,), required_text='A12')
+        self.assertTrue(result.confirmed)
+        prompt, _, crop = generate.call_args.args
+        self.assertNotIn('A12', prompt)
+        self.assertEqual(crop.size, (368, 276))
+        self.assertEqual(detector.settings()['ocr_calls'], 1)
+        self.assertEqual(detector.settings()['internvl_read_calls'], 1)
+        self.assertEqual(detector.settings()['ocr_family'], 'internvl')
+        self.assertEqual(detector.settings()['cloud_image_reviews'], 0)
+
+    async def test_reader_rejects_unknown_checkpoint_before_loading_model(self):
+        from PIL import Image
+        import io
+        from uav_agent.models import SceneTextReader
+
+        root = self.memory.directory
+        (root / 'config.json').write_text('{"model_type":"unsupported"}')
+        image = io.BytesIO()
+        Image.new('RGB', (80, 40)).save(image, 'PNG')
+        reader = SceneTextReader(root, 'cpu')
+        with self.assertRaisesRegex(ValueError, 'unsupported scene text reader'):
+            await reader.read_text(image.getvalue(), (0, 0, 1000, 1000))
+        self.assertIsNone(reader.vlm)
+        self.assertIsNone(reader.model)
+        self.assertEqual(reader.calls, 0)
+
+    async def test_rectified_panel_requires_a_complete_independent_transcription(self):
+        from uav_agent.open_vocabulary import SearchPerception
+
+        label = SearchPerception.written_sign_query
+        detector = SearchPerception({'model_path': 'unused', 'queries': {'board': [label]}})
+        candidate = ObjectCandidate(label, .8, (100, 100, 900, 700))
+        detector.detect_image = AsyncMock(return_value=(candidate,))
+        detector.reader.read_text = AsyncMock(return_value='我在国新')
+        detector.reader.read_blue_panel = AsyncMock(return_value='院很想你')
+        options = {'required_text': '我在国新院很想你'}
+        self.assertFalse((await detector.recognize_image('board', b'frame', **options)).confirmed)
+        detector.reader.read_blue_panel.return_value = options['required_text']
+        self.assertTrue((await detector.recognize_image('board', b'frame', **options)).confirmed)
+        detector.reader.read_text.return_value = options['required_text']
+        detector.reader.read_blue_panel.reset_mock()
+        self.assertTrue((await detector.recognize_image('board', b'frame', **options)).confirmed)
+        detector.reader.read_blue_panel.assert_not_awaited()
+
+    def test_blue_panel_rectification_requires_a_visible_wide_panel(self):
+        from PIL import Image, ImageDraw
+        from uav_agent.models import SceneTextReader
+
+        frame = Image.new('RGB', (180, 90), 'white')
+        box = (0, 0, 1000, 1000)
+        self.assertIsNone(SceneTextReader._blue_panel(frame, box))
+        ImageDraw.Draw(frame).polygon([(20, 25), (155, 9), (157, 52), (20, 62)], fill='#18396d')
+        panel = SceneTextReader._blue_panel(frame, box)
+        self.assertGreater(panel.width, 2 * panel.height)
 
     async def test_photo_instruction_distinguishes_recognizable_from_whole_subject(self):
         model = InternVL('unused')
@@ -992,6 +1449,19 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(view)
         self.assertEqual(view.waypoint.offset[2], 0.95)
 
+    def test_exploration_reserves_planner_margin_at_the_observation_position(self):
+        spec = replace(mission(), clearance_m=0.45, require_observed_free=True)
+        frame = MissionFrame((0, 0, 0), 0, 1)
+        state = {'position': (0, 0, 0.95), 'heading': 0, 'odom_frame': 'world'}
+        local = {'status': 'ready', 'frame_id': 'world', 'planner_radius_m': 0.90,
+                 'occupied': [[0.65, 0.86, 0.95]], 'free_status': 'ready', 'free_voxel_m': 0.1,
+                 'free': [[x/10, y/10, 0.95] for x in range(-17, 18) for y in range(-17, 18)]}
+        trace = {}
+        ExplorationMap(spec).candidates(frame, state, local, trace=trace)
+        cells = {(x, y): reason for x, y, reason in trace['grid']}
+        self.assertEqual(cells[(0.65, 0.0)], 'occupied')
+        self.assertEqual(cells[(1.30, 0.0)], 'eligible')
+
     async def test_photo_view_waits_for_acceptable_height_before_holding(self):
         agent, robot = self.agent([])
         await agent.skills.initialize()
@@ -1062,6 +1532,21 @@ class ExplorationMemoryTests(unittest.TestCase):
         views = explored.candidates(frame, state, local_map)
         self.assertTrue(views[0].transit)
         self.assertEqual(views[0].cell, (1, 0))
+
+    def test_frontier_backtrack_requires_new_visible_space_at_the_destination(self):
+        spec = InstructionMission.parse({'instruction': 'Survey a corridor', 'bounds': {
+            'min_m': [-0.1, -0.2, 0], 'max_m': [2, 0.2, 1.4]}, 'exploration': {
+                'strategy': 'frontier', 'spacing_m': 0.65, 'max_leg_m': 0.8}})
+        explored = ExplorationMap(spec, visited={(0, 0), (1, 0)})
+        explored.observed_neighbors[(1, 0)] = ((0, 0), (2, 0))
+        explored.looked = {(cell, direction) for cell in explored.visited for direction in range(4)}
+        frame = MissionFrame((0.0, 0.0, 0.0), 0.0, 1)
+        state = {'position': (0.0, 0.0, 0.95), 'heading': 0.0}
+        local_map = {'status': 'ready', 'frame_id': 'world', 'occupied': [], 'free_status': 'ready',
+                     'free_voxel_m': 0.1, 'free': [[x/10, y/10, 0.95] for x in range(-8, 28) for y in range(-8, 9)]}
+        self.assertTrue(explored.candidates(frame, state, local_map)[0].transit)
+        explored.seen.update((x, 0) for x in range(8))
+        self.assertEqual(explored.candidates(frame, state, local_map), [])
 
     def test_instruction_clauses_preserve_order_and_signs(self):
         phrases = instruction_clauses('Move forward 0.25 meters, turn left 30 degrees, describe the scene, and return home.')

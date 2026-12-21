@@ -17,9 +17,9 @@ from .instruction_agent import InstructionAgent
 from .instructions import MAP_SKILLS
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox, SearchMission, label, number
-from .models import CloudChat, InternVL
+from .models import CloudChat, InternVL, SearchPolicy
 from .cloud_vision import CloudVision, CloudVisionDetector
-from .open_vocabulary import OpenVocabularyDetector
+from .open_vocabulary import SearchPerception
 from .robot import DEFAULT_BATTERY_FRACTION, RobotProfile, RobotSkills, SdkRobot
 
 
@@ -74,24 +74,66 @@ def _cloud(config: dict) -> CloudChat:
 
 
 def _visual_skills(cfg: dict) -> tuple:
-    """Optional detectors: local OWLv2 (`open_vocabulary`) or the WRP cloud model (`cloud_vision`). The cloud detector
-    also enables the mapping prerequisite unless `cloud_vision.overview` is false."""
-    if 'cloud_vision' in cfg:
-        if 'open_vocabulary' in cfg:
-            raise ValueError('configure either open_vocabulary or cloud_vision')
-        raw = cfg['cloud_vision']
+    """Build local search perception and an optional crop reviewer."""
+    local = dict(cfg.get('open_vocabulary', {}))
+    edge = cfg.get('edge', {})
+    shared = Path('/shared2/wrp_uav/models') / SearchPerception.checkpoint
+    sibling = Path(edge['model_path']).parent / SearchPerception.checkpoint if edge.get('model_path') else shared
+    fallback = shared if shared.is_dir() and not sibling.is_dir() else sibling
+    local.setdefault('model_path', os.environ.get('UAV_OV_MODEL_PATH') or fallback)
+    if os.environ.get('UAV_OCR_MODEL_PATH'):
+        local.setdefault('ocr_model_path', os.environ['UAV_OCR_MODEL_PATH'])
+    if edge.get('model_path'):
+        local.setdefault('ocr_model_path', edge['model_path'])
+    local.setdefault('device', edge.get('device', 'cuda:0'))
+    enabled = cfg.get('cloud_review', False)
+    if type(enabled) is not bool:
+        raise ValueError('cloud_review must be a boolean')
+    reviewer = None
+    if enabled:
+        raw = cfg.get('cloud_vision') or cfg.get('cloud') or {}
+        if not raw.get('base_url'):
+            raise ValueError('cloud review requires a cloud vision base URL')
         token = require_env(raw['token_env']) if raw.get('token_env') else ''
-        detector = CloudVisionDetector(CloudVision(raw['base_url'], raw.get('model', 'qwen3.8-27b'), token),
-                                       compact=bool(raw.get('compact', False)))
-        overview = raw.get('overview', {'share': 0.5})
-        if overview is True:
-            overview = {'share': 0.5}
-        if overview and not 0.1 <= number(overview.get('share', 0.5), 'overview share') <= 0.8:
-            raise ValueError('cloud_vision.overview.share must be 0.1-0.8')
-        return detector, overview or None
-    if 'open_vocabulary' in cfg:
-        return OpenVocabularyDetector(cfg['open_vocabulary']), None
-    return None, None
+        reviewer = CloudVisionDetector(CloudVision(raw['base_url'], raw.get('model', 'qwen3.8-27b'), token))
+    cloud = cfg.get('cloud_vision', {})
+    overview = cfg.get('overview', cloud.get('overview', bool(cloud)))
+    if overview is True:
+        overview = {'share': 0.5}
+    if overview and not 0.1 <= number(overview.get('share', 0.5), 'overview share') <= 0.8:
+        raise ValueError('overview.share must be 0.1-0.8')
+    return SearchPerception(local, reviewer), overview or None
+
+
+def _perception_options(parser):
+    parser.add_argument('--detector-model', help='local OV checkpoint directory')
+    parser.add_argument('--ocr-model', help='candidate text reader (defaults to the edge InternVL or InternVL3_5-1B-HF)')
+    parser.add_argument('--detector-threshold', type=float, help='override the calibrated detector threshold')
+    parser.add_argument('--cloud-review', action=argparse.BooleanOptionalAction, default=None,
+                        help='review local candidates with the configured cloud model (default off)')
+
+
+def _configured_vision(cfg, args):
+    local = dict(cfg.get('open_vocabulary', {}))
+    if args.detector_model:
+        local['model_path'] = args.detector_model
+    if getattr(args, 'ocr_model', None):
+        local['ocr_model_path'] = args.ocr_model
+    if args.detector_threshold is not None:
+        local['threshold'] = args.detector_threshold
+    enabled = cfg.get('cloud_review', False) if args.cloud_review is None else args.cloud_review
+    return _visual_skills({**cfg, 'open_vocabulary': local, 'cloud_review': enabled})
+
+
+def _search_policy(detector, cfg):
+    service = cfg.get('cloud_vision') or cfg.get('cloud') or {}
+    text = _cloud({'model': 'qwen3.8-27b', **service}) if service.get('base_url') else None
+    edge = cfg.get('edge', {})
+    auxiliary = InternVL(edge['model_path'], edge.get('device', 'cuda:0')) if edge.get('model_path') else None
+    if (auxiliary and Path(auxiliary.path) == Path(detector.reader.path)
+            and auxiliary.device == detector.reader.device):
+        detector.reader.vlm = auxiliary
+    return SearchPolicy(detector, text, auxiliary)
 
 
 def _initial(agents: dict[str, EdgeAgent]) -> None:
@@ -172,14 +214,16 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
         mission = replace(mission, target=label(args.target, 'target'))
     agents = {}
     models = {}
+    perceptions = {}
     for raw in cfg['robots']:
         profile = _profile(raw)
         if profile.id in agents:
             raise ValueError(f'duplicate robot id {profile.id}')
         edge = {**cfg.get('edge', {}), **raw.get('edge', {})}
-        key = (edge['model_path'], edge.get('device', 'cuda:0'))
+        key = (edge.get('model_path'), edge.get('device', 'cuda:0'))
         if key not in models:
-            models[key] = InternVL(*key)
+            perceptions[key] = _configured_vision({**cfg, 'edge': edge}, args)
+            models[key] = _search_policy(perceptions[key][0], {**cfg, 'edge': edge})
         device_mission = mission
         if 'mission' in raw:
             objective = {'instruction': mission.instruction} if instruction_mode else {'target': mission.target}
@@ -189,11 +233,11 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
                          include_range=instruction_mode and device_mission.photo_range_source == 'aligned_depth')
         initial = Assignment(1, 'execute') if instruction_mode else Assignment(0, 'hold')
         args_for_agent = RobotSkills(robot, profile, device_mission), models[key], PlanInbox(initial), memory
+        detector, overview = perceptions[key]
         if instruction_mode:
-            detector, overview = _visual_skills(cfg)
             agent = InstructionAgent(*args_for_agent, open_detector=detector, overview=overview)
         else:
-            agent = EdgeAgent(*args_for_agent)
+            agent = EdgeAgent(*args_for_agent, open_detector=detector)
         agents[profile.id] = agent
     if not agents:
         raise ValueError('configure at least one robot')
@@ -234,6 +278,9 @@ async def _search(args: argparse.Namespace, memory: MissionMemory) -> list[dict]
             await model.select(mission.target, [{'id': 'model_ready', 'distance_m': 0.0}], {})
         except ValueError:
             pass  # an invalid choice is recoverable; failures loading the model are not
+    for agent in agents.values():
+        await agent.open_detector.prepare_queries([agent.mission.target], agent.model)
+        await asyncio.to_thread(agent.open_detector._load)
     _initial(agents)
     return await _run_with_watch(agents, coordinator, args.assignments, memory)
 
@@ -263,10 +310,14 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
         agent_class = InstructionAgent if args.instruction else EdgeAgent
         initial = Assignment(1, 'execute') if args.instruction else Assignment(0, 'hold')
         options = {}
-        if args.instruction and args.cloud_vision_url:
-            cfg = {'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model,
-                                    'overview': False if args.no_overview else {'share': args.overview_share}}}
-            options['open_detector'], options['overview'] = _visual_skills(cfg)
+        if args.edge_model or args.detector_model or args.cloud_review:
+            cfg = {'edge': {'model_path': args.edge_model, 'device': args.device},
+                   'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model},
+                   'overview': False if args.no_overview or not args.cloud_vision_url else {'share': args.overview_share}}
+            detector, overview = _configured_vision(cfg, args)
+            options['open_detector'] = detector
+            if args.instruction:
+                options['overview'] = overview
         agents[id_] = agent_class(RobotSkills(robots[id_], profile, mission), model, PlanInbox(initial), memory, **options)
     coordinator = (FleetCoordinator(agents, CloudChat(args.cloud_url, args.cloud_model), memory, interval_s=1)
                    if args.cloud_url else None)
@@ -330,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
                                               'toolbox-c', 'toolbox-d'), default='room')
     simulate.add_argument('--map-limited', action='store_true', help='omit mission bounds and use observed free space')
     simulate.add_argument('--max-actions', type=int, default=24, help='exploration action budget for an instruction')
-    simulate.add_argument('--cloud-vision-url', help='WRP model for cloud detection and the mapping prerequisite')
+    simulate.add_argument('--cloud-vision-url', help='vision endpoint for optional candidate review')
     simulate.add_argument('--no-overview', action='store_true', help='cloud detection without the mapping prerequisite')
     simulate.add_argument('--overview-share', type=float, default=0.5, help='share of time/actions for map_area')
     simulate.add_argument('--timeout', type=float, help='mission time limit in seconds (default: the sample mission)')
@@ -343,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument('--execute', action='store_true', help='send motion commands after preflight checks')
     search.add_argument('--coordinated', action='store_true', help='enable asynchronous System 2 planning')
     for command in (search, simulate):
+        _perception_options(command)
         command.add_argument('--output', type=Path, default=Path('outputs/harness'))
         command.add_argument('--assignments', type=Path, help='watch a revisioned operator assignment JSON file')
     args = parser.parse_args(argv)

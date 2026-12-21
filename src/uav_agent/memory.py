@@ -68,8 +68,10 @@ class MissionMemory:
         with self.db:
             self.db.execute('''INSERT INTO semantic_sightings VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device, epoch, target, image) DO UPDATE SET timestamp=excluded.timestamp, payload=excluded.payload
-                WHERE COALESCE(json_extract(excluded.payload, '$.confirmed'), 1)
-                    >= COALESCE(json_extract(semantic_sightings.payload, '$.confirmed'), 1)''',
+                WHERE (COALESCE(json_extract(excluded.payload, '$.confirmed'), 1),
+                       COALESCE(json_extract(excluded.payload, '$.score'), 0))
+                   >= (COALESCE(json_extract(semantic_sightings.payload, '$.confirmed'), 1),
+                       COALESCE(json_extract(semantic_sightings.payload, '$.score'), 0))''',
                             (device, epoch, target, sighting['image'], sighting['observed_at_s'],
                              json.dumps(sighting, ensure_ascii=False, allow_nan=False)))
 

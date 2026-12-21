@@ -102,7 +102,7 @@ def approach_subject(clause: str) -> str | None:
 
 def object_text_requirement(phrase: str) -> tuple[str, str] | None:
     """Extract a requested inscription separately from the kind of object bearing it."""
-    match = re.search(r'(?:写着|印有|标着)\s*(?:[「“"](.+?)[」”"]|(.+?))\s*的\s*(.+)$', phrase)
+    match = re.search(r'(?:写着|写有|印有|标着)\s*(?:[「“"](.+?)[」”"]|(.+?))\s*的\s*(.+)$', phrase)
     if match:
         quoted, plain, object_name = match.groups()
         name = 'a sign' if object_name in ('牌子', '标牌', '招牌', '指示牌') else object_name

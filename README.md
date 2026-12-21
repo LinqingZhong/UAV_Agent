@@ -1,6 +1,6 @@
 # UAV Agent：语言驱动的无人机集群 / 空地协同 Agent
 
-基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供本地 1B 单机搜索、WRP 云端编排和室内仿真入口。
+室内 Go2／OWL 搜索使用本地 OWLv2 检测，工具箱搜索和模型车围拍都不需要加载 1B。国新院路牌先由 OWLv2 定位，只有任务要求核对文字且找到候选框时，才由原有的 InternVL3.5-1B 读取裁图。图像云端复核默认关闭，可用 `--cloud-review` 开启。文本任务解析单独配置。[Agent Harness 使用说明](src/uav_agent/README.md)
 
 本仓库是当前最新版的完整代码，不包含历史版本。
 

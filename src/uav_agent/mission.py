@@ -125,8 +125,8 @@ class InstructionMission:
             if not 0 < photo_distance[0] < photo_distance[1]:
                 raise ValueError('photo_distance_m must be a positive, increasing interval')
         photo_source = raw.get('photo_range_source', 'aligned_depth' if photo_distance else 'visual_estimate')
-        if photo_source not in ('aligned_depth', 'visual_estimate'):
-            raise ValueError('photo_range_source must be aligned_depth or visual_estimate')
+        if photo_source not in ('aligned_depth', 'visual_estimate', 'lidar_map'):
+            raise ValueError('photo_range_source must be aligned_depth, lidar_map or visual_estimate')
         actions = exploration.get('max_actions', 24)
         if not 0.35 <= spacing <= 1.5 or not spacing <= leg <= 3:
             raise ValueError('invalid exploration spacing or maximum leg')

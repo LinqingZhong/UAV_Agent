@@ -36,7 +36,7 @@ class InstructionAgent(EdgeAgent):
     def __init__(self, skills: RobotSkills, model: InstructionModel, inbox: PlanInbox, memory: MissionMemory,
                  *, trace_views: bool = False, open_detector: OpenVocabularyDetector | None = None,
                  overview: dict | None = None):
-        super().__init__(skills, model, inbox, memory)
+        super().__init__(skills, model, inbox, memory, open_detector=open_detector)
         self.exploration = ExplorationMap(self.mission, skills.profile.camera_horizontal_fov_deg)
         self.steps: tuple[Step, ...] = ()
         self.results: list[dict] = []
@@ -55,12 +55,13 @@ class InstructionAgent(EdgeAgent):
         self._range_references: dict[int, list[dict]] = {}
         self._photo_ranges: dict[int, PhotoRange] = {}
         self._recall_attempted: set[int] = set()
+        self._recalled_views: set[tuple] = set()
+        self._local_contradictions: dict[tuple, list] = {}
         self._semantic_checks: set[tuple[str, str]] = set()
         self._semantic_attempts: Counter[str] = Counter()
         self._semantic_index: asyncio.Task | None = None
         self._return_reason: str | None = None
         self._failed_step: int | None = None
-        self.open_detector = open_detector
         self._detector_misses: Counter[tuple[str, str | None, bool]] = Counter()
         self._visual_checks: OrderedDict[tuple, Detection] = OrderedDict()
         self.view_traces: list[dict] | None = [] if trace_views else None
@@ -114,6 +115,9 @@ class InstructionAgent(EdgeAgent):
             if not self.mission.contains((0, 0, height)):
                 raise SkillError('the requested takeoff height is outside the mission bounds')
             self.mission = self.skills.mission = replace(self.mission, takeoff_height=height)
+        if hasattr(self.open_detector, 'prepare_queries'):
+            await self.open_detector.prepare_queries([step.text for step in steps if step.skill in VISUAL_TARGET_SKILLS],
+                                                     self.model)
         self.steps = steps
         return self.steps
 
@@ -132,7 +136,7 @@ class InstructionAgent(EdgeAgent):
                 candidate = next((view for view in views if view.waypoint.id == selected), None)
                 if candidate is None:
                     raise ValueError('model selected a view outside the current candidates')
-                source = 'edge_model'
+                source = getattr(self.model, 'choice_source', 'edge_model')
             except ValueError:
                 candidate, source = views[0], 'nearest_available'
         self.record('view_selected', plan.revision, source=source, candidate_count=len(views),
@@ -228,6 +232,13 @@ class InstructionAgent(EdgeAgent):
                 xy = self._object_xy(observation.pose, observation.heading, item['box_1000'],
                                      observation.subject_depth_m(item['box_1000']),
                                      observation.metadata.get('gimbal_pitch_rad'))
+                if xy is not None and hasattr(self.open_detector, 'recognize'):
+                    frame = observation.epoch, hashlib.sha256(observation.jpeg).digest()
+                    corroborated = any(key != frame and any(self._same_object(point, xy) for point in points)
+                                       for key, points in self._local_contradictions.items() if key[0] == frame[0])
+                    self._local_contradictions.setdefault(frame, []).append(xy)
+                    if not corroborated:
+                        continue
                 self._reject(plan, xy, 'visible contradicting attribute')
 
     def _reject(self, plan: Assignment | None, xy, why: str) -> None:
@@ -295,10 +306,13 @@ class InstructionAgent(EdgeAgent):
 
         measured = None
         range_reference = None
-        if self.mission.photo_range_source == 'aligned_depth':
+        if self.mission.photo_range_source in MEASURED_RANGE:
             depth = current.get('subject_depth_m')
             if depth is not None:
-                measured = PhotoRange(depth, depth, depth, 'aligned_depth')
+                # A map ray accepts a hit in a face-neighbour of the sampled voxel.
+                # Points in those two cells can be sqrt(2² + 1² + 1²) cell widths apart.
+                error = math.sqrt(6) * current.get('range_voxel_m', 0.0)
+                measured = PhotoRange(depth, max(0.0, depth-error), depth+error, self.mission.photo_range_source)
         else:
             references = self._range_references.setdefault(index, [])
             for view in references:
@@ -366,26 +380,43 @@ class InstructionAgent(EdgeAgent):
             self.memory.remember_sighting(self.device, self.skills.frame.epoch, target, sighting)
         return sighting
 
-    async def _recall_visual_target(self, plan: Assignment, step: Step) -> dict | None:
+    def _recall_key(self, sighting: dict, index: int) -> tuple:
+        return (index, self.skills.frame.epoch, self.exploration.cell(sighting['observer_pose_m']),
+                round(sighting['bearing_deg'] / 20) % 18)
+
+    async def _recall_visual_target(self, plan: Assignment, step: Step, index: int, *,
+                                    confirmed_only: bool = False) -> dict | None:
         epoch = self.skills.frame.epoch
         if epoch is None:
             return None
         target = step.required_text or step.text
         fov = self.skills.profile.camera_horizontal_fov_deg
-        fresh = lambda items: [item for item in items if self._sighting_fresh(item, fov)]
+        fresh = lambda items: [item for item in items if self._sighting_fresh(item, fov)
+                               and self._recall_key(item, index) not in self._recalled_views]
         matches = fresh(self.memory.semantic_sightings(self.device, epoch, target, limit=50))
         if not matches and self._semantic_index is not None:
             await self._semantic_index
             matches = fresh(self.memory.semantic_sightings(self.device, epoch, target, limit=50))
         if matches:
+            if confirmed_only and step.approach and self.mission.photo_range_source in MEASURED_RANGE:
+                lower, upper = self.mission.photo_range_m
+
+                def range_gap(item):
+                    depth = item.get('subject_depth_m')
+                    return math.inf if depth is None else max(lower - depth, depth - upper, 0.0)
+
+                # All these views passed the appearance check. Break range ties in detector-score order.
+                return min(matches, key=range_gap)
             return matches[0]
+        if confirmed_only:
+            return None
         hints = fresh(self.memory.semantic_sightings(self.device, epoch, target, confirmed_only=False, limit=50))
         if hints:
             return hints[0]
         frames = [frame for frame in self.memory.observation_frames(self.device) if frame.get('odom_epoch') == epoch]
         for frame in frames[:6] + frames[-6:]:
             sighting = await self._index_visual_target(plan, step, frame)
-            if sighting is not None:
+            if sighting is not None and fresh([sighting]):
                 return sighting
         return None
 
@@ -429,6 +460,7 @@ class InstructionAgent(EdgeAgent):
                 self.record('semantic_index_unavailable', plan.revision, error=str(exc)[:240])
 
     async def _revisit_visual_sighting(self, plan: Assignment, sighting: dict, index: int) -> bool:
+        self._recalled_views.add(self._recall_key(sighting, index))
         frame = self.skills.frame
         state = await self._current(self.skills.get_state(), plan)
         current = frame.to_local(point3(state['position'], 'position'))
@@ -561,8 +593,15 @@ class InstructionAgent(EdgeAgent):
         if key in self._visual_checks:
             self._visual_checks.move_to_end(key)
             return self._visual_checks[key]
-        result = await self._verify_candidates(subject, observation, verify, index_only=index_only)
-        if result.confirmed or not index_only:
+        if hasattr(self.open_detector, 'recognize'):
+            photo = len(subject) == 4
+            result = await self.open_detector.recognize(
+                subject[0], observation, photo=photo, required_text=subject[1] or '', approach=subject[2],
+                full_outline=photo and subject[3], read_text=getattr(self.model, 'read_text', None),
+                margin=getattr(self.model, 'frame_margin', 25))
+        else:
+            result = await self._verify_candidates(subject, observation, verify, index_only=index_only)
+        if result.confirmed or not index_only and not (hasattr(self.open_detector, 'recognize') and result.uncertain):
             self._visual_checks[key] = result
             if len(self._visual_checks) > 32:
                 self._visual_checks.popitem(last=False)
@@ -638,7 +677,8 @@ class InstructionAgent(EdgeAgent):
         field_of_view = self.skills.profile.camera_horizontal_fov_deg
         leg_start = self.last_state.get('position')
         # in-flight steering samples every frame; with a cloud detector that only queues requests behind each other
-        can_redirect = (not subject_approach and step.approach and not getattr(self.open_detector, 'authoritative', False)
+        can_redirect = (not subject_approach and step.approach and not hasattr(self.open_detector, 'recognize')
+                        and not getattr(self.open_detector, 'authoritative', False)
                         and not step.required_text and view.orientation is None
                         and callable(getattr(self.skills.robot, 'replace_goal', None))
                         and self.last_state.get('backend') == 'ego_planner')
@@ -774,7 +814,9 @@ class InstructionAgent(EdgeAgent):
         rear_view_pending = detector is not None and self.mission.exploration_strategy != 'frontier'
         revisited = False
         if detector and index not in self._recall_attempted:
-            recalled = await self._recall_visual_target(plan, step)
+            # Rejections made while mapping have already been applied to the ranked sightings below.
+            self._recall_pending = False
+            recalled = await self._recall_visual_target(plan, step, index)
             if recalled is None and self.overview and not self._object_pass_done:
                 recalled = await self._object_pass_then_recall(plan, step, index)
             if recalled is not None:
@@ -787,17 +829,19 @@ class InstructionAgent(EdgeAgent):
         approach_view_id = f'recall_{index+1}' if revisited else None
         mapping = step.skill == 'map_area'
         while self.actions < self._exploration_limit:
-            if detector and self._recall_pending and self.overview:
+            if detector and self._recall_pending and self.overview and not approach_view_id:
                 self._recall_pending = False                  # next candidate from the overview, if any is left
-                recalled = await self._recall_visual_target(plan, step)
+                recalled = await self._recall_visual_target(plan, step, index)
                 if recalled is None and not self._object_pass_done:
                     recalled = await self._object_pass_then_recall(plan, step, index)
                 if recalled is not None and await self._revisit_visual_sighting(plan, recalled, index):
                     approach_view_id = f'recall_{index+1}_{len(self._rejected_xy)}'
                     approach_source = None
-            if mapping and (self._now() >= self._map_deadline or self._overview_settled(index)):
+            # complete mapping (default): the whole room first, even once the target is matched
+            settled = mapping and not self.overview.get('complete', True) and self._overview_settled(index)
+            if mapping and (self._now() >= self._map_deadline or settled):
                 return await self._finish_map_area(plan, index, captures_before, 'overview_settled'
-                                                   if self._overview_settled(index) else 'map_time_share_reached')
+                                                   if settled else 'map_time_share_reached')
             self.last_state = await self._current(self.skills.get_state(), plan)
             battery = self.last_state.get('battery_fraction')
             threshold = self.skills.profile.return_battery_threshold
@@ -893,7 +937,7 @@ class InstructionAgent(EdgeAgent):
             box = last_observation.get('box_1000')
             oversized = bool(box and last_observation.get('reframe')
                              and (box[2]-box[0] >= 900 or box[3]-box[1] >= 900))
-            retreat = oversized or (measured is not None and measured.estimate_m < self.mission.photo_range_m[0])
+            retreat = oversized or (measured is not None and measured.lower_m < self.mission.photo_range_m[0])
             bearing = self._subject_bearing(look, step) if detector else None
             approach = None
             if (step.approach and bearing is not None and (last_observation.get('confirmed') or oversized)
@@ -903,11 +947,11 @@ class InstructionAgent(EdgeAgent):
                 if measured and box and not oversized:
                     distance = photo_approach_distance(
                         measured, self.mission.photo_range_m, box, retreat=retreat,
-                        # a measured depth and a live planner allow full legs instead of 1.5 m steps
-                        cap_m=self.mission.max_leg_m if measured.source == 'aligned_depth' and self.overview else 1.5)
+                        # a measured range and a live planner allow full legs instead of 1.5 m steps
+                        cap_m=self.mission.max_leg_m if measured.source in MEASURED_RANGE and self.overview else 1.5)
                 reference = self._photo_references.get(index, last_observation)
                 height = frame.to_local(tuple(reference['observer_pose_m']))[2]
-                if (self.overview and measured and measured.source == 'aligned_depth' and not retreat
+                if (self.overview and measured and measured.source in MEASURED_RANGE and not retreat
                         and self.last_state.get('backend') == 'ego_planner'
                         and measured.estimate_m > self.mission.photo_range_m[1] + 0.5):
                     # depth locates the subject: one planned leg to a view inside the photo range (EGO plans the
@@ -934,12 +978,13 @@ class InstructionAgent(EdgeAgent):
                             break
                     goal = goal or (subject[0] + (far - 0.2) * math.cos(back), subject[1] + (far - 0.2) * math.sin(back), height)
                     reach = math.dist(here[:2], goal[:2])
-                    bearing = math.degrees(math.atan2(subject[1] - goal[1], subject[0] - goal[0]))
+                    arrival_bearing = math.degrees(math.atan2(subject[1] - goal[1], subject[0] - goal[0]))
                     self.record('direct_subject_approach', plan.revision, depth_m=round(measured.estimate_m, 2),
-                                leg_m=round(reach, 2), goal_offset_m=[round(c, 2) for c in goal], bearing_deg=round(bearing, 1))
+                                leg_m=round(reach, 2), goal_offset_m=[round(c, 2) for c in goal],
+                                bearing_deg=round(arrival_bearing, 1))
                     self.actions += 1
                     try:
-                        await self._navigate_waypoint(plan, Waypoint(f'subject_direct_{self.actions}', goal, bearing),
+                        await self._navigate_waypoint(plan, Waypoint(f'subject_direct_{self.actions}', goal, arrival_bearing),
                                                       returning=True, view_pose=True)
                         approach_view_id = f'subject_direct_{self.actions}'
                         prechecked = None
@@ -976,6 +1021,17 @@ class InstructionAgent(EdgeAgent):
                                                     trace=trace, subject_bearing_deg=bearing, retreat_from_subject=retreat)
                 if trace is not None:
                     self.view_traces.append(trace)
+            # A transit crosses already inspected space. For an approach photo, revisit a different
+            # confirmed sighting first if the planner cannot offer a new view or a direct approach.
+            transit_only = bool(views) and step.approach and all(view.transit for view in views)
+            if detector and self.overview and (not views or transit_only):
+                recalled = await self._recall_visual_target(plan, step, index, confirmed_only=transit_only)
+                if recalled is not None:
+                    self.actions += 1
+                    if await self._revisit_visual_sighting(plan, recalled, index):
+                        approach_view_id = f'recall_{index+1}_{self.actions}'
+                        prechecked = approach_source = None
+                    continue
             if not views:
                 if mapping:
                     return await self._finish_map_area(plan, index, captures_before, 'reachable_views_exhausted')
@@ -1062,8 +1118,8 @@ class InstructionAgent(EdgeAgent):
                 continue
             extent = max(box[2] - box[0], box[3] - box[1])
             sighting = self._remember_sighting(step, {**frame, 'box_1000': box, 'subject_depth_m': observation.subject_depth_m(box)},
-                                               confirmed=bool(item['match']), score=round(extent / 1000, 3),
-                                               source='cloud_survey')
+                                               confirmed=bool(item['match']), score=item.get('score', round(extent / 1000, 3)),
+                                               source='local_ov' if hasattr(self.open_detector, 'recognize') else 'cloud_survey')
             self.record('semantic_sighting_indexed' if item['match'] else 'semantic_hint_indexed', plan.revision, **sighting)
 
     def _furniture(self, frame, local_map: dict) -> list[dict]:
@@ -1113,8 +1169,10 @@ class InstructionAgent(EdgeAgent):
         end = self._now() + budget_s
         frame = self.skills.frame
         visited: list[tuple[float, float]] = []
+        failed: list[tuple[tuple[float, float], tuple[float, float]]] = []
         views = 0
-        while self._now() < end and not self._overview_settled(index):
+        complete = self.overview.get('complete', True)
+        while self._now() < end and self.actions < self.mission.max_actions and (complete or not self._overview_settled(index)):
             self.last_state = await self._current(self.skills.get_state(), plan)
             local_map = await self._current(self.skills.read_map(), plan)
             here = frame.to_local(point3(self.last_state['position'], 'position'))
@@ -1126,22 +1184,27 @@ class InstructionAgent(EdgeAgent):
             if not todo:
                 self._object_pass_exhausted = True
                 break
-            target = min(todo, key=lambda c: math.dist(c['center'], here[:2]))
-            visited.append(target['center'])
+            # Give untried pieces of furniture their first view before revisiting a failed approach.
+            target = min(todo, key=lambda c: (sum(math.dist(c['center'], centre) < 1.2 for centre, _ in failed),
+                                              math.dist(c['center'], here[:2])))
             stand = target['extent'] / 2 + 1.6
             back = math.atan2(here[1] - target['center'][1], here[0] - target['center'][0])
             goal = None
+            clearance = max(0.8, self.mission.clearance_m, local_map.get('planner_radius_m', 0.0))
             for turn in (0, 30, -30, 60, -60, 90, -90, 135, -135, 180):
                 a = back + math.radians(turn)
                 q = (target['center'][0] + stand * math.cos(a), target['center'][1] + stand * math.sin(a))
-                if not len(near) or float(np.min(np.hypot(near[:, 0] - q[0], near[:, 1] - q[1]))) >= 0.8:
+                if not self.mission.contains((*q, height)) or any(math.dist(q, previous) < 0.5 for _, previous in failed):
+                    continue
+                if not len(near) or float(np.min(np.hypot(near[:, 0] - q[0], near[:, 1] - q[1]))) >= clearance:
                     goal = q
                     break
             if goal is None:
+                visited.append(target['center'])
                 continue
             yaw = math.degrees(math.atan2(target['center'][1] - goal[1], target['center'][0] - goal[0]))
-            id_ = f'object_view_{len(visited)}'
             self.actions += 1
+            id_ = f'object_view_{self.actions}'
             self.record('object_view', plan.revision, center=[round(c, 2) for c in target['center']],
                         extent=round(target['extent'], 2), goal=[round(c, 2) for c in goal])
             try:
@@ -1150,8 +1213,10 @@ class InstructionAgent(EdgeAgent):
             except RobotUnavailable:
                 raise
             except SkillError as exc:
+                failed.append((target['center'], goal))
                 self.record('object_view_failed', plan.revision, waypoint=id_, error=str(exc)[:200])
                 continue
+            visited.append(target['center'])
             pitch = self.last_state.get('gimbal_pitch')
             if 'gimbal' in self.skills.profile.capabilities and pitch is not None:
                 aim = math.atan2(height - 0.8, max(0.5, stand))          # table-top height, positive pitch looks down
@@ -1177,7 +1242,7 @@ class InstructionAgent(EdgeAgent):
         if self._survey_tasks:
             await self._current(asyncio.wait(set(self._survey_tasks), timeout=10), plan)
         self.record('object_overview_done', plan.revision, views=views, budget_s=round(budget, 1), from_step=index + 1)
-        return await self._recall_visual_target(plan, step)
+        return await self._recall_visual_target(plan, step, index)
 
     async def _finish_map_area(self, plan: Assignment, index: int, captures_before: int, reason: str) -> dict:
         if (reason != 'overview_settled' and self.overview.get('object_pass', True) and not self._object_pass_done
@@ -1380,9 +1445,10 @@ class InstructionAgent(EdgeAgent):
                     share = self.overview.get('share', 0.5)
                     self._exploration_limit = self.actions + max(2, int(budget * share))
                     remaining_s = self.deadline - self._now()
-                    # frontier mapping is capped; the object pass afterwards does the close looking
-                    self._map_deadline = self._now() + min(share * remaining_s,
-                                                           self.overview.get('frontier_max_s', 60))
+                    # complete mapping: frontier exploration until no frontier is left, within the time share;
+                    # the object pass afterwards does the close looking
+                    cap = self.overview.get('frontier_max_s', None if self.overview.get('complete', True) else 60)
+                    self._map_deadline = self._now() + min(share * remaining_s, cap or math.inf)
             return await self._explore(plan, step, index)
         if step.skill in ('move', 'return_home'):
             return await self._move(plan, index, step)
@@ -1454,6 +1520,9 @@ class InstructionAgent(EdgeAgent):
                 self.active = None
         statuses = {result['status'] for result in self.results}
         self.status = next(status for status in ('inconclusive', 'not_found', 'found', 'completed') if status in statuses)
+
+
+MEASURED_RANGE = ('aligned_depth', 'lidar_map')        # per-frame range sources (vs the visual size-change estimate)
 
 
 def _rounded(point) -> list:

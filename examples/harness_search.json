@@ -18,6 +18,7 @@
       "min_battery": 0.20
     }
   ],
-  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "edge": {"device": "cuda:0"},
+  "open_vocabulary": {"model_path": "D:/models/owlv2-base-patch16-ensemble"},
   "cloud": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b"}
 }

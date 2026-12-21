@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-FLIGHT_EVENTS = ('replan', 'brake', 'stuck_replan', 'no_path')
+FLIGHT_EVENTS = ('replan', 'brake', 'stuck_replan', 'no_path', 'peer_brake')
 
 
 class Recorder:
@@ -67,6 +67,15 @@ class Recorder:
             return
         first = world.vehicles[0]
         vehicles = {v: self._vehicle(world, v) for v in world.vehicles}
+        for r in getattr(world, 'rovers', {}):
+            x, y, z, h = world.rover_pose(r)
+            nav = world.rover_nav.get(r)
+            vehicles[r] = {'pose': [round(x, 3), round(y, 3), round(z, 3)], 'heading': round(h, 4), 'rover': True,
+                           'velocity': [round(c, 2) for c in (world.state_of(r).get('velocity') or [0, 0, 0])],
+                           'phase': 'ground'}
+            if nav is not None:
+                vehicles[r].update(goal=[round(c, 2) for c in nav.goal], nav_state=nav.state, nav_error=nav.error,
+                                   path=[[round(c, 2) for c in q[:2]] for q in (nav.path or [])], fails=nav.fails)
         rec = {'t': round(now, 3), 'sim_s': round(world.obs.time_s, 2), 'vehicles': vehicles}
         rec.update(vehicles[first])                         # single-vehicle keys (search renderer)
         new = world.events[self.seen_events:]
@@ -77,7 +86,7 @@ class Recorder:
             rec['flight_events_by'] = [[e.get('v'), e['what']] for e in new if e['what'] in FLIGHT_EVENTS]
         images = {}
         if world.camera_source == 'direct':
-            for v in world.vehicles:
+            for v in vehicles:
                 frame = world.last_frames.get(v)
                 if frame and frame[0] != self.saved_stamp.get(v):
                     self.saved_stamp[v] = frame[0]

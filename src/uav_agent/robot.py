@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
@@ -52,6 +52,9 @@ class Observation:
     heading: float
     epoch: int | None
     time_s: float
+    # LiDAR-map range source (photo_range_source 'lidar_map'): a map_range.MapRanger and the camera field of view
+    ranger: Any = field(default=None, compare=False, repr=False)
+    fov_deg: float = 72.0
 
     @property
     def camera_stamp(self) -> float | None:
@@ -59,7 +62,21 @@ class Observation:
         return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 else None
 
     def subject_depth_m(self, box: tuple[int, int, int, int] | None) -> float | None:
+        """Range to the subject in the box: the aligned depth frame if the camera sends one, else the ray through the
+        box against the LiDAR map."""
         grid = self.metadata.get('aligned_depth_mm')
+        if box and not grid and self.ranger is not None:
+            origin = self.metadata.get('camera_origin_m', self.pose)
+            pitch = self.metadata.get('gimbal_pitch_rad')
+            found = self.ranger.subject_range(origin, self.heading, pitch, box, self.fov_deg)
+            if not found:
+                return None
+            if 'camera_origin_m' not in self.metadata:
+                return round(found[0], 3)
+            from .map_range import box_ray
+            direction = box_ray(self.heading, pitch, (box[0]+box[2])/2, (box[1]+box[3])/2, self.fov_deg)
+            surface = tuple(p + found[0]*d for p, d in zip(origin, direction))
+            return round(math.dist(self.pose, surface), 3)
         if not box or not grid:
             return None
         depth = np.asarray(grid, dtype=float)
@@ -211,6 +228,7 @@ class RobotSkills:
 
     def __init__(self, robot: RobotPort, profile: RobotProfile, mission: SearchMission | InstructionMission):
         self.robot, self.profile, self.mission = robot, profile, mission
+        self._ranger: tuple[float, Any] | None = None       # (built at, MapRanger) for the lidar_map range source
         self.frame: MissionFrame | None = None
         self.flight_owned = False
         self.motion_attempted = False
@@ -289,11 +307,29 @@ class RobotSkills:
         observation = Observation(jpeg, {**metadata, 'request_elapsed_s': round(request_s, 3),
                                          'gimbal_pitch_rad': state.get('gimbal_pitch'),
                                          'received_monotonic_s': asyncio.get_running_loop().time()},
-                                  position, number(pose['heading'], 'heading'), state.get('odom_epoch'), time.time())
+                                  position, number(pose['heading'], 'heading'), state.get('odom_epoch'), time.time(),
+                                  ranger=await self._map_ranger(), fov_deg=self.profile.camera_horizontal_fov_deg)
         if observation.camera_stamp and state.get('odom_stamp_s'):
             if abs(state['odom_stamp_s'] - observation.camera_stamp) > 1.0:
                 raise SkillError('camera and odometry timestamps are too far apart')
         return observation
+
+    async def _map_ranger(self):
+        """A ray caster over the current LiDAR map (rebuilt at most every 0.5 s), for the lidar_map range source."""
+        if not (isinstance(self.mission, InstructionMission) and self.mission.photo_range_source == 'lidar_map'):
+            return None
+        if self._ranger and time.monotonic() - self._ranger[0] < 0.5:
+            return self._ranger[1]
+        from .map_range import MapRanger
+        try:
+            local = await self.robot.local_map()
+        except Exception:                                   # noqa: BLE001  (no map: no range this frame)
+            return self._ranger[1] if self._ranger else None
+        if local.get('status') != 'ready':
+            return self._ranger[1] if self._ranger else None
+        ranger = await asyncio.to_thread(MapRanger, local.get('occupied'), local.get('voxel_m', 0.1))
+        self._ranger = (time.monotonic(), ranger)
+        return ranger
 
     async def read_map(self) -> dict:
         self.require('map3d')

@@ -3,7 +3,7 @@
   cd /shared2/wrp_uav/bench_1204   # benchmark snapshot (cases, launcher, evaluator)
   PYTHONPATH=$PWD:/shared2/wrp_uav/real_uav_agent/src:/shared2/wrp_uav/real_uav_agent/robot \\
     python -m uav_agent.airsim_run mission --case indoor_toolbox_search --port 59211 --gpu 0 \\
-      --edge-model /data/wrp/models/InternVL3_5-1B-HF --cloud-vision-url http://127.0.0.1:18000/v1 --output OUT
+      --cloud-vision-url http://127.0.0.1:18000/v1 --output OUT
   ... python -m uav_agent.airsim_run nav-test --port 59211 --gpu 0 --output OUT [--ground 0.35] [--obstacle]
 
 The launcher adds the LiDAR (INDOOR_LIDAR=1); no map is loaded, everything comes from the scans.
@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -25,14 +26,38 @@ import numpy as np
 from .airsim_robot import AirSimRobot, AirSimWorld
 
 
+def _case(case: str) -> dict:
+    """Case JSON with its scene resolved (newer cases name a shared file in benchmark/scenes/)."""
+    data = json.loads(Path(f'benchmark/cases/{case}.json').read_text())
+    if isinstance(data.get('scene'), str):
+        data['scene'] = json.loads(Path(f"benchmark/scenes/{data['scene']}.json").read_text())
+    return data
+
+
 def _profiles(case: str) -> dict:
-    return json.loads(Path(f'benchmark/cases/{case}.json').read_text())['scene'].get('vehicle_profiles', {})
+    return _case(case)['scene'].get('vehicle_profiles', {})
 
 
 def _env(case: str, port: int, gpu: int):
     os.environ['INDOOR_LIDAR'] = '1'
     from benchmark import BenchmarkEnv
     return BenchmarkEnv(case=f'benchmark/cases/{case}.json', port=port, gpu=gpu)
+
+
+@contextmanager
+def _scored_episode(env, summary):
+    """Keep a finished evaluator report if the simulator's teardown fails."""
+    finished = False
+    try:
+        with env:
+            yield
+            finished = True
+    except Exception as exc:
+        report = summary.get('evaluator_report') or {}
+        if not finished or type(report.get('success')) is not bool:
+            raise
+        summary['cleanup_error'] = repr(exc)
+        summary['cleanup_traceback'] = traceback.format_exc()
 
 
 def _lidar_client(port: int):
@@ -215,28 +240,38 @@ def _instruction(case: dict, override: str | None) -> str:
 
 
 async def mission(args, model) -> dict:
-    from .cli import _visual_skills
+    from .cli import _configured_vision, _search_policy
     from .instruction_agent import InstructionAgent
     from .memory import MissionMemory
     from .mission import Assignment, InstructionMission, PlanInbox
     from .robot import RobotProfile, RobotSkills
 
-    case = json.loads(Path(f'benchmark/cases/{args.case}.json').read_text())
+    case = _case(args.case)
     deadline = (case.get('inspection') or case.get('encirclement') or {}).get('deadline_s', 180)
     env = _env(args.case, args.port, args.gpu)
     memory = MissionMemory(args.output / time.strftime('%Y%m%d-%H%M%S'))
     summary = {'case': args.case, 'instruction': _instruction(case, args.instruction), 'memory': str(memory.directory),
                'ground_height_m': args.ground}
-    with env:
+    with _scored_episode(env, summary):
         obs = env.reset()
         t_sim0 = obs.time_s
         client = _lidar_client(args.port)
-        vehicles = list(obs.vehicles)
+        # An indoor inspection can include a stationary ground vehicle as scenery.
+        ground_vehicles = case['scene'].get('ground_vehicles') or {}
+        vehicles = [name for name in obs.vehicles if name not in ground_vehicles]
         world = AirSimWorld(env, client, vehicles, ground_height_m=args.ground, body_radius_m=_body_radius(args.case),
-                            profiles=_profiles(args.case), log=lambda rec: memory.record('airsim', 0, 'world', **rec))
+                            profiles=_profiles(args.case), inspection_grid=True,
+                            log=lambda rec: memory.record('airsim', 0, 'world', **rec))
+        if args.range_source == 'lidar_map':
+            configured = json.loads(await asyncio.to_thread(client.getSettingsString)).get('Vehicles', {})
+            for vehicle in vehicles:
+                camera = configured.get(vehicle, {}).get('Cameras', {}).get(case['scene']['camera']['name'])
+                if camera:
+                    world.inspection_camera_mounts[vehicle] = [float(camera.get(axis, 0)) for axis in ('X', 'Y', 'Z')]
         if args.record:
             from .airsim_record import Recorder
             world.recorder = Recorder(memory.directory / 'rec')
+        world.depth_enabled = args.range_source == 'aligned_depth'
         world_task = asyncio.create_task(world.run())
         await _wait_ready(world)
         for v in vehicles:                                  # the case's initial camera pitch
@@ -248,15 +283,16 @@ async def mission(args, model) -> dict:
             summary['normalized'] = normalized
             summary['instruction'] = normalized['instruction']
             if normalized['photo_max_distance_m']:
-                # the task limit is measured from the vehicle, the depth from the camera 0.5 m ahead of it
-                # (and to the subject's front face, up to ~0.3 m before its centre); 0.1 m of margin. A photo at 1.71 m
-                # depth (front face) was 2.5+ m from the vehicle for the evaluator
-                args.photo_max_distance = min(args.photo_max_distance, normalized['photo_max_distance_m'] - 0.5 - 0.3 - 0.1)
+                # the task limit is measured from the vehicle to the subject's centre; the map ray starts at the vehicle
+                # and stops at the subject's near face (up to ~0.3 m before its centre); 0.1 m of margin
+                camera = 0.5 if args.range_source == 'aligned_depth' else 0.0     # depth is measured from the camera
+                args.photo_max_distance = min(args.photo_max_distance,
+                                              normalized['photo_max_distance_m'] - camera - 0.3 - 0.1)
         flight = args.ground is None
         caps = {'waypoint', 'camera', 'gimbal', 'map3d'} | ({'flight'} if flight else set())
-        # the depth image of the same camera stands in for the OWL gimbal camera's aligned range
+        # no depth camera: the subject's range is the camera ray against the LiDAR map (map_range.py)
         spec = {'instruction': summary['instruction'], 'timeout_s': max(20, deadline - 8), 'takeoff_height_m': args.height,
-                'photo_max_distance_m': args.photo_max_distance, 'photo_range_source': 'aligned_depth',
+                'photo_max_distance_m': args.photo_max_distance, 'photo_range_source': args.range_source,
                 'photo_distance_m': [0.4, args.photo_max_distance],
                 'exploration': {'strategy': 'frontier', 'spacing_m': 0.65, 'max_leg_m': 3.0, 'max_actions': 400,
                                 # straight-corridor check of the harness; the backend planner keeps the body margin
@@ -264,12 +300,14 @@ async def mission(args, model) -> dict:
         instruction_mission = InstructionMission.parse(spec)
         profile = RobotProfile(vehicles[0], frozenset(caps), frozenset({'ego_planner'}), True, 0.2, 40.0,
                                arrival_m=0.10, camera_horizontal_fov_deg=85.0)
-        detector, overview = (None, None)
-        if args.cloud_vision_url:
-            detector, overview = _visual_skills({'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model,
-                                                                  'compact': args.compact,
-                                                                  'overview': False if args.no_overview else
-                                                                  {'share': args.overview_share}}})
+        config = {'edge': {'model_path': args.edge_model, 'device': args.device},
+                  'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model},
+                  'overview': False if args.no_overview else {'share': args.overview_share}}
+        detector, overview = _configured_vision(config, args)
+        if model is None:
+            model = _search_policy(detector, config)
+            model.frame_margin = 60
+        await asyncio.to_thread(detector._load)
         skills = RobotSkills(AirSimRobot(world, vehicles[0]), profile, instruction_mission)
         agent = InstructionAgent(skills, model, PlanInbox(Assignment(1, 'execute')), memory, open_detector=detector,
                                  overview=overview)
@@ -293,6 +331,10 @@ async def mission(args, model) -> dict:
             await asyncio.gather(agent_task, return_exceptions=True)
             summary['harness'] = agent.report()
             summary['harness_interrupted'] = 'simulation deadline'
+        summary['perception'] = detector.settings()
+        if hasattr(model, 'choice_source'):
+            summary['planner'] = {'view_selection': model.choice_source, 'text_requests': model.text_requests,
+                                  'auxiliary_model_loaded': model.auxiliary is not None and model.auxiliary.model is not None}
         await asyncio.gather(world_task, return_exceptions=True)
         rep = env.result()
         summary.update(success=bool(rep.get('success')), sim_time_s=round(world.obs.time_s - t_sim0, 1),
@@ -305,24 +347,29 @@ async def mission(args, model) -> dict:
 
 
 async def encircle(args) -> dict:
-    """indoor_encirclement through the team skill (encircle.py) on two SDK-contract robots."""
+    """indoor_encirclement / owl_sign_encirclement through the team skills (encircle.py, sign_capture.py) on
+    SDK-contract robots; ground robots in the scene join as RoverPort."""
     from .cloud_vision import CloudVision
     from .encircle import EncircleTeam, parse_task
 
-    case = json.loads(Path(f'benchmark/cases/{args.case}.json').read_text())
+    case = _case(args.case)
     task = _instruction(case, args.instruction)
-    params = await parse_task(CloudVision(args.cloud_vision_url, args.cloud_model), task)
+    cloud = CloudVision(args.cloud_vision_url, args.cloud_model)
+    params = await parse_task(cloud, task)
     deadline = (case.get('encirclement') or {}).get('deadline_s', 120)
     env = _env(args.case, args.port, args.gpu)
     events = []
     summary = {'case': args.case, 'task': task, 'parsed': params}
-    with env:
+    with _scored_episode(env, summary):
         obs = env.reset()
         t_sim0 = obs.time_s
         client = _lidar_client(args.port)
-        vehicles = list(obs.vehicles)
+        rovers = {v: (case['scene'].get('ground_vehicles') or {}).get(v, {}) for v in obs.vehicles
+                  if v in (case['scene'].get('ground_vehicles') or {})}
+        vehicles = [v for v in obs.vehicles if v not in rovers]
         world = AirSimWorld(env, client, vehicles, body_radius_m=_body_radius(args.case), profiles=_profiles(args.case),
-                            max_speed=0.78, log=events.append)
+                            max_speed=0.78, log=events.append, rovers=rovers, inspection_grid=True)
+        world.step_s = args.clock_step
         world.team_events = events
         world.camera_source = 'direct'                      # before the loop starts: no observation images at all
         if args.record:
@@ -334,16 +381,67 @@ async def encircle(args) -> dict:
         for v in vehicles:
             world.pitch_deg[v] = math.degrees(case['scene']['camera'].get('pitch_rad', 0.0))
         robots = {v: AirSimRobot(world, v) for v in vehicles}
-        team = EncircleTeam(world, robots, params, events.append)
+        # the scene mounts the camera ahead of the body (benchmark default 0.6 m): the marker rays start there
+        mount = (case['scene'].get('indoor_encirclement') or {}).get('camera_mount_local_x_m', 0.6)
+        options = dict(camera_offset_m=mount, map_budget_s=args.map_budget)
+        fixed_sign = (case['id'] in ('owl_sign_encirclement', 'owl_sign_encirclement_unlimited')
+                      and ('路牌' in task or '标牌' in task or 'sign' in task.lower()))
+        if rovers and fixed_sign:
+            from .cli import _configured_vision
+            from .instructions import object_text_requirement
+            from .open_vocabulary import SearchPerception
+            from .sign_capture import RoverPort, SignCaptureTeam
+            inscription = next((match for sentence in task.replace('。', '\n').splitlines()
+                                if (match := object_text_requirement(sentence))), None)
+            queries = [SearchPerception.sign_query]
+            if (inscription and any('\u3400' <= char <= '\u9fff' for char in inscription[1])
+                    and ('蓝' in task or 'blue' in task.lower()) and ('白' in task or 'white' in task.lower())):
+                queries.insert(0, SearchPerception.written_sign_query)
+            detector, _ = _configured_vision({
+                'edge': {'model_path': args.edge_model, 'device': args.device},
+                'open_vocabulary': {'queries': {params['target']: queries}},
+                'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model}}, args)
+            await asyncio.to_thread(detector._load)
+            team = SignCaptureTeam(world, robots, {r: RoverPort(world, r) for r in rovers}, params, events.append,
+                                   detector=detector, required_text=inscription[1] if inscription else '',
+                                   read_text=detector.reader.read_text, **options)
+        else:
+            from .encircle import CarDetector
+            detector = CarDetector(args.detector_model or '/shared2/wrp_uav/models/owlv2-base-patch16-ensemble',
+                                   tuple(params['detector_queries']), device=args.device)
+            await asyncio.to_thread(detector._load)
+            options.update(detector=detector, cloud=cloud if args.cloud_review else None)
+            if rovers:
+                from .sign_capture import RoverPort, SignCaptureTeam
+                team = SignCaptureTeam(world, robots, {r: RoverPort(world, r) for r in rovers}, params,
+                                       events.append, **options)
+            else:
+                world.tracking_moving_target = True
+                team = EncircleTeam(world, robots, params, events.append, **options)
         team_task = asyncio.create_task(team.run(deadline))
         await asyncio.wait({team_task, world_task}, return_when=asyncio.FIRST_COMPLETED)
         world.done = True
         team_task.cancel()
-        await asyncio.gather(team_task, world_task, return_exceptions=True)
+        outcome = await asyncio.gather(team_task, world_task, return_exceptions=True)
+        summary['team_result'] = outcome[0] if not isinstance(outcome[0], BaseException) else None
+        if hasattr(detector, 'settings'):
+            summary['perception'] = detector.settings()
+        else:
+            summary['perception'] = {'weights': detector.path, 'threshold': detector.threshold,
+                                     'ov_forward_calls': detector.forward_calls, 'ov_image_inputs': detector.image_inputs,
+                                     'internvl_read_calls': 0,
+                                     'cloud_review': bool(args.cloud_review), 'cloud_image_reviews': cloud.image_calls}
+        if isinstance(outcome[0], BaseException) and not isinstance(outcome[0], asyncio.CancelledError):
+            summary['team_error'] = ''.join(traceback.format_exception(type(outcome[0]), outcome[0],
+                                                                       outcome[0].__traceback__))[-2000:]
         rep = env.result()
         summary.update(success=bool(rep.get('success')), sim_time_s=round(world.obs.time_s - t_sim0, 1), evaluator_report=rep,
-                       events=[e for e in events if e.get('what') not in ('replan', 'path')][-40:], world_error=world.error,
-                       replans=sum(1 for e in world.events if e['what'] == 'replan'))
+                       events=[e for e in events if e.get('what') not in ('replan', 'path', 'map_goal')][-40:],
+                       world_error=world.error, replans=sum(1 for e in world.events if e['what'] == 'replan'),
+                       map=next((e for e in events if e.get('what') == 'map_done'), None),
+                       map_goals=sum(1 for e in events if e.get('what') == 'map_goal'),
+                       fix_sources=dict(team.tracker.sources),
+                       marker_height_m=None if team.tracker.marker_z is None else round(team.tracker.marker_z, 2))
         if world.recorder is not None:
             world.recorder.close()
             Path(summary['record_dir'], 'result.json').write_text(json.dumps(
@@ -373,28 +471,31 @@ def main(argv=None) -> int:
     e.add_argument('--cloud-vision-url', default='http://127.0.0.1:18000/v1')
     e.add_argument('--cloud-model', default='qwen3.8-27b')
     e.add_argument('--record', action='store_true', help='record frames, poses, paths, map and team state for a video')
+    e.add_argument('--map-budget', type=float, help='cap on the whole-room mapping, simulation seconds (default min(600, 0.6 deadline))')
+    e.add_argument('--clock-step', type=float, help='gate the simulator clock: advance this many seconds per tick')
     m = sub.choices['mission']
     m.add_argument('--instruction', help='override the case task text')
-    m.add_argument('--edge-model', default='/data/wrp/models/InternVL3_5-1B-HF')
-    m.add_argument('--device', default='cuda:0')
+    from .cli import _perception_options
+    for command in (m, e):
+        _perception_options(command)
+        command.add_argument('--edge-model', help='optional local model for free-form language and scene descriptions')
+        command.add_argument('--device', default='cuda:0')
     m.add_argument('--cloud-vision-url')
     m.add_argument('--cloud-model', default='qwen3.8-27b')
     m.add_argument('--no-overview', action='store_true')
-    m.add_argument('--compact', action='store_true', help='compact cloud detection answers (faster, less accurate)')
+    m.add_argument('--compact', action='store_true', help=argparse.SUPPRESS)
     m.add_argument('--no-normalize', action='store_true', help='pass the case text to the parser unchanged')
-    m.add_argument('--overview-share', type=float, default=0.25)
+    m.add_argument('--overview-share', type=float, default=0.4)
     m.add_argument('--height', type=float, default=1.3)
     m.add_argument('--partial-outline', dest='full_outline', action='store_false',
                    help="accept photos with the subject cut by the frame (the harness default)")
     m.add_argument('--photo-max-distance', type=float, default=2.3)
     m.add_argument('--record', action='store_true', help='record frames, pose, path and LiDAR map for a review video')
+    m.add_argument('--range-source', choices=('lidar_map', 'aligned_depth'), default='lidar_map',
+                   help='subject range: camera ray against the LiDAR map (default) or a depth camera (ablation)')
     a = p.parse_args(argv)
     a.output.mkdir(parents=True, exist_ok=True)
     model = None
-    if a.cmd == 'mission':
-        from .models import InternVL
-        model = InternVL(a.edge_model, a.device)
-        model.frame_margin = 60      # the evaluator's object box is tighter-checked than a loose detection box
     for k in range(1, a.rounds + 1):
         try:
             runner = {'nav-test': lambda: nav_test(a), 'mission': lambda: mission(a, model), 'encircle': lambda: encircle(a)}[a.cmd]
@@ -406,7 +507,7 @@ def main(argv=None) -> int:
             print(json.dumps([{k: v for k, v in leg.items() if k != 'trace'} for leg in result['legs']]), flush=True)
             print(json.dumps(result['legs'][0]['trace']), flush=True)
         brief = {key: result.get(key) for key in ('success', 'sim_time_s', 'nav_state', 'time_s', 'replans', 'error',
-                                                  'obstacle_contact', 'collision_object', 'compile_error', 'tick_s')}
+                                                  'obstacle_contact', 'collision_object', 'compile_error', 'cleanup_error', 'tick_s')}
         print(json.dumps({'round': k, **brief}, ensure_ascii=False), flush=True)
     return 0
 

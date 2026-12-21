@@ -75,6 +75,7 @@ class CloudVision:
         self.url = base_url.rstrip('/') + '/chat/completions'
         self.model, self.token, self.timeout_s = model, token, timeout_s
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.image_calls = 0
 
     def _complete(self, text: str, jpeg: bytes | None, tokens: int) -> dict:
         content = [{'type': 'text', 'text': text}]
@@ -99,6 +100,8 @@ class CloudVision:
         return parsed
 
     async def complete(self, text: str, jpeg: bytes | None = None, tokens: int = 400) -> dict:
+        if jpeg is not None:
+            self.image_calls += 1
         return await asyncio.to_thread(self._complete, text, jpeg, tokens)
 
 

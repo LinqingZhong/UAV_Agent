@@ -2,7 +2,7 @@
 
   python -m uav_agent.airsim_team_video REC_DIR [--out video.mp4] [--speed 1.5] [--title TEXT]
 Layout (1600x900):
-  top left     both drone cameras; the detected ArUco marker is outlined; during the formation hold the team stops
+  top left     both drone cameras; the detected target car is outlined; during the formation hold the team stops
                requesting frames, so the last frame is shown dimmed
   bottom left  the current stage, each drone's planner state (goal slot, distance to it, range to the target, height,
                replans), the formation checks against the task's bands with the hold progress, and the decision log
@@ -30,7 +30,8 @@ COLORS = [(40, 110, 240), (225, 60, 170)]
 LIGHT = [(150, 185, 250), (245, 160, 215)]
 TARGET = (230, 50, 40)
 FOV_DEG = 85.0
-STAGES = {'takeoff': ('起飞', (110, 110, 120)), 'search': ('搜索小车：两机原地 60° 步进转向找标记', (200, 140, 30)),
+STAGES = {'takeoff': ('起飞', (110, 110, 120)),
+          'map': ('全屋建图：两机共享 LiDAR 地图，各去最近且未被对方认领的未探索边界', (120, 90, 200)), 'search': ('搜索小车：两机原地 60° 步进转向找标记', (200, 140, 30)),
           'encircle': ('围捕：两机各自规划到共享轴两侧的槽位', (40, 110, 240)),
           'hold': ('编队保持：停取图像，按预测轨迹保持', (30, 160, 80))}
 
@@ -52,7 +53,21 @@ def team_caption(e: dict) -> str | None:
         return f"两机起飞到 {e.get('height_m', 0):.2f} m（高度带中间）"
     if what == 'target_found':
         x, y = e['xy']
-        return f"看到小车标记，ArUco + 同帧深度定位 @({x:.1f}, {y:.1f}) → 开始围捕"
+        return f"检测到小车（OWLv2），视线交会 / LiDAR 地图定位 @({x:.1f}, {y:.1f}) → 开始围捕"
+    if what == 'map_goal':
+        g = e['goal']
+        return f"{e['v']}：去未探索边界 @({g[0]:.1f}, {g[1]:.1f})（剩 {e['open_clusters']} 处边界）"
+    if what == 'map_done':
+        why = '没有剩余边界' if e.get('reason') == 'no_frontier_left' else '建图时间用完'
+        seen = '，期间已看到小车' if e.get('target_seen') else ''
+        return f"全屋建图完成（{why}）：{e['seconds']:.0f} s，已测 {e['mapped_m2']:.0f} m²{seen}"
+    if what == 'target_confirmed':
+        return f"{e['v']}：检测到疑似小车 → 云端确认是任务目标"
+    if what == 'target_rejected':
+        return f"{e['v']}：检测框被云端否认（不是目标），继续找"
+    if what == 'search_move':
+        g = e['goal']
+        return f"{e['v']}：原地转一圈没看到 → 去新视点 @({g[0]:.1f}, {g[1]:.1f}) 继续找"
     if what == 'formation_hold':
         r = e.get('radii', [0, 0])
         return f"编队满足条件：半径 {r[0]:.2f} / {r[1]:.2f} m，夹角 {e.get('angle')}° → 停取图，按预测保持"
@@ -163,7 +178,7 @@ def main(argv=None) -> int:
                 if det and det.get('quad') and abs((det.get('stamp') or 0) - cam_stamp.get(v, -1)) < 0.05:
                     quad = [(x0 + qx * CAM_W, qy * CAM_H) for qx, qy in det['quad']]
                     d.polygon(quad, outline=(60, 240, 90), width=3)
-                    T.draw(d, (quad[0][0], max(30, quad[0][1] - 22)), '标记', 15, (60, 240, 90))
+                    T.draw(d, (quad[0][0], max(30, quad[0][1] - 22)), '小车（检测）', 15, (60, 240, 90))
             d.rectangle([x0, 0, x0 + 150, 26], fill=(0, 0, 0))
             T.draw(d, (x0 + 6, 3), f'{v} 相机', 17, COLORS[k])
             if holding:
@@ -191,13 +206,15 @@ def main(argv=None) -> int:
             speed = math.hypot(*st['velocity'][:2])
             if st.get('nav_state') == 'failed':
                 state = '无可行路径'
-            elif slots and stage != 'search' and math.dist(p[:2], slots[k]) < 0.35:
+            elif slots and stage not in ('search', 'map') and math.dist(p[:2], slots[k]) < 0.35:
                 state = '已到槽位，跟随'
             elif stage == 'search':
                 state = '原地转向找标记' if speed < 0.15 else '移动'
+            elif stage == 'map':
+                state = f'去未探索边界（{speed:.2f} m/s）' if speed >= 0.1 else '领取下一个边界'
             else:
                 state = f'飞向槽位{k + 1}（{speed:.2f} m/s）' if speed >= 0.1 else '规划 / 转向'
-            if slots and stage != 'search':
+            if slots and stage not in ('search', 'map'):
                 parts.append(f"{state}，离槽位 {math.dist(p[:2], slots[k]):.2f} m")
             else:
                 parts.append(state)
@@ -234,7 +251,7 @@ def main(argv=None) -> int:
                      ' / '.join(f'{r:.2f}' for r in check['radii']) + ' m' if check else '—'),
                     ('angle', f"两机相对小车夹角 ≥ {params['min_angle_deg']:g}°", f"{check['angle_deg']:.0f}°" if check else '—'),
                     ('height', f"离地高度 {hlo:g}–{hhi:g} m", ' / '.join(f'{h:.2f}' for h in check['heights']) + ' m' if check else '—'),
-                    ('marker', '两机相机都看清标记', ('保持中由评测相机判定' if holding else '是') if check and check['marker']
+                    ('marker', '两机相机都看到小车', ('保持中由评测相机判定' if holding else '是') if check and check['marker']
                      else ('否' if check else '—'))]
         for k, (key, req, val) in enumerate(rows):
             yy = y + 34 + k * 24
@@ -288,13 +305,17 @@ def main(argv=None) -> int:
             cx, cy = px(*target['xy'])
             for r in params['radius_m']:
                 d.ellipse([cx - r * scale, cy - r * scale, cx + r * scale, cy + r * scale], outline=(60, 170, 90), width=1)
+        for fx, fy, n in team.get('frontier') or []:     # open frontier clusters while mapping
+            fu, fw = px(fx, fy)
+            r = 3 + min(6, n / 6)
+            d.ellipse([fu - r, fw - r, fu + r, fw + r], fill=(245, 165, 40), outline=(120, 70, 0))
         trail = team.get('trail') or []
         if len(trail) > 1:
             d.line([px(*q) for q in trail], fill=(240, 140, 130), width=2)
         for k, v in enumerate(names):
             if len(tracks[v]) > 1:
                 d.line([px(*q) for q in tracks[v]], fill=COLORS[k], width=2)
-        if target and team.get('axis') and stage != 'search':
+        if target and team.get('axis') and stage not in ('search', 'map'):
             cx, cy = px(*target['xy'])
             ax, ay = team['axis']
             far = 3.2
@@ -309,7 +330,7 @@ def main(argv=None) -> int:
             if st.get('goal') and st.get('nav_state') not in ('arrived', None):
                 gu, gw = px(*st['goal'][:2])
                 d.rectangle([gu - 5, gw - 5, gu + 5, gw + 5], outline=COLORS[k], width=2)
-        if slots and stage != 'search':
+        if slots and stage not in ('search', 'map'):
             for k, q in enumerate(slots):
                 su, sw = px(*q)
                 d.ellipse([su - 10, sw - 10, su + 10, sw + 10], outline=COLORS[k], width=3)
@@ -338,7 +359,7 @@ def main(argv=None) -> int:
         ly = H - 62
         items = [(COLORS[0], 'Drone_1 航迹 / 当前路径（浅色）'), (COLORS[1], 'Drone_2 航迹 / 当前路径（浅色）'),
                  (TARGET, '小车估计位置 / 轨迹 / 速度'), ((60, 170, 90), '要求半径环 1.5–2.5 m'),
-                 ((120, 120, 130), '共享轴（虚线），圆圈=槽位'), ((150, 185, 250), '扇形 = 相机视野')]
+                 ((120, 120, 130), '共享轴（虚线），圆圈=槽位'), ((245, 165, 40), '未探索边界（建图阶段）')]
         for k, (c, text) in enumerate(items):
             x = LW + 15 + (k % 2) * 310
             yy = ly + (k // 2) * 20

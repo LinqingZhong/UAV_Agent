@@ -28,7 +28,12 @@
       "return_battery_threshold": 0.20
     }
   ],
-  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "edge": {"device": "cuda:0"},
+  "open_vocabulary": {
+    "model_path": "D:/models/owlv2-base-patch16-ensemble",
+    "queries": {"一颗绿色的树": ["a green tree"], "一颗红色的树": ["a red tree"]}
+  },
+  "cloud_review": false,
   "_comments": {
     "mission": "自然语言任务配置。",
     "mission.instruction": "必填，最多 1600 字符。按执行顺序写明目标、拍摄要求和返航要求。",
@@ -59,9 +64,11 @@
     "robots[].return_battery_threshold": "触发停止探索并返航的电量比例，与时间预留独立。可省略，默认 0.20 或更高的 min_battery，最大为 1。",
     "robots[].waypoint_timeout_s": "可选，单个航点的等待时限，单位秒。默认 25，范围 1–120。",
     "robots[].camera_horizontal_fov_deg": "可选，相机水平视场角，单位度。默认 72，范围为 1 到小于 180。",
-    "edge": "本机视觉语言模型配置。",
-    "edge.model_path": "必填，已下载到本机的 InternVL 模型目录。",
+    "edge": "端侧推理设备配置。",
+    "edge.model_path": "可选，为开放式场景描述配置辅助模型。",
     "edge.device": "模型运行设备。可省略，默认 cuda:0。也可指定其他 CUDA 设备，例如 cuda:1，或使用 cpu。",
-    "open_vocabulary": "可选的 OWLv2 检测配置，省略时由本机模型处理视觉识别。启用时填入 model_path，可另设 device（默认 cuda:0）、threshold（默认 0.18）和 queries（目标名称到检测词列表的映射）。"
+    "open_vocabulary": "端侧检测默认使用 OWLv2 Base Patch16 Ensemble。可用 model_path 或 UAV_OV_MODEL_PATH 指定权重目录。可按需配置 device、threshold、thresholds（按查询短语）和 queries（目标名称到查询短语列表）。",
+    "open_vocabulary.ocr_model_path": "仅当任务要求核对文字且有候选框时读图。默认复用 edge.model_path 指定的 InternVL，或使用与 OWLv2 并列的 InternVL3_5-1B-HF。也可用 UAV_OCR_MODEL_PATH 指定。",
+    "cloud_review": "默认 false。设为 true 并配置 cloud_vision.base_url 和 model 时，才发候选区域给云端做图像复核。指令明确指定的牌面文字仍在端侧辨读。"
   }
 }

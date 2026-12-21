@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .cli import _configured_vision, _perception_options
 from .instruction_agent import InstructionAgent
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox
@@ -144,6 +145,9 @@ async def run_viewer(args: argparse.Namespace) -> None:
                'map_radius_m': (min(scene.map_radius_m, 2.5) if mission.map_limited else
                                 scene.map_radius_m if math.isfinite(scene.map_radius_m) else None)}
     model = InternVL(args.edge_model, args.device)
+    detector, _ = _configured_vision({'edge': {'model_path': args.edge_model, 'device': args.device},
+                                      'cloud_vision': {'base_url': args.cloud_vision_url, 'model': args.cloud_model},
+                                      'overview': False}, args)
     start_event = asyncio.Event()
     viewer = Viewer(args.port, start_event)
     try:
@@ -157,7 +161,7 @@ async def run_viewer(args: argparse.Namespace) -> None:
             room = RoomRobot(mission, scene=scene, step_s=args.step_s)
             profile = RobotProfile('SIM-01', frozenset({'camera', 'map3d', 'waypoint', 'flight'}), frozenset({'room_sim'}))
             agent = InstructionAgent(RobotSkills(room, profile, mission), model, PlanInbox(Assignment(1, 'execute')),
-                                     memory, trace_views=True)
+                                     memory, trace_views=True, open_detector=detector)
             task = asyncio.create_task(agent.run())
             try:
                 while not task.done():
@@ -183,6 +187,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='View an autonomous indoor simulation in the local browser')
     parser.add_argument('--edge-model', required=True)
     parser.add_argument('--device', default='cuda:0')
+    _perception_options(parser)
+    parser.add_argument('--cloud-vision-url')
+    parser.add_argument('--cloud-model', default='qwen3.8-27b')
     parser.add_argument('--port', type=int, default=8784)
     parser.add_argument('--scene', choices=SCENES, default='dense')
     parser.add_argument('--map-limited', action='store_true', help='omit mission bounds and use observed free space')

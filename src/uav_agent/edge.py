@@ -19,8 +19,10 @@ class PlanChanged(Exception):
 class EdgeAgent:
     """System 1 search loop. System 2 may replace the assignment while a skill is running."""
 
-    def __init__(self, skills: RobotSkills, model: EdgeModel, inbox: PlanInbox, memory: MissionMemory):
+    def __init__(self, skills: RobotSkills, model: EdgeModel, inbox: PlanInbox, memory: MissionMemory, *,
+                 open_detector=None):
         self.skills, self.model, self.inbox, self.memory = skills, model, inbox, memory
+        self.open_detector = open_detector
         self.device, self.mission = skills.profile.id, skills.mission
         self.covered: set[str] = set()
         self.failures: Counter[str] = Counter()
@@ -45,6 +47,7 @@ class EdgeAgent:
             'device': self.device, 'revision': self.inbox.current.revision, 'status': self.status,
             'active_waypoint': self.active, 'covered': sorted(self.covered),
             'failed': dict(self.failures), 'state': self.last_state, 'evidence': self.evidence,
+            **({'perception': self.open_detector.settings()} if hasattr(self.open_detector, 'settings') else {}),
             'assignment': list(self.inbox.current.viewpoints), 'cleanup': self.cleanup, 'error': self.error,
             **self.memory.context(self.device, recent),
         }
@@ -101,7 +104,8 @@ class EdgeAgent:
             selected = await self._current(self.model.select(self.mission.target, choices, context), plan)
             if selected not in remaining:
                 raise ValueError('selected waypoint is outside the current assignment')
-            self.record('select', plan.revision, waypoint=selected, source='edge_model')
+            self.record('select', plan.revision, waypoint=selected,
+                        source=getattr(self.model, 'choice_source', 'edge_model'))
             return selected
         except ValueError as exc:
             selected = choices[0]['id']
@@ -209,6 +213,8 @@ class EdgeAgent:
         self.record(event, plan.revision, waypoint=waypoint.id, state=self.last_state)
 
     async def _detect_target(self, target: str, observation: Observation) -> Detection:
+        if self.open_detector is not None:
+            return await self.open_detector.recognize(target, observation)
         return await self.model.detect(target, observation)
 
     async def _inspect(self, plan: Assignment, id_: str, target: str | None = None, *, detector=None, prechecked=None,
@@ -251,6 +257,8 @@ class EdgeAgent:
                             'odom_epoch': observation.epoch,
                             'subject_depth_m': observation.subject_depth_m(detected.box),
                             'visual_check': detected.detail[:120]}
+                if observation.ranger is not None and not observation.metadata.get('aligned_depth_mm'):
+                    evidence['range_voxel_m'] = observation.ranger.voxel
                 self.record('observation', plan.revision, **evidence, model_latency_s=round(latency, 3), prefetched=bool(ready),
                             camera_request_s=observation.metadata.get('request_elapsed_s'),
                             confirmed=detected.confirmed, uncertain=detected.uncertain, reframe=detected.reframe,

@@ -10,7 +10,7 @@ import numpy as np
 
 from .free_space import FreeSpace
 from .frontier import FrontierMap
-from .mission import InstructionMission, MissionFrame, Waypoint, point3
+from .mission import InstructionMission, MissionFrame, Waypoint, number, point3
 from .robot import SkillError, segment_distance
 
 
@@ -156,6 +156,10 @@ class ExplorationMap:
         height = round(current[2] if search_height is None else search_height, 3)
         obstacles = self._obstacles(frame, local_map)
         search_radius = math.ceil(self.mission.max_leg_m / step) + 1
+        # Leave the planner's full manoeuvring margin at an exploration stop. In transit
+        # the backend can follow a curved, footprint-checked route through the live map.
+        viewpoint_clearance = max(self.mission.clearance_m, number(local_map.get('planner_radius_m', 0),
+                                                                   'planner_radius_m'))
         grid_trace = [] if trace is not None else None
         score_trace = {}
 
@@ -170,7 +174,7 @@ class ExplorationMap:
             if not len(obstacles):
                 return True, None
             clearance = float(np.linalg.norm(obstacles - endpoint, axis=1).min())
-            return clearance >= self.mission.clearance_m, round(clearance, 2)
+            return clearance >= viewpoint_clearance, round(clearance, 2)
 
         def neighbors(origin: tuple[float, float, float], diagnostics: list | None = None):
             start = self.cell(origin)
@@ -341,9 +345,12 @@ class ExplorationMap:
                         if best < remaining:
                             return finish([view(grid, transit=True)], 'frontier_transit')
 
-        candidates = [view(grid) for grid in near if grid not in self.visited]
-        if exploring_frontiers:
-            candidates = [candidate for candidate in candidates if candidate.new_visible_cells > 0]
+        @lru_cache(maxsize=None)
+        def new_view(grid: tuple[int, int]) -> CandidateView | None:
+            candidate = view(grid)
+            return candidate if not exploring_frontiers or candidate.new_visible_cells > 0 else None
+
+        candidates = [candidate for grid in near if grid not in self.visited and (candidate := new_view(grid))]
         candidates.sort(key=lambda view: -view.priority)
         ranked = [candidate.context() for candidate in candidates] if trace is not None else None
 
@@ -401,10 +408,12 @@ class ExplorationMap:
             visited_with_route.append((grid, first_hop))
             adjacent = self.observed_neighbors.get(grid, ()) if free_space else neighbors(position(grid))
             for neighbor in adjacent:
-                if neighbor in self.unreachable:
+                if self.retry_after.get(neighbor, 0) > now or not clear(neighbor)[0]:
                     continue
                 if neighbor not in self.visited:
-                    return finish([view(first_hop, transit=True)], 'transit_to_frontier')
+                    if new_view(neighbor) is not None:
+                        return finish([view(first_hop, transit=True)], 'transit_to_frontier')
+                    continue
                 if neighbor not in seen:
                     seen.add(neighbor)
                     pending.append((neighbor, first_hop))
