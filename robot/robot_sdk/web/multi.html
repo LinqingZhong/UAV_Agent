@@ -95,7 +95,7 @@
       <section id="survey-panel" class="panel map-panel survey-panel" hidden>
         <h3>保存地图与航点</h3>
         <div class="survey-controls">
-          <label>无人机 <select id="survey-device"><option value="">请选择</option></select></label>
+          <label>设备 <select id="survey-device"><option value="">请选择</option></select></label>
           <button id="survey-start" class="button" type="button" disabled>开始建图</button>
           <label id="survey-name-field" hidden>地图名称 <input id="survey-name" type="text" maxlength="60" placeholder="留空按时间命名"></label>
           <button id="survey-finish" class="button" type="button" disabled>结束并保存</button>
@@ -104,10 +104,10 @@
           <input id="survey-file" type="file" accept=".uavmap" hidden>
           <a id="survey-download" href="#" download hidden>下载地图</a>
         </div>
-        <p id="survey-status" class="muted" role="status">选择已连接的 OWL 开始建图，或导入已有地图。</p>
+        <p id="survey-status" class="muted" role="status">选择已连接的设备开始建图，或导入已有地图。</p>
         <p id="survey-saved-path" class="muted" role="status" hidden></p>
         <div id="survey-view" hidden>
-          <canvas id="survey-3d" aria-label="保存的三维地图和已定位无人机"></canvas>
+          <canvas id="survey-3d" aria-label="保存的三维地图和已定位设备"></canvas>
           <div class="survey-controls">
             <label>地图高度 <input id="survey-height" type="number" step="0.1" min="-1000" max="1000" placeholder="当前高度"> m</label>
           </div>
@@ -183,6 +183,7 @@
     <article class="panel individual-card">
       <div class="panel-header">
         <div class="device-label"><i class="device-dot"></i><h3></h3></div>
+        <button type="button" class="button stop go2-stop" hidden>停止移动</button>
         <div class="header-actions flight-buttons">
           <label class="height-label">高度 <input aria-label="起飞高度" type="number" min=".5" max="2.5" step=".1" value="1.0"> m</label>
           <button type="button" class="button primary" data-flight="takeoff">起飞</button>

@@ -16,7 +16,7 @@ from .instruction_agent import InstructionAgent
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox
 from .models import InternVL
-from .simulation import SCENES, FixtureModel, RoomRobot, simulation_skills
+from .simulation import SCENES, FixtureModel, Go2RoomRobot, RoomRobot, simulation_skills
 
 PAGE = Path(__file__).with_name('simulation_viewer.html')
 ACTIVE_EVENTS = {
@@ -162,6 +162,10 @@ async def publish_run(
 
 async def run_viewer(args: argparse.Namespace) -> None:
     scene = SCENES[args.scene]
+    ground = getattr(args, 'robot', 'owl') == 'go2'
+    room_type = Go2RoomRobot if ground else RoomRobot
+    if ground and args.edge_model:
+        raise ValueError('Go2 uses explicit ground instructions')
     spec = {
         'instruction': args.instruction,
         'exploration': {'max_actions': args.max_actions, 'strategy': args.exploration_strategy},
@@ -189,19 +193,23 @@ async def run_viewer(args: argparse.Namespace) -> None:
     viewer = Viewer(args.port, start_event)
     try:
         print(f'http://127.0.0.1:{viewer.server.server_port}/', flush=True)
-        await publish_run(viewer, RoomRobot(mission, scene=scene), None, context, 'ready')
+        await publish_run(viewer, room_type(mission, scene=scene), None, context, 'ready')
         while True:
             await start_event.wait()
             start_event.clear()
             stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
             memory = MissionMemory(args.output / stamp)
-            room = RoomRobot(mission, scene=scene, step_s=args.step_s)
-            agent = InstructionAgent(
-                simulation_skills(room, 'SIM-01', memory.directory),
-                model,
-                PlanInbox(Assignment(1, 'execute')),
-                memory,
-                trace_views=True,
+            room = room_type(mission, scene=scene, step_s=args.step_s)
+            agent = (
+                room.agent(memory)
+                if ground
+                else InstructionAgent(
+                    simulation_skills(room, 'SIM-01', memory.directory),
+                    model,
+                    PlanInbox(Assignment(1, 'execute')),
+                    memory,
+                    trace_views=True,
+                )
             )
             task = asyncio.create_task(agent.run())
             try:
@@ -247,17 +255,23 @@ if __name__ == '__main__':
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--port', type=int, default=8784)
     parser.add_argument('--scene', choices=SCENES, default='dense')
+    parser.add_argument('--robot', choices=('owl', 'go2'), default='owl')
     parser.add_argument(
         '--map-limited', action='store_true', help='omit mission bounds and use observed free space'
     )
     parser.add_argument('--max-actions', type=int, default=36)
     parser.add_argument('--exploration-strategy', choices=('heuristic', 'frontier'), default='heuristic')
     parser.add_argument('--step-s', type=float, default=0.075)
-    parser.add_argument(
-        '--instruction', default='Find a blue water bottle, then return to the starting point and land.'
-    )
+    parser.add_argument('--instruction')
     parser.add_argument('--output', type=Path, default=Path('outputs/harness'))
     try:
-        asyncio.run(run_viewer(parser.parse_args()))
+        options = parser.parse_args()
+        if not options.instruction:
+            options.instruction = (
+                '导航到(2,0)，拍照，返回起点'
+                if options.robot == 'go2'
+                else 'Find a blue water bottle, then return to the starting point and land.'
+            )
+        asyncio.run(run_viewer(options))
     except KeyboardInterrupt:
         pass

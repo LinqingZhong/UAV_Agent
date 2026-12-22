@@ -44,7 +44,7 @@ def resolve_instruction(instruction, subjects, device_id, devices):
     if len(mentioned) > 1 or MULTI.search(instruction):
         raise Clarification('此指令入口对应一台设备；请分别提交各机指令，或使用多机批量任务接口。')
     if mentioned and device_id not in mentioned:
-        raise Clarification('指令中的无人机与所选执行设备不一致。')
+        raise Clarification('指令中的设备与所选执行设备不一致。')
     if not REFERENCE.search(instruction):
         return instruction
     if len(subjects) != 1:
@@ -78,17 +78,18 @@ class RunControl:
 class AgentConsole:
     def __init__(self, fleet, paths, root, *, load_profile=None, client_factory=RobotClient):
         if load_profile is None:
-            from uav_agent.web_mission import WebProfile
+            from uav_agent.web_mission import load_web_profile
 
-            load_profile = WebProfile
+            load_profile = load_web_profile
         self.fleet = fleet
         self.profiles = {}
         models = {}
         for path in paths:
             profile = load_profile(path, models)
             device = fleet.devices.get(profile.device)
-            if device is None or device.provider != 'owl' or profile.device in self.profiles:
-                raise ValueError(f'{profile.device} 必须是设备清单中的 OWL，且只能配置一次')
+            expected = 'go2' if getattr(profile, 'ground', False) else 'owl'
+            if device is None or device.provider != expected or profile.device in self.profiles:
+                raise ValueError(f'{profile.device} 必须是设备清单中的 {expected.upper()}，且只能配置一次')
             self.profiles[profile.device] = profile
         self.vision_tunnel = None
         self.previews = {}
@@ -107,6 +108,9 @@ class AgentConsole:
                 fleet.devices[active['device']].agent_run = active['id']
         self.monitor = threading.Thread(target=self._monitor, daemon=True, name='agent-recovery')
         self.monitor.start()
+
+    def _ground(self, device):
+        return getattr(self.fleet.devices.get(device), 'provider', None) == 'go2'
 
     def fleet_vision(self):
         """Read-only connection status, without profile URLs or credentials."""
@@ -144,7 +148,7 @@ class AgentConsole:
             or any(not isinstance(device, str) or device not in self.profiles for device in devices)
             or len(set(devices)) != len(devices)
         ):
-            raise ValueError('请选择一台或多台已配置的 OWL')
+            raise ValueError('请选择一台或多台已配置的设备')
         with self.lock:
             return self.history.create_session(devices)
 
@@ -178,7 +182,11 @@ class AgentConsole:
             ):
                 raise ValueError('该设备执行线程尚未退出')
             run = self.history.add_run(
-                session_id, request_id, device_id, instruction.strip(), 'owlv2_then_qwen'
+                session_id,
+                request_id,
+                device_id,
+                instruction.strip(),
+                'go2' if self._ground(device_id) else 'owlv2_then_qwen',
             )
             control = self.controls[run['id']] = RunControl(present=time.monotonic())
             control.worker = threading.Thread(
@@ -192,6 +200,8 @@ class AgentConsole:
             raise ValueError('未知的任务控制请求')
         with self.lock:
             run = self.history.run(run_id)
+            if intent == 'land' and self._ground(run['device']):
+                raise ValueError('Go2 不支持降落，请使用中止')
             if run != self.history.active(run['device']):
                 return run
             if run['intent'] == 'land' or (run['intent'] == 'stop' and intent == 'stop'):
@@ -260,7 +270,7 @@ class AgentConsole:
                 ):
                     raise FleetError('设备正在执行其他动作')
                 device.agent_run = run['id']
-                if device.link.sdk_lease is None:
+                if device.provider == 'owl' and device.link.sdk_lease is None:
                     device.link.hold_sdk()
             return (device.link.host, device.link.port, device.link.token), device.link.min_takeoff_battery
 
@@ -276,7 +286,8 @@ class AgentConsole:
         if device is not None:
             with device.lock:
                 if device.agent_run == run['id']:
-                    device.link.release_sdk()
+                    if device.provider == 'owl':
+                        device.link.release_sdk()
                     device.agent_run = None
 
     def _update(self, run_id, **fields):
@@ -305,6 +316,7 @@ class AgentConsole:
         control = self.controls[run_id]
         endpoint, sdk_minimum = self._endpoint(run, reserve=True)
         profile = self.profiles[device_id]
+        ground = self._ground(device_id)
         agent = profile.agent(endpoint, run_id, instruction, memory)
         client = agent.skills.robot.client
         client.agent_interrupted = lambda: control.stop_requested.is_set() or control.unknown.is_set()
@@ -313,12 +325,18 @@ class AgentConsole:
             await asyncio.to_thread(verify_operator_api, client)
             if (await asyncio.to_thread(client.health)).get('agent_link_api') != 1:
                 raise ValueError('机上 SDK 不支持普通 Agent 任务失联降落')
-            state = await asyncio.to_thread(client.state)
-            self._check_state(state, minimum)
-            await prepare(agent)
+            if ground:
+                state = await agent.prepare()
+            else:
+                state = await asyncio.to_thread(client.state)
+                self._check_state(state, minimum)
+                await prepare(agent)
             memory.record(device_id, 1, 'web_plan', steps=[step.as_record() for step in agent.steps])
             fresh = await asyncio.to_thread(client.state)
-            self._check_state(fresh, minimum)
+            if ground:
+                agent.check(fresh)
+            else:
+                self._check_state(fresh, minimum)
             context_keys = ('localization_session', 'odom_epoch', 'odom_frame')
             if any(state.get(key) != fresh.get(key) for key in context_keys):
                 raise ValueError('定位会话在预检期间变化，请重新发送指令')
@@ -334,7 +352,7 @@ class AgentConsole:
                 await asyncio.sleep(0.05)
             with self.lock:
                 if not control.presence_sequence or time.monotonic() - control.present >= 1.5:
-                    raise ValueError('未收到页面心跳，保持锁桨')
+                    raise ValueError('未收到页面心跳，保持停止' if ground else '未收到页面心跳，保持锁桨')
             with self.lock:
                 if self.history.run(run_id)['intent']:
                     return 'cancelled', None
@@ -356,6 +374,15 @@ class AgentConsole:
                 control.heartbeat_client = heartbeat
                 control.link_watch = True
                 self.wake.set()
+            if ground:
+                # Only an actual browser pulse can open the motion gate.
+                deadline = time.monotonic() + 1.4
+                while not control.acknowledged:
+                    if control.stop_requested.is_set():
+                        return 'cancelled', None
+                    if time.monotonic() >= deadline:
+                        raise ValueError('Go2 未收到有效页面心跳')
+                    await asyncio.sleep(0.04)
             with self.lock:
                 if self.history.run(run_id)['intent']:
                     return 'cancelled', None
@@ -444,7 +471,10 @@ class AgentConsole:
                 if (remote.get('link_watch') or {}).get('expired'):
                     self._link_landing(latest, control, 'heartbeat_timeout')
                     result, error = 'cancelled', None
-            release_grounded(client)
+            if self._ground(latest['device']):
+                client.operator('release')
+            else:
+                release_grounded(client)
             self._release_local(latest)
             self._update(run_id, acquired=0, status=result, error=error)
         except (FleetError, RobotClientError, OSError, ValueError) as exc:
@@ -530,7 +560,7 @@ class AgentConsole:
             now = time.monotonic()
             self._operator_event(
                 run,
-                'web_link_landing',
+                'web_link_stop' if self._ground(run['device']) else 'web_link_landing',
                 reason=reason,
                 page_age_s=round(now - control.present, 3) if control.present else None,
                 last_page_visibility=control.page_visibility,
@@ -551,7 +581,7 @@ class AgentConsole:
                 fields = {}
                 if control.link_watch:
                     control.stop_requested.set()
-                    fields['intent'] = 'land'
+                    fields['intent'] = 'stop' if self._ground(run['device']) else 'land'
                 self.history.update(run['id'], status='unverified', error=f'状态未确认 · {exc}', **fields)
             if control.link_watch and not run['intent']:
                 self._link_landing(run, control, 'sdk_unavailable')
@@ -590,15 +620,23 @@ class AgentConsole:
         if (remote.get('link_watch') or {}).get('expired'):
             control.stop_requested.set()
             control.unknown.set()
-            if run['intent'] != 'land':
-                self._update(run['id'], intent='land', error=remote.get('error'))
+            intent = 'stop' if self._ground(run['device']) else 'land'
+            if run['intent'] != intent:
+                self._update(run['id'], intent=intent, error=remote.get('error'))
                 self._link_landing(run, control, 'heartbeat_timeout')
-                run = dict(run, intent='land')
+                run = dict(run, intent=intent)
         if phase == 'running' and executing and not run['intent']:
             return
         state = client.state()
         if phase in ('stopping', 'landing'):
             self._update(run['id'], status=phase, error=None)
+        elif self._ground(run['device']) and not executing and state.get('motion_active') is False:
+            client.operator('release')
+            self._release_local(run)
+            self._update(
+                run['id'], status='cancelled' if run['intent'] else 'interrupted', acquired=0, error=None
+            )
+            self._operator_event(run, 'web_operator_stopped')
         elif OperatorControl.grounded(state) and not executing:
             release_grounded(client, state)
             self._release_local(run)

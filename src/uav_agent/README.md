@@ -1,5 +1,11 @@
 # Agent harness
 
+For Unitree Go2, see the [ground profile and validation guide](../../robot/deploy/go2/README.md).
+Use `python -m uav_agent simulate --robot go2 --instruction 'goto(2,0),photo'` with
+`PYTHONPATH` set to include both `src` and `robot`. The Go2 runner reuses the room, map skills,
+task history and SDK client. It accepts explicit local instructions without a cloud model.
+The default simulator and live OWL profiles retain their flight behavior.
+
 System 1 interprets an `instruction` into robot skills such as exploring, inspecting, moving, turning, checking status, returning and landing. Autonomous exploration generates candidate views using the current pose, local occupancy and observed coverage. System 0 exposes the existing robot SDK contract. An OWL must expose the EGO Planner backend for the stock live profile. Ground robots can use the same waypoint, status, camera and map interfaces with a profile that omits `flight`.
 
 System 2 continues to coordinate the legacy multi-robot search mode, which uses named search areas and revisioned assignments. Each natural-language instruction runs on one local System 1 agent. The console can run several devices concurrently. The new cooperative harness assigns registered, separated regions to these existing agents; see [multi-robot architecture and validation](../../docs/MULTI_ROBOT.md).

@@ -326,7 +326,8 @@ function updateDevice(device) {
     connect: (device.can_start && device.sdk) || device.enabled,
     sdk: backendPending || !device.linked || !device.can_start
       || (device.sdk && device.online && (device.landed_state !== 1 || device.armed)),
-    control: backendPending || !device.controllable || (!device.enabled && (!device.online || !device.localised)),
+    control: backendPending || !device.controllable || (!device.enabled && (!device.online || !device.localised
+      || (device.provider === "go2" && !device.motion_ready))),
   };
   for (const [action, button] of switches) {
     button.setAttribute("aria-checked", states[action]);
@@ -353,7 +354,10 @@ function updateDevice(device) {
   $(".device-state", node).textContent = device.kind === "drone" ? "无人机" : device.kind === "dog" ? "机器狗" : device.kind;
   const battery = Number.isFinite(device.battery) ? `${Math.round(device.battery * 100)}%` : "";
   $(".device-status", node).textContent = busy ? "处理中…" : device.online
-    ? [device.mode, battery, device.localised ? "" : "定位异常", device.armed ? "飞控已解锁" : ""].filter(Boolean).join(" · ")
+    ? [device.mode, battery, device.localised ? "" : "定位异常", device.armed ? "飞控已解锁" : "",
+      device.provider === "go2" ? (device.avoidance_enabled ? "避障开" : "避障未确认") : "",
+      device.motor_temperatures_c?.length ? "最高 " + Math.max(...device.motor_temperatures_c) + "°C" : "",
+      device.motion_blocked].filter(Boolean).join(" · ")
     : device.linked ? (device.sdk ? "等待 SDK 遥测" : "已连接 · SDK 未运行") : "未连接";
   // Older services retain transport errors even after telemetry has recovered.
   const note = device.agent_busy ? "Agent 任务占用设备，请在 Agent 页面中止或降落。"
@@ -385,6 +389,14 @@ function makeIndividual(device) {
   $(".individual-camera", root).append(camera);
   const controls = makeControls(device.id);
   $(".individual-controls", root).append(controls.root);
+  if (device.provider === "go2") {
+    const stop = $(".go2-stop", root);
+    stop.hidden = false;
+    stop.addEventListener("click", () => {
+      clearInputs();
+      perform("hover", [device.id]);
+    });
+  }
   for (const button of root.querySelectorAll("[data-flight]")) {
     button.addEventListener("click", () => {
       clearInputs();
@@ -401,13 +413,16 @@ function updateIndividual(device) {
   const { root, camera, controls } = individualCards.get(device.id);
   const flight = device.capabilities.includes("flight");
   $(".flight-buttons", root).hidden = !flight;
+  if (device.provider === "go2") {
+    $(".go2-stop", root).disabled = !device.sdk || device.agent_busy || pending.has(device.id);
+  }
   for (const button of root.querySelectorAll("[data-flight]")) {
     button.disabled = pending.has(device.id) || (button.dataset.flight === "takeoff"
       ? !canTakeoff(device)
       : !device.armed);
   }
   const jobs = { takeoff: "起飞", hover: "停止移动", move_by: "航点", land: "降落", land_smooth: "平稳降落" };
-  const jobText = { running: "执行中", done: "完成", error: "失败" };
+  const jobText = { running: "执行中", done: "完成", cancelled: "已中止", error: "失败" };
   const waypointAcknowledged = device.job?.op === "move_by" && device.job.status === "done";
   $(".individual-status", root).textContent = device.job
     ? `${jobs[device.job.op] || device.job.op} · ${waypointAcknowledged ? "SDK 已回执" : (jobText[device.job.status] || device.job.status)}`

@@ -51,6 +51,14 @@ def sdk_endpoint(
                 raise FleetError('start the deployed SDK for this device in the fleet console first')
         except FleetError as exc:
             raise FleetError(f'{device} · {exc}') from exc
+    elif provider == 'go2':
+        from robot_sdk.go2.link import Go2Link
+
+        if raw.get('kind') != 'go2':
+            raise ValueError('Go2 connections require a Go2 profile')
+        link = Go2Link(spec)
+        connections.callback(link.close)
+        link.open()
     elif provider == 'http':
         link = HttpLink(spec)
         connections.callback(link.close)

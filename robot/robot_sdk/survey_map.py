@@ -240,6 +240,15 @@ class SavedMap:
     def _preview_cells(cells):
         return _centers(cells[:: max(1, math.ceil(len(cells) / 12000))], CELL_M)[:, :2].tolist()
 
+    def check_ground_target(self, point):
+        # Body-height XY goal. Keep the observed floor out of the obstacle slice.
+        if tuple(cell_keys(point)) not in self.free:
+            raise ValueError('目标位置没有已观测空闲体素')
+        offsets = self.points - np.asarray(point)
+        near = np.hypot(offsets[:, 0], offsets[:, 1]) <= 0.40
+        if np.any(near & (offsets[:, 2] > -0.22) & (offsets[:, 2] < 0.35)):
+            raise ValueError('Go2 航点附近有障碍物')
+
     def check_target(self, point):
         center = tuple(cell_keys(point))
         if any((center[0], center[1], center[2] + offset) not in self.free for offset in (-1, 0, 1)):

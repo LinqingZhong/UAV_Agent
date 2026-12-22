@@ -29,8 +29,9 @@ def heading(transform):
 
 
 class Registrar:
-    def __init__(self, points, *, free=None):
+    def __init__(self, points, *, free=None, ground=False):
         self.points = np.asarray(points)
+        self.ground = ground
         self.free = free - frozenset(map(tuple, cell_keys(self.points))) if free else frozenset()
         self._tiles = None
         self.o3d = None
@@ -112,6 +113,17 @@ class Registrar:
     def acceptable(result):
         return result.fitness >= MIN_FITNESS and result.inlier_rmse <= MAX_RMSE_M
 
+    @staticmethod
+    def structure_matches(source, target, matches):
+        """Flat indoor ground scans need spatially distributed matches above the floor."""
+        raised = source[:, 2] > np.quantile(source[:, 2], 0.10) + 0.16
+        mapped = target[:, 2] > np.quantile(target[:, 2], 0.10) + 0.16
+        pairs = matches[raised[matches[:, 0]] & mapped[matches[:, 1]]]
+        if len(pairs) < max(24, 0.40 * np.count_nonzero(raised)):
+            return False
+        spread = np.ptp(target[np.unique(pairs[:, 1]), :2], axis=0)
+        return np.linalg.norm(spread) >= 0.8
+
     def refine(self, points, initial, *, max_shift=None):
         center = np.median(points, axis=0)
         nearby = np.linalg.norm(points - center, axis=1) <= 7.0
@@ -141,6 +153,10 @@ class Registrar:
         if not self.acceptable(score):
             return None
         matches = np.asarray(score.correspondence_set)
+        if self.ground and not self.structure_matches(
+            np.asarray(source.points), np.asarray(target.points), matches
+        ):
+            return None
         normals = np.asarray(target.normals)[matches[:, 1]]
         # Reject a single wall or a straight corridor with no constraint along its axis.
         spread = np.linalg.eigvalsh(normals[:, :2].T @ normals[:, :2] / len(normals))

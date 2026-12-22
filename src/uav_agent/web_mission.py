@@ -12,10 +12,23 @@ from .mission import Assignment, InstructionMission, PlanInbox
 from .robot import RobotSkills, SdkRobot, SkillError
 
 
+def load_web_profile(path: Path, models: dict):
+    config = read_json(path)
+    robots = config.get('robots')
+    if isinstance(robots, list) and len(robots) == 1 and robots[0].get('kind') == 'go2':
+        from .go2 import Go2Profile
+
+        if 'host' in robots[0]:
+            raise ValueError('Go2 web profiles must reference a fleet device')
+        return Go2Profile(path, config)
+    return WebProfile(path, models, config=config)
+
+
 class WebProfile:
-    def __init__(self, path: Path, models: dict):
+    def __init__(self, path: Path, models: dict, *, config=None):
         self.path = path.resolve()
-        config = read_json(path)
+        if config is None:
+            config = read_json(path)
         robots = config['robots']
         if not isinstance(robots, list) or len(robots) != 1:
             raise ValueError(f'{path.name} needs one OWL profile')

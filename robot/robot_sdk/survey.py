@@ -58,14 +58,14 @@ class Survey:
         if (
             not isinstance(id_, str)
             or id_ not in self.devices
-            or self.devices[id_].provider not in ('owl', 'demo')
+            or self.devices[id_].provider not in ('owl', 'demo', 'go2')
         ):
-            raise ValueError('请选择一台 OWL')
+            raise ValueError('请选择支持建图的设备')
         return self.devices[id_]
 
     def wants_scan(self, device):
         with self.lock:
-            if device.provider not in ('owl', 'demo'):
+            if device.provider not in ('owl', 'demo', 'go2'):
                 return False
             if self.capture:
                 return self.capture.device == device.id and self.capture.stop_reason is None
@@ -175,7 +175,7 @@ class Survey:
             state = device.state or {}
             context = state_context(state)
             if not device.linked or not state.get('localisation_ok') or context is None:
-                raise ValueError('需要已连接、具备雷达扫描接口且定位可用的 OWL')
+                raise ValueError('需要已连接、具备雷达扫描接口且定位可用的设备')
             self.capture = Capture(id_)
             self.capture.context = context
 
@@ -280,6 +280,16 @@ class Survey:
 
     @staticmethod
     def _can_navigate(device, state):
+        if getattr(device, 'provider', None) == 'go2':
+            return (
+                device.linked
+                and device.sdk
+                and device.enabled
+                and not device.jogging
+                and not device.agent_run
+                and state.get('motion_ready') is True
+                and not state.get('motion_active')
+            )
         return (
             device.linked
             and device.sdk
@@ -317,17 +327,29 @@ class Survey:
                 or not self._can_navigate(device, state)
                 or not current.ready(time.monotonic())
             ):
+                if device.provider == 'go2':
+                    raise ValueError('Go2 需要定位有效、避障已开启并已解锁控制')
                 raise ValueError('地图航点要求定位可用、控制已解锁且 EGO 已就绪的空中 OWL')
             self._watch_goal(device)
             if (state.get('navigation') or {}).get('state') in ACTIVE or self.goals.get(id_, {}).get(
                 'state'
             ) in ACTIVE:
                 raise ValueError('请先取消或等待当前航点')
-            self.reference.check_target(target)
+            ground = device.provider == 'go2'
+            if ground:
+                height = apply(current.transform, state['position'])[2]
+                if abs(target[2] - height) > 0.10:
+                    raise ValueError('Go2 航点必须在当前机身高度')
+                target = [*target[:2], float(height)]
+                self.reference.check_ground_target(target)
+            else:
+                self.reference.check_target(target)
             x, y, z = inverse(current.transform, target).tolist()
             context = dict(zip(('session', 'frame', 'epoch'), current.context))
             response = device.link.request(
-                '/goal', dict(x=x, y=y, z=z, frame='world', map_context=context), timeout=1.2
+                '/goal',
+                dict(x=x, y=y, z=None if ground else z, frame='world', map_context=context),
+                timeout=1.2,
             )
             goal = response['goal']
             self.goals[id_] = dict(id=goal['id'], state=goal['state'], target=target, error=goal.get('error'))

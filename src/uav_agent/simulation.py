@@ -683,6 +683,59 @@ class RoomRobot:
         raise SkillError('room simulation supports waypoint motion only')
 
 
+class Go2RoomRobot(RoomRobot):
+    """Ground variant of the existing room. Keep the origin on the floor."""
+
+    HEIGHT = 0.32
+    PITCH = 0.0
+
+    def __init__(self, mission, **kwargs):
+        super().__init__(mission, **kwargs)
+        self.position = (*self.home[:2], self.home[2] + self.HEIGHT)
+        self.history = [self.position]
+
+    def agent(self, memory, device='SIM-01'):
+        from .go2 import Go2Agent, ground_profile
+
+        return Go2Agent(
+            self, ground_profile(device, 'go2_sim'), self.mission, memory, memory.directory / 'maps'
+        )
+
+    async def state(self):
+        state = await super().state()
+        state.update(
+            kind='dog',
+            backend='go2_sim',
+            motion_ready=True,
+            lidar_ok=True,
+            motion_active=bool(self.active and not self.active.done()),
+            avoidance_enabled=True,
+            body_height_m=self.HEIGHT,
+        )
+        return state
+
+    async def command(self, op, **params):
+        from robot_sdk.go2.motion import target
+
+        if op in ('stop', 'hover'):
+            await self.hold()
+            return dict(status='done')
+        x, y, yaw = target(await self.state(), op, params)
+        nav = await self.goal((x, y, self.position[2]), yaw)
+        return {'id': nav['id'], 'status': 'running'}
+
+    async def goal(self, position, yaw, **kwargs):
+        if position[2] != self.position[2]:
+            raise SkillError('Go2 cannot change altitude')
+        return await super().goal(position, yaw, **kwargs)
+
+    async def job(self, id_):
+        if self.navigation.get('id') != id_:
+            raise SkillError('Go2 simulation job replaced')
+        status = {'executing': 'running', 'arrived': 'done', 'failed': 'error', 'cancelled': 'cancelled'}
+        return dict(id=id_, status=status[self.navigation['state']], error=self.navigation.get('error'))
+
+
 class FixtureModel:
     """Deterministic test oracle for the synthetic room's bottle, never used for live missions."""
 

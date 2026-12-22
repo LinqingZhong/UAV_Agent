@@ -54,7 +54,7 @@ class SurveyPanel {
   find(name) { return this.root.querySelector("#survey-" + name); }
 
   updateDevices(devices) {
-    this.devices = devices.filter(device => device.provider === "owl" || device.provider === "demo");
+    this.devices = devices.filter(device => ["owl", "demo", "go2"].includes(device.provider));
     const ids = this.devices.map(device => device.id);
     if (ids.join() !== [...this.device.options].slice(1).map(option => option.value).join()) {
       const previous = this.device.value;
@@ -69,6 +69,8 @@ class SurveyPanel {
 
   sliceHeight() {
     if (this.target) return this.target.xyz[2];
+    if (this.devices.some(d => d.id === this.device.value && d.provider === "go2"))
+      return this.selectedPose()?.position?.[2] ?? 0.32;
     const locked = this.height.valueAsNumber;
     return Number.isFinite(locked) ? locked : (this.selectedPose()?.position?.[2] ?? 1);
   }
@@ -203,7 +205,7 @@ class SurveyPanel {
       ? [capture.device + " · " + capture.frames + " 帧 · " + capture.points + " 个点",
          capture.stopped || capture.message].filter(Boolean).join(" · ")
       : map ? "地图来源 " + map.source + " · " + map.count + " 个建图点"
-        : "选择已连接的 OWL 开始建图，或导入已有地图。";
+        : "选择已连接的设备开始建图，或导入已有地图。";
     if (!map || capture) return;
     const poses = this.state.devices;
     this.find("poses").replaceChildren(...this.devices.map(device => {
@@ -214,11 +216,13 @@ class SurveyPanel {
         : pose?.message || "等待实时雷达扫描");
       return item;
     }));
-    this.height.placeholder = this.selectedPose()?.position?.[2]?.toFixed(2) || "1.00";
+    const ground = this.devices.some(d => d.id === this.device.value && d.provider === "go2");
+    this.height.disabled = ground;
+    this.height.placeholder = this.selectedPose()?.position?.[2]?.toFixed(2) || (ground ? "0.32" : "1.00");
     this.find("target").textContent = this.target
       ? "航点 " + this.target.xyz.map(v => v.toFixed(2)).join(", ") + " m"
       : this.selectedPose()?.ready && !this.selectedPose().can_navigate
-        ? "已定位。发送航点前需起飞、解锁控制并确认 EGO 就绪。"
+        ? ground ? "已定位。请确认 Go2 允许运动、避障就绪并解锁控制。" : "已定位。发送航点前需起飞、解锁控制并确认 EGO 就绪。"
         : "在绿色的已观测空闲区选点。";
     if (this.map3d) {
       const markers = this.devices.filter(d => poses[d.id]?.ready && poses[d.id].position)

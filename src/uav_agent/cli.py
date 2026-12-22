@@ -299,6 +299,42 @@ async def _run_mission(
     map_sessions: list | None = None,
 ) -> list[dict]:
     cfg = read_json(args.config)
+    if any(raw.get('kind') == 'go2' for raw in cfg['robots']):
+        from .go2 import Go2Profile, compile_ground, run_go2
+
+        if (
+            len(cfg['robots']) != 1
+            or args.coordinated
+            or args.target
+            or args.assignments
+            or getattr(args, 'recover_ownership', None)
+        ):
+            raise ValueError('Go2 requires a single instruction run without flight options')
+        raw = cfg['robots'][0]
+        profile = Go2Profile(args.config, cfg)
+        instruction = args.instruction or cfg['mission']['instruction']
+        inventory = args.fleet_config
+        if inventory is None and cfg.get('fleet_config'):
+            inventory = (args.config.parent / cfg['fleet_config']).resolve()
+        specs = {} if 'host' in raw else _fleet_specs(inventory)
+        if 'host' not in raw and specs.get(profile.device, {}).get('provider') != 'go2':
+            raise ValueError('Go2 instructions require a matching Go2 inventory entry')
+        if inventory is not None and any(
+            step.skill == 'search' for step in compile_ground(instruction, profile.device)
+        ):
+            from robot_sdk.vision_tunnel import configured_tunnel
+
+            tunnel = configured_tunnel(read_json(inventory), {profile.device: profile})
+            if tunnel is not None:
+                tunnel.start()
+                connections.callback(tunnel.close)
+                deadline = time.monotonic() + 15
+                while tunnel.status(profile.device) != 'ready':
+                    if time.monotonic() >= deadline:
+                        raise ValueError('Go2 视觉模型隧道未就绪')
+                    await asyncio.sleep(0.2)
+        endpoint = _sdk_endpoint(raw, specs, connections, execute=args.execute)
+        return await run_go2(profile, endpoint, instruction, memory, args.execute)
     if run_id := getattr(args, 'recover_ownership', None):
         from robot_sdk.flight_ownership import recover_flight, verify_operator_api
 
@@ -425,6 +461,16 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
 
     mission = sample_mission()
     scene = SCENES[args.scene]
+    go2 = getattr(args, 'robot', 'owl') == 'go2'
+    if go2 and (
+        not args.instruction
+        or args.cloud_url
+        or args.cloud_vision_url
+        or args.edge_model
+        or args.assignments
+        or args.exploration_strategy != 'heuristic'
+    ):
+        raise ValueError('Go2 simulation uses a single explicit ground instruction')
     if (
         args.scene != 'room' or args.map_limited or args.exploration_strategy != 'heuristic'
     ) and not args.instruction:
@@ -445,6 +491,12 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
     robots, agents = {}, {}
     for index in range(2 if args.cloud_url else 1):
         id_ = f'SIM-0{index + 1}'
+        if go2:
+            from .simulation import Go2RoomRobot
+
+            room = robots[id_] = Go2RoomRobot(mission, scene=scene)
+            agents[id_] = room.agent(memory, id_)
+            continue
         robots[id_] = RoomRobot(mission, scene=scene)
         agent_class = InstructionAgent if args.instruction else EdgeAgent
         initial = Assignment(1, 'execute') if args.instruction else Assignment(0, 'hold')
@@ -499,7 +551,7 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
             'repeated_translation_choices': len(translates) - len(set(translates)),
             'immediate_back_and_forth': sum(a == c for a, c in zip(translates, translates[2:])),
         }
-        if scene.objects:
+        if scene.objects and not go2:
             report['simulation'].update(_score_object_scene(report, robot, scene))
         memory.record(
             id_,
@@ -539,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Run the robot agent harness')
     commands = parser.add_subparsers(dest='command', required=True)
     simulate = commands.add_parser('simulate', help='run the indoor room simulation')
+    simulate.add_argument('--robot', choices=('owl', 'go2'), default='owl')
     simulate.add_argument(
         '--edge-model', help='local InternVL model path; omit for the deterministic fixture'
     )

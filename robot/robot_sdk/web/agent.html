@@ -44,7 +44,7 @@
     <section class="agent-workspace" aria-labelledby="session-title">
       <header class="agent-session-header">
         <div>
-          <h2 id="session-title">无人机 Agent</h2>
+          <h2 id="session-title">机器人 Agent</h2>
           <p id="session-devices" class="muted" hidden></p>
         </div>
         <span class="pill">真机</span>
@@ -52,14 +52,14 @@
       <div class="agent-transcript" id="transcript">
         <div id="welcome" class="agent-welcome">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-          <h3>开始一次无人机任务</h3>
-          <p id="welcome-message">新建会话，选择要关联的无人机。</p>
+          <h3>开始一次机器人任务</h3>
+          <p id="welcome-message">新建会话，选择要关联的设备。</p>
         </div>
         <div class="agent-messages" id="messages"></div>
       </div>
       <div class="agent-composer-wrap">
         <form class="panel agent-composer" id="composer">
-          <label class="agent-sr-only" for="instruction">无人机任务指令</label>
+          <label class="agent-sr-only" for="instruction">设备任务指令</label>
           <textarea id="instruction" rows="3" maxlength="1600" placeholder="例如：查看当前无人机状态" disabled></textarea>
           <div class="agent-composer-actions">
             <label class="agent-device-label" for="run-device">执行设备</label>
@@ -85,12 +85,12 @@
           <button class="button stop" type="button" id="stop-run" disabled>中止任务</button>
           <button class="button" type="button" id="land-run" disabled>平稳降落</button>
         </div>
-        <p class="muted">执行期间请将此页保持在前台。机上连续 2 秒未收到页面心跳会请求自动降落。</p>
+        <p class="muted">执行期间请将此页保持在前台。页面心跳中断后，OWL 等待 2 秒请求降落，Go2 等待 1.5 秒停止运动。</p>
       </section>
       <figure id="camera-panel" class="panel camera agent-camera" hidden>
         <figcaption><span id="camera-label"></span><span class="muted">实时相机</span></figcaption>
         <div class="camera-frame">
-          <img id="camera" alt="无人机实时相机" hidden>
+          <img id="camera" alt="设备实时相机" hidden>
           <canvas class="camera-overlay" aria-hidden="true" hidden></canvas>
           <span id="camera-placeholder" class="camera-placeholder">等待相机画面</span>
         </div>
@@ -101,8 +101,8 @@
   <dialog id="new-dialog" aria-labelledby="dialog-heading">
     <form id="new-form" method="dialog">
       <h2 id="dialog-heading">新建会话</h2>
-      <p class="muted">选择要关联的无人机，每条任务选择一台执行，不同设备可并行运行。</p>
-      <fieldset id="new-devices"><legend>无人机</legend></fieldset>
+      <p class="muted">选择要关联的设备，每条任务选择一台执行，不同设备可并行运行。</p>
+      <fieldset id="new-devices"><legend>设备</legend></fieldset>
       <p class="device-note" id="new-error" role="status" hidden></p>
       <div class="agent-dialog-actions">
         <button type="button" class="button" id="cancel-new">取消</button>

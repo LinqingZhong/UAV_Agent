@@ -23,6 +23,7 @@ from .fleet_transport import (
     OwlLink,
     finite_list,
 )
+from .go2.link import Go2Link
 from .inventory import DEFAULT_CONFIG, configuration, resolve_config_path, validated_specs
 from .inventory import inventory as inventory
 from .mapping import FusionMap
@@ -45,7 +46,7 @@ FILES = {
     '/map3d.js': ('map3d.js', 'text/javascript; charset=utf-8'),
     '/survey.js': ('survey.js', 'text/javascript; charset=utf-8'),
 }
-LINK_TYPES = {'owl': OwlLink, 'demo': DemoLink, 'http': HttpLink}
+LINK_TYPES = {'owl': OwlLink, 'demo': DemoLink, 'http': HttpLink, 'go2': Go2Link}
 PALETTE = ('#087d70', '#4660aa', '#a65d19', '#a34777', '#567426', '#7556a1')
 JOG_TIMEOUT = 0.6
 ACTIONS = {
@@ -174,7 +175,10 @@ class Device:
                 'kind': self.kind,
                 'provider': self.provider,
                 'identity': self.link.identity,
-                'address': self.spec.get('ssid') or self.spec.get('host') or '本机',
+                'address': getattr(self.link, 'ssh_address', None)
+                or self.spec.get('ssid')
+                or self.spec.get('host')
+                or '本机',
                 'interface': self.link.interface
                 if self.spec.get('auto_interface')
                 else self.spec.get('interface'),
@@ -184,6 +188,10 @@ class Device:
                 'axes': sorted(self.link.axes),
                 'controllable': bool(capabilities & {'velocity', 'waypoint', 'flight'}),
                 'motion_ready': self.link.can_move(state),
+                'motion_blocked': state.get('motion_blocked'),
+                'avoidance_enabled': state.get('avoidance_enabled'),
+                'lidar_ok': state.get('lidar_ok'),
+                'motor_temperatures_c': state.get('motor_temperatures_c'),
                 'can_start': self.link.can_start,
                 'enabled': self.enabled,
                 'online': self.state is not None,
@@ -228,7 +236,7 @@ class Device:
             return
         try:
             self.link.open()
-            self.sdk = self.provider == 'http' or (self.provider == 'owl' and self.link.is_running())
+            self.sdk = self.provider in ('http', 'go2') or (self.provider == 'owl' and self.link.is_running())
         except Exception:
             self.link.close()
             raise
@@ -287,6 +295,8 @@ class Device:
             if self.backend_pending:
                 raise FleetError('切换结果待确认')
             self._poll(force=True)
+            if self.provider == 'go2' and not self.link.can_move(self.state or {}):
+                raise FleetError((self.state or {}).get('motion_blocked') or 'Go2 控制不可用')
             if (
                 not self.link.capabilities & {'velocity', 'waypoint', 'flight'}
                 or not self.linked
@@ -297,7 +307,7 @@ class Device:
             self.enabled = True
             return
         self.enabled = False
-        if self.sdk and self.state and self.link.can_move(self.state):
+        if self.sdk and (self.provider == 'go2' or (self.state and self.link.can_move(self.state))):
             self.link.request('/command', {'op': 'hover'})
         self.jogging = False
 
@@ -857,7 +867,10 @@ def start_agent_console(fleet, profiles):
         sys.path.insert(0, str(source))
     from .agent_console import AgentConsole
 
-    return AgentConsole(fleet, profiles, repo / 'outputs' / 'agent_console')
+    history = (
+        'agent_console_go2' if all(d.provider == 'go2' for d in fleet.devices.values()) else 'agent_console'
+    )
+    return AgentConsole(fleet, profiles, repo / 'outputs' / history)
 
 
 def main():
@@ -870,7 +883,7 @@ def main():
         type=Path,
         action='append',
         default=[],
-        help='override configured OWL Harness profiles',
+        help='override configured Harness profiles',
     )
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--probe', metavar='ID', help='Check one configured link and report SDK status')

@@ -47,12 +47,14 @@ const eventNames = {
   mission_finished: '任务收尾', cleanup_failed: '收尾状态未确认',
   web_preflight_cancelled: '预检已中止', web_operator_requested: '控制请求已发送',
   web_link_warning: '心跳延迟', web_link_landing: '失联保护降落',
+  web_link_stop: '失联停止', web_operator_stopped: '已停止地面任务',
   web_operator_holding: '已确认悬停', web_operator_grounded: '已确认落地与锁桨',
 };
 const skillNames = {
   takeoff: '起飞', land: '降落', wait: '悬停等待', move: '移动或转向', find: '寻找目标',
   photograph_object: '拍照', inspect: '查看画面', survey: '巡检', continuous_survey: '连续探索', return_home: '返航',
   status: '读取状态', load_map: '加载地图', start_mapping: '开始建图', save_map: '保存地图',
+  scan: '读取雷达', photo: '拍照', goto: '定点导航', map_goto: '地图定点导航',
   map_area: '环视与关键帧普查',
 };
 const frontierEndReasons = {
@@ -95,6 +97,10 @@ function deviceSummary(device) {
   if (!device || !device.online) return '设备离线';
   const battery = Number.isFinite(device.battery) ? Math.round(device.battery * 100) + '%' : '未知';
   const location = device.localised ? '定位可用' : '定位未就绪';
+  if (device.provider === 'go2') {
+    return [battery, location, device.avoidance_enabled ? '避障已开启' : '避障未确认',
+      device.lidar_ok ? '点云在线' : '点云未就绪', device.motion_blocked].filter(Boolean).join(' · ');
+  }
   const planner = device.planner_ready ? 'EGO 就绪' : 'EGO 未就绪';
   const flight = device.airborne ? '空中' : device.landed_state === 1
     ? (device.armed ? '地面已解锁' : '地面锁桨') : '落地状态未知';
@@ -131,6 +137,8 @@ function updateComposer() {
   $('run-device').disabled = unavailable;
   const busy = state.activeRuns.find(run => targets.includes(run.device));
   const offline = targets.some(id => !state.devices.get(id)?.online || !state.configured.includes(id));
+  const ground = targets.length > 0 && targets.every(id => state.devices.get(id)?.provider === 'go2');
+  $('instruction').placeholder = ground ? '例如：查看状态，读取雷达，拍照' : '例如：查看当前无人机状态';
   $('submit-run').disabled = unavailable || !targets.length || offline || Boolean(busy)
     || !$('instruction').value.trim();
   const help = busy
@@ -138,7 +146,9 @@ function updateComposer() {
     : offline ? '请在集群控制台连接设备并启动机上 SDK。'
       : selectedId === '*' ? '各机独立预检并执行同一指令；不会自动分区或避让。'
         : '真机通过预检后自动执行；不同设备可并行运行。';
-  $('composer-help').textContent = help + ' 指令由云端 Qwen 处理。视觉复核会上传候选裁图，场景描述会上传相机画面。';
+  $('composer-help').textContent = help + (ground
+    ? ' Go2 使用本地指令。移动需指定米数，转向需指定度数。'
+    : ' 指令由云端 Qwen 处理。视觉复核会上传候选裁图，场景描述会上传相机画面。');
 }
 
 function renderOperator() {
@@ -166,7 +176,9 @@ function renderOperator() {
   const disabled = !active || state.commandPending;
   $('stop-run').disabled = disabled || !['preflight', 'running', 'unverified'].includes(active.status)
     || active.intent === 'land';
-  $('land-run').disabled = disabled || active.status === 'landing'
+  const ground = active && state.devices.get(active.device)?.provider === 'go2';
+  $('land-run').hidden = Boolean(ground);
+  $('land-run').disabled = disabled || ground || active.status === 'landing'
     || (!active.acquired && active.status !== 'preflight');
 }
 
@@ -187,7 +199,8 @@ function renderDevices() {
       title.append(element('strong', '', id));
       if (state.activeRuns.some(run => run.device === id)) title.append(element('span', 'pill', '任务设备'));
       button.append(title, element('span', 'muted', summary));
-      button.append(element('span', 'muted', 'OWLv2 检测 · Qwen 复核'));
+      button.append(element('span', 'muted', state.devices.get(id)?.provider === 'go2'
+        ? 'Go2 地面指令 · 前置相机' : 'OWLv2 检测 · Qwen 复核'));
       return button;
     });
     $('devices').replaceChildren(...content);
@@ -306,6 +319,12 @@ function appendEvent(run, turn, event) {
     name += ' · ' + (reasons[event.data.reason] || event.data.reason);
   }
   if (event.data.skill) name += ' · ' + (skillNames[event.data.skill] || event.data.skill);
+  if (event.data.state?.backend === 'go2') {
+    const s = event.data.state;
+    if (Number.isFinite(s.battery_fraction)) name += ' · 电量 ' + Math.round(s.battery_fraction * 100) + '%';
+    if (s.motor_temperatures_c?.length) name += ' · 最高 ' + Math.max(...s.motor_temperatures_c) + '°C';
+    if (s.motion_blocked) name += ' · ' + s.motion_blocked;
+  }
   if (event.event === 'approach_target_reacquire' && event.data.turn === false) name += ' · 保持朝向';
   if (event.event === 'candidate_verification_failed') {
     const detail = event.data.detail || '';
@@ -408,7 +427,7 @@ async function refresh() {
       });
       if (session && sessionId === state.selected) renderSession(session);
     } else if (!state.configured.length) {
-      $('welcome-message').textContent = '启动集群控制台时使用 --agent-profile 配置 OWL 任务。';
+      $('welcome-message').textContent = '启动集群控制台时使用 --agent-profile 配置设备任务。';
     }
   } catch (error) {
     state.connected = false;
@@ -588,7 +607,7 @@ function checkPresence() {
   }
   for (const [id, until] of delayedUntil) if (until <= Date.now()) delayedUntil.delete(id);
   const message = warnings.length
-    ? warnings.join('、') + ' 心跳延迟，请检查连接。机上连续 2 秒未收到有效心跳将自动降落。' : '';
+    ? warnings.join('、') + ' 心跳延迟，请检查连接。OWL 失联 2 秒请求降落，Go2 失联 1.5 秒停止。' : '';
   if ($('link-notice').textContent !== message) notify(message, 'link-notice');
 }
 function presence() {

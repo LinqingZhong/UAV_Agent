@@ -1,5 +1,7 @@
 # UAV Agent：语言驱动的无人机集群 / 空地协同 Agent
 
+[宇树 Go2 接入与验收](robot/deploy/go2/README.md) 包含独立控制台、只读 SSH 检查、地面指令、点云地图与仿真。默认控制台和仿真仍使用 OWL。
+
 基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供 OWL 单机搜索、WRP 云端编排和室内仿真入口。OWL 使用本机 OWLv2 实时检测目标，云端 Qwen3.8-27B 负责指令理解、视点选择和视觉复核。
 
 [WRP 室内搜索与仿真回归](docs/WRP_INDOOR.md) 介绍 CPU 离线评测、AirSim 直连、原始 WRP 评测和 Web 控制台模型配置。

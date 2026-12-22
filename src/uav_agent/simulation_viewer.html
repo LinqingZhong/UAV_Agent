@@ -225,14 +225,26 @@ function render(data){
  el('phase').textContent=phases[data.phase]||data.phase;el('phase').dataset.phase=data.phase;
  el('start').disabled=!['ready','finished'].includes(data.phase);el('start').textContent=data.phase==='finished'?'重新运行':'开始仿真';
  if(!data.robot)return;
+ const ground=data.robot.kind==='dog';
+ if(ground){
+   Object.assign(skills,{photo:'拍照',status:'状态',goto:'定点导航',scan:'雷达扫描',start_mapping:'开始建图',save_map:'保存地图',return_home:'返回起点'});
+   descriptions.stopped='已停止';
+   el('planningMode').hidden=true;
+   el('map').setAttribute('aria-label','室内障碍、轨迹和机器狗朝向');
+   el('actions').nextElementSibling.textContent='指令步骤';
+   el('covered').nextElementSibling.textContent='到达航点';
+   el('found').nextElementSibling.textContent='避障';
+ }
  el('instruction').textContent=data.instruction;
  el('sceneInfo').textContent=`${data.obstacles.length} 个障碍 · ${data.scene}`;
  el('pose').textContent=`${coord(data.robot.position)} m`;
  el('height').textContent=`${data.robot.position[2].toFixed(2)} m`;
  el('actions').textContent=`${data.actions} / ${data.max_actions}`;el('covered').textContent=String(data.covered);
  el('found').textContent=data.found?'已确认':'待确认';
+ if(ground){el('covered').textContent=data.path.length>0?String(data.events.filter(e=>e.event==='waypoint_arrived').length):'0';el('found').textContent='仿真';}
  if(data.result){const m=data.metrics;el('result').textContent=`${descriptions[data.result.status]||data.result.status} · ${descriptions[data.result.cleanup]||'结束'} · 绕行 ${m.detours} 次 · 净距违规 ${m.clearance_violations} 次`;}
  else el('result').textContent=data.phase==='ready'?'等待开始':data.robot.airborne?'模拟飞行中':'地面准备或收尾';
+ if(ground && data.phase==='running')el('result').textContent='Go2 地面仿真中';
  if(data.phase==='running' || !camUpdated){if(Date.now()-camUpdated>=330){camUpdated=Date.now();el('camera').src='/camera.jpg?t='+camUpdated;}}
  let eventKey=(data.memory||'')+(data.events.at(-1)?.seq||'');
  if(eventKey!==lastEvent){lastEvent=eventKey;const list=el('events');list.replaceChildren();for(const item of [...data.events].reverse()){

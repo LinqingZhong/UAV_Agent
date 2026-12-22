@@ -3,8 +3,11 @@
 每种机器人一套 SDK，**每个机器人实例一个进程**；同款多台 = 同一程序多份配置。
 第一套是猫头鹰 OWL mini3L 无人机，提供 `native`、`ego_planner` 和 `captain` 三种控制后端。
 
+[宇树 Go2](deploy/go2/README.md) 使用 `provider: go2`、`kind: dog`。通过 SSH 临时运行 SDK，支持相机、电池、点云、里程计、建图、地面运动和原厂避障。单独的 Go2 清单默认只读。
+
 ```
 robot_sdk/
+├── go2/            Go2 的 SSH 连接、SDK2 遥测、平面运动与 HTTP 服务
 ├── owl/            无人机：topics（厂商话题唯一事实源）/ telemetry / camera / control / robot
 ├── teleop.py       键盘控制：按键 → 漂移目标点 → goal；松键/断心跳即悬停
 ├── server.py       机上 HTTP 服务 + 网页控制台（GET /）

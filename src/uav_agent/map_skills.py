@@ -38,6 +38,7 @@ class MapSkills:
         initial: str | None = None,
         localization_timeout_s: float = 30,
         registrar_factory=None,
+        ground: bool = False,
     ):
         self.robot = robot
         self.device = device
@@ -45,6 +46,7 @@ class MapSkills:
         self.initial = initial
         self.timeout_s = localization_timeout_s
         self.registrar_factory = registrar_factory
+        self.ground = ground
         self.reference = None
         self.transform = None
         self.context = None
@@ -190,7 +192,7 @@ class MapSkills:
         registrar = (
             self.registrar_factory(reference.points)
             if self.registrar_factory
-            else Registrar(reference.points, free=reference.free)
+            else Registrar(reference.points, free=reference.free, ground=self.ground)
         )
         self.last_stamp = 0.0
 
@@ -211,7 +213,7 @@ class MapSkills:
                     context, frames, proposal = scan.context, [], None
                     viewpoints.clear()
                 frames.append(scan.points)
-                if len(frames) < 3:
+                if len(frames) < (6 if self.ground else 3):
                     continue
                 points = np.concatenate(frames)
                 frames.clear()
@@ -325,7 +327,7 @@ class MapSkills:
                         raise MapSkillError('saved-map localization session changed')
                     self.last_scan = time.monotonic()
                     self._frames.append(scan.points)
-                    if len(self._frames) >= 3:
+                    if len(self._frames) >= (6 if self.ground else 3):
                         points = np.concatenate(self._frames)
                         self._frames.clear()
                         if self.transform is None or not await asyncio.to_thread(
