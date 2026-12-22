@@ -6,7 +6,6 @@ const deviceCards = new Map();
 const feeds = new Map();
 const individualCards = new Map();
 const mapCards = new Map();
-const cameras = new Map();
 const maps = new Map();
 // An unavailable map asset must not prevent device discovery and reconnection.
 const globalMapView = createGlobalMapView();
@@ -17,12 +16,11 @@ let mapBusy = false;
 let mapDevicesKey = "";
 const pending = new Set();
 let agentVision = {};
-let visionRevision = 0;
 const uncertainBackends = new Set();
 const backendNames = { native: "Native", ego_planner: "EGO Planner", captain: "Captain" };
 const tunnelLabels = {
-  connecting: "云端视觉连接中…", reconnecting: "SSH 隧道断开，正在重连…",
-  ready: "云端视觉已连接。", model_missing: "云端未提供指定模型。",
+  connecting: "Qwen 连接中…", reconnecting: "SSH 隧道断开，正在重连…",
+  ready: "Qwen 已连接。", model_missing: "云端未提供指定模型。",
   service_unavailable: "SSH 已连接，正在等待模型服务。",
   port_busy: "本地端口已占用，正在等待模型服务。",
   ssh_unavailable: "无法启动 SSH，请检查本机 OpenSSH。",
@@ -279,49 +277,13 @@ function colorize(node, device) {
   return node;
 }
 
-function updateVision(id, card, busy) {
-  const settings = agentVision[id];
-  const group = $(".device-vision", card.node);
-  group.hidden = !settings;
-  if (!settings) return;
-  const cloud = settings.mode === "cloud_vision";
-  const available = settings.options.includes("cloud_vision");
-  const locked = busy || settings.busy || card.visionPending;
-  card.local.setAttribute("aria-pressed", String(!cloud));
-  card.cloud.setAttribute("aria-pressed", String(cloud));
-  card.local.disabled = Boolean(locked);
-  card.cloud.disabled = Boolean(locked || !available);
-  const hint = $(".vision-hint", group);
-  const text = card.visionPending ? "正在切换视觉模式…"
-    : !available ? "此设备未配置云端视觉。"
-    : cloud ? (tunnelLabels[settings.tunnel] || "请先连接云端服务。") + "找物和目标拍照会上传相机图像。" : "";
+function updateModelStatus(id, node) {
+  const status = agentVision[id]?.tunnel;
+  const hint = $(".vision-hint", node);
+  const text = tunnelLabels[status] || "";
   if (hint.textContent !== text) hint.textContent = text;
+  hint.classList.toggle("warning", status !== "ready");
   hint.hidden = !text;
-}
-
-async function setVision(id, mode) {
-  const card = deviceCards.get(id);
-  const settings = agentVision[id];
-  if (!settings || settings.mode === mode || card.visionPending || settings.busy) return;
-  card.visionPending = true;
-  updateDevice(getDevice(id));
-  try {
-    const result = await request("/api/agent/vision", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device: id, vision_mode: mode }),
-      signal: AbortSignal.timeout(4000),
-    });
-    // Ignore a fleet snapshot requested before this acknowledgement.
-    visionRevision++;
-    if (agentVision[id]) agentVision[id].mode = result.vision_mode;
-    notify(id + (mode === "cloud_vision" ? " 已选择云端视觉" : " 已选择本地视觉"));
-  } catch (error) {
-    notify(error.message, true);
-  } finally {
-    card.visionPending = false;
-    if (getDevice(id)) updateDevice(getDevice(id));
-    poll();
-  }
 }
 
 function deviceTile(device) {
@@ -335,11 +297,6 @@ function deviceTile(device) {
       perform(action, [device.id], { on: button.getAttribute("aria-checked") !== "true" });
     });
   }
-  const local = $(".vision-local", node);
-  const cloud = $(".vision-cloud", node);
-  $(".vision-options", node).setAttribute("aria-label", device.id + " 的 Agent 视觉模式");
-  local.addEventListener("click", () => setVision(device.id, "edge"));
-  cloud.addEventListener("click", () => setVision(device.id, "cloud_vision"));
   const choice = $(".backend-choice", node);
   const apply = $(".backend-apply", node);
   choice.addEventListener("change", () => {
@@ -354,7 +311,7 @@ function deviceTile(device) {
     perform("set_backend", [device.id], { backend: choice.value, running: current.sdk });
   });
   $("#devices").append(node);
-  return { node, switches, choice, apply, local, cloud };
+  return { node, switches, choice, apply };
 }
 
 function updateDevice(device) {
@@ -362,7 +319,7 @@ function updateDevice(device) {
   const card = deviceCards.get(device.id);
   const { node, switches, choice, apply } = card;
   const busy = pending.has(device.id);
-  updateVision(device.id, card, busy || device.agent_busy);
+  updateModelStatus(device.id, node);
   const backendPending = device.backend_pending || uncertainBackends.has(device.id);
   const states = { connect: device.linked, sdk: device.sdk, control: device.enabled };
   const disabled = {
@@ -413,15 +370,12 @@ function makeCamera(device) {
 }
 
 function showCamera(card, device) {
-  const url = cameras.get(device.id)?.url;
-  const ready = device.online && device.capabilities.includes("camera") && url;
   const image = $("img", card);
-  if (ready && image.getAttribute("src") !== url) image.src = url;
-  image.hidden = !ready;
+  const ready = device.online && device.capabilities.includes("camera");
+  window.showCameraFeed(image, ready ? device.id : null);
   const placeholder = $(".camera-placeholder", card);
-  placeholder.hidden = Boolean(ready);
   placeholder.textContent = !device.capabilities.includes("camera") ? "无相机" : device.sdk ? "等待相机" : "SDK 未运行";
-  $(".view-status", card).textContent = device.gimbal_warning || (ready ? "实时" : "");
+  $(".view-status", card).textContent = device.gimbal_warning || (ready && !image.hidden ? "实时" : "");
 }
 
 function makeIndividual(device) {
@@ -646,10 +600,9 @@ function render() {
 async function poll() {
   if (pollBusy) return;
   pollBusy = true;
-  const revision = visionRevision;
   try {
     const result = await request("/api/fleet");
-    if (revision === visionRevision) agentVision = result.agent_vision || {};
+    agentVision = result.agent_vision || {};
     devices = result.devices;
     for (const device of devices) {
       if (device.linked && !pending.has(device.id) && device.configured_backend) uncertainBackends.delete(device.id);
@@ -682,12 +635,6 @@ async function fetchMedia(device, cache, endpoint) {
     if (cache.get(device.id) !== entry) return;
     if (entry.url) URL.revokeObjectURL(entry.url);
     entry.url = URL.createObjectURL(blob);
-    if (endpoint === "camera") {
-      const card = feeds.get(device.id);
-      if (card) showCamera(card, device);
-      const individual = individualCards.get(device.id);
-      if (individual) showCamera(individual.camera, device);
-    }
   } catch {
     if (entry.url) URL.revokeObjectURL(entry.url);
     entry.url = null;
@@ -761,7 +708,6 @@ window.addEventListener("pagehide", clearInputs);
 document.addEventListener("visibilitychange", () => { if (document.hidden) clearInputs(); });
 setInterval(heartbeat, 135);
 setInterval(poll, 450);
-setInterval(() => updateMedia(cameras, "camera"), 350);
 setInterval(() => updateMedia(maps, "map"), 3000);
 setInterval(pollMaps, 1200);
 renderMaps();

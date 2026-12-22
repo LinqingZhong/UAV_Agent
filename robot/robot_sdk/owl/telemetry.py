@@ -46,6 +46,7 @@ class Telemetry:
         track_observations: bool = False,
     ):
         self._lock = threading.Lock()
+        self._pose_updated = threading.Condition(self._lock)
         self._odom: Optional[Dict[str, Any]] = None
         self._odom_t = 0.0
         self._odom_history = deque(maxlen=4096) if track_observations else None
@@ -179,6 +180,7 @@ class Telemetry:
                         'heading': heading,
                     }
                 )
+                self._pose_updated.notify_all()
             # Floor reference = first *sane* odom z. A diverged estimate (the -1e6 clamp seen after FAST-LIO
             # died) must not become the floor for the lifetime of the process.
             if self._home_z is None and math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z) <= self._max_position_m:
@@ -237,6 +239,7 @@ class Telemetry:
             if previous and previous[:2] != (frame, self._odom_epoch):
                 self._vision_heights.clear()
             self._vision_heights.append((frame, self._odom_epoch, stamp_s, now, float(p.z)))
+            self._pose_updated.notify_all()
             self._vision_position = position
             if self._odom_history and 0 <= now - self._odom_t <= 0.035:
                 sample = self._odom_history[-1]
@@ -288,6 +291,29 @@ class Telemetry:
                 odom['frame'],
                 self._odom_epoch,
             )
+
+    def wait_for_capture(self, stamp_s: float, epoch: int, *, vision: bool, timeout_s: float = 0.22):
+        """Wait for the right interpolation samples, without blocking ROS callbacks.
+
+        Only wait for data that can still arrive. The normal pose lookups below
+        remain responsible for frame, epoch, freshness and interpolation gaps.
+        """
+        if self._odom_history is None or not math.isfinite(stamp_s) or stamp_s <= 0:
+            return
+
+        def ready():
+            if epoch != self._odom_epoch:
+                return True
+            odom = self._odom_history
+            heights = self._vision_heights
+            if not odom or odom[-1]['stamp_s'] < stamp_s:
+                return False
+            if not vision or odom[0]['stamp_s'] > stamp_s:
+                return True
+            return bool(heights and heights[-1][1] == epoch and heights[-1][2] >= stamp_s)
+
+        with self._pose_updated:
+            self._pose_updated.wait_for(ready, timeout_s)
 
     def observation_pose(self, stamp_s: float, epoch: int) -> Optional[Dict[str, Any]]:
         """Recover a sensor-stamped pose within the current odometry epoch."""

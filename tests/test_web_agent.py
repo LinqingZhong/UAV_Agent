@@ -155,9 +155,10 @@ class FlightConsoleTest(unittest.TestCase):
         model.compile_instruction = compile_instruction
 
         def load_profile(path, models):
-            key = ('D:/models/InternVL3_5-1B-HF', 'cuda:0')
-            models[key] = model
-            return WebProfile(path, models)
+            profile = WebProfile(path, models)
+            model.detector = None
+            profile.new_model = lambda: (model, None)
+            return profile
 
         self.profile_paths = [
             ROOT / 'examples' / name for name in ('harness_owl01.json', 'harness_search.json')
@@ -339,20 +340,15 @@ class FlightConsoleTest(unittest.TestCase):
     def test_batch_validation_idempotency_and_independent_preflight_cancellation(self):
         self.second_sdk()
         self.compile_gate.clear()
-        self.request('/api/agent/vision', {'device': 'OWL-01', 'vision_mode': 'cloud_vision'})
         path = '/api/agent/sessions/' + self.session['id'] + '/batch'
         body = {
             'request_id': uuid.uuid4().hex,
             'instructions': {'OWL-01': '查看状态', 'OWL-02': '查看状态'},
-            'vision_mode': {'OWL-01': 'cloud_vision', 'OWL-02': 'edge'},
         }
         response = self.request(path, body)
-        self.assertEqual([run['vision_mode'] for run in response['runs']], ['cloud_vision', 'edge'])
-        self.assertTrue(self.request('/api/fleet')['agent_vision']['OWL-01']['busy'])
-        with self.assertRaisesRegex(ValueError, '任务结束'):
-            self.console.set_vision_mode('OWL-01', 'edge')
+        self.assertEqual([run['vision_mode'] for run in response['runs']], ['owlv2_then_qwen'] * 2)
         with self.assertRaisesRegex(ValueError, '请求编号'):
-            self.console.submit_many(self.session['id'], body['instructions'], body['request_id'], 'edge')
+            self.console.submit_many(self.session['id'], {'OWL-01': '查看状态'}, body['request_id'])
         until(lambda: len(self.compiles) == 2)
         self.assertEqual(
             [run['id'] for run in response['runs']], [run['id'] for run in self.request(path, body)['runs']]
@@ -404,54 +400,62 @@ class FlightConsoleTest(unittest.TestCase):
 
         return until(matches)
 
-    def test_web_vision_choice_reaches_worker_and_history_without_exposing_server_config(self):
+    def test_camera_detections_are_opt_in_per_device_and_never_modify_jpeg(self):
+        for path in ('/multi.html', '/agent.html'):
+            self.assertIn(b'/camera.js', self.request(path))
+            self.assertIn(b'camera-overlay', self.request(path))
+        self.assertIn(b'X-Detections', self.request('/camera.js'))
+        jpeg = b'\xff\xd8camera-bytes'
+        labels = [{'target': '蓝色水瓶', 'score': 0.8137, 'box': [300, 50, 700, 800], 'verified': True}]
+        for device in self.fleet.devices.values():
+            device.camera = Mock(return_value=jpeg)
+        preview = Mock()
+        preview.detections.return_value = labels
+        self.console.previews['OWL-01'] = preview
+
+        def fetch(path):
+            with urlopen(f'http://127.0.0.1:{self.web.server_port}/api/camera/{path}', timeout=3) as response:
+                self.assertEqual(response.headers.get_content_type(), 'image/jpeg')
+                self.assertEqual(response.read(), jpeg)
+                return json.loads(response.headers.get('X-Detections', '[]'))
+
+        self.assertEqual(fetch('OWL-01'), [])
+        self.assertEqual(fetch('OWL-02?overlay=1'), [])
+        preview.detections.assert_not_called()
+        self.assertEqual(fetch('OWL-01?overlay=1'), labels)
+        preview.detections.assert_called_once_with(jpeg)
+        preview.detections.side_effect = RuntimeError('unavailable')
+        self.assertEqual(fetch('OWL-01?overlay=1'), [])
+
+        def finish_during_inference(_jpeg):
+            del self.console.previews['OWL-01']
+            return labels
+
+        preview.detections.side_effect = finish_during_inference
+        self.assertEqual(fetch('OWL-01?overlay=1'), [])
+        self.assertEqual(fetch('OWL-01?overlay=1'), [])
+
+    def test_fixed_vision_pipeline_with_read_only_tunnel_status_and_history(self):
         root = self.request('/api/agent')
-        self.assertEqual(root['vision_modes']['OWL-01'], 'edge')
-        self.assertEqual(root['vision_options']['OWL-01'], ['edge', 'cloud_vision'])
+        self.assertNotIn('vision_modes', root)
+        self.assertNotIn('vision_options', root)
         self.assertNotIn('base_url', json.dumps(root))
-        self.assertNotIn(b'vision-cloud', self.request('/agent.html'))
-        self.assertIn(b'vision-cloud', self.request('/multi.html'))
-        self.request('/api/agent/vision', {'device': 'OWL-01', 'vision_mode': 'cloud_vision'})
-        choices = self.request('/api/fleet')['agent_vision']
-        self.assertEqual(choices['OWL-01']['mode'], 'cloud_vision')
-        self.assertEqual(choices['OWL-02']['mode'], 'edge')
-        self.assertNotIn('base_url', json.dumps(choices))
-        self.assertEqual(self.request('/api/agent')['vision_modes']['OWL-01'], 'cloud_vision')
-        with self.assertRaisesRegex(ValueError, '已变化'):
-            self.console.submit(self.session['id'], 'OWL-01', '查看状态', uuid.uuid4().hex, 'edge')
-        path = '/api/agent/sessions/' + self.session['id'] + '/runs'
-        body = dict(instruction='查看状态', device='OWL-01', request_id=uuid.uuid4().hex)
-        profile = self.console.profiles['OWL-01']
-        with patch.object(profile, 'agent', wraps=profile.agent) as create:
-            first = self.request(path, body)
-            self.assertEqual(self.status(first, 'completed')['vision_mode'], 'cloud_vision')
-            self.assertEqual(create.call_args.kwargs['vision_mode'], 'cloud_vision')
-            self.request('/api/agent/vision', {'device': 'OWL-01', 'vision_mode': 'edge'})
-            self.assertEqual(self.request(path, body)['id'], first['id'])
-            with self.assertRaisesRegex(ValueError, '请求编号'):
-                self.console.submit(self.session['id'], 'OWL-01', '查看状态', body['request_id'], 'edge')
-            second = self.request(path, {**body, 'request_id': uuid.uuid4().hex})
-            self.assertEqual(self.status(second, 'completed')['vision_mode'], 'edge')
-            self.assertEqual(create.call_args.kwargs['vision_mode'], 'edge')
-        events = self.request('/api/agent/runs/' + first['id'] + '/events')['events']
-        self.assertEqual(events[0]['data']['vision_mode'], 'cloud_vision')
+        self.assertNotIn(b'vision-cloud', self.request('/multi.html'))
+        self.assertNotIn(b'vision-local', self.request('/multi.html'))
+        self.assertEqual(self.request('/api/fleet')['agent_vision']['OWL-01'], {'tunnel': None})
+        run = self.submit('查看状态')
+        self.assertEqual(self.status(run, 'completed')['vision_mode'], 'owlv2_then_qwen')
+        events = self.request('/api/agent/runs/' + run['id'] + '/events')['events']
+        self.assertEqual(events[0]['data']['vision_mode'], 'owlv2_then_qwen')
         self.assertEqual(self.aircraft.commands, [])
 
-    def test_invalid_modes_and_stale_batch_are_rejected_before_starting_any_device(self):
-        del self.console.profiles['OWL-02'].vision_configs['cloud_vision']
-        with self.assertRaisesRegex(ValueError, 'OWL-02 未配置'):
-            self.console.set_vision_mode('OWL-02', 'cloud_vision')
-        for device, mode in [('OWL-03', 'edge'), ('OWL-01', None), ('OWL-01', 'invalid')]:
-            with self.assertRaises(ValueError):
-                self.console.set_vision_mode(device, mode)
-        self.console.set_vision_mode('OWL-01', 'cloud_vision')
-        with self.assertRaisesRegex(ValueError, 'OWL-02 视觉模式已变化'):
-            self.console.submit_many(
-                self.session['id'],
-                {'OWL-01': '查看状态', 'OWL-02': '查看状态'},
-                uuid.uuid4().hex,
-                'cloud_vision',
-            )
+    def test_stale_vision_requests_cannot_switch_modes_or_start_tasks(self):
+        with self.assertRaisesRegex(ValueError, '找不到'):
+            self.console.api('POST', '/api/agent/vision', '', {'device': 'OWL-01', 'vision_mode': 'edge'})
+        for route in ('runs', 'batch'):
+            path = f'/api/agent/sessions/{self.session["id"]}/{route}'
+            with self.assertRaisesRegex(ValueError, '刷新页面'):
+                self.console.api('POST', path, '', {'vision_mode': 'edge'})
         self.assertEqual(self.console.session(self.session['id'])['runs'], [])
 
     def test_route_sessions_preflight_automatic_execution_and_idempotency(self):

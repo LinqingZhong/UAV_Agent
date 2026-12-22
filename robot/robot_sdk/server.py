@@ -299,6 +299,8 @@ class Handler(BaseHTTPRequestHandler):
                 depth = query.get('depth', ['0'])[0] in ('1', 'true')
                 aligned = query.get('range', ['0'])[0] == '1'
                 camera_options = {'include_range': True} if aligned else {}
+                if query.get('sync_pose', ['0'])[0] == '1':
+                    camera_options['sync_pose'] = True
                 rgb, dep, meta = self.svc.robot.camera(with_depth=depth, **camera_options)
                 # Keep the operator's raw preview available to diagnose a failed camera.
                 gimbal = meta.get('gimbal') or {}

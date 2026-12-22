@@ -2,12 +2,14 @@
 
 import math
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from robot_sdk.owl.robot import OwlRobot
 from robot_sdk.owl.telemetry import Telemetry
 
 
@@ -49,6 +51,47 @@ class VisionContinuityTest(unittest.TestCase):
         self.wall += dt
         self.ros += dt
         self.odom()
+
+    def test_agent_frame_waits_for_both_sensor_streams_without_extrapolating(self):
+        robot = OwlRobot(backend='ego_planner', flight_height_reference='vision')
+        robot.tele = self.tele
+        stamp = 10.03
+        waiting = threading.Event()
+        wait = self.tele._pose_updated.wait
+
+        def signal_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        def deliver():
+            if waiting.wait(1):
+                self.tick(0.08)
+                self.vision(10.08, z=0.10)
+
+        with (
+            patch.object(robot.cam, 'grab', side_effect=lambda **kw: (None, None, {'stamp_s': stamp})),
+            patch.object(robot, '_gimbal_status', return_value={}),
+            patch.object(self.tele._pose_updated, 'wait', side_effect=signal_wait),
+        ):
+            self.assertNotIn('capture_pose', robot.camera()[2])
+            self.assertFalse(waiting.is_set())
+            worker = threading.Thread(target=deliver)
+            worker.start()
+            meta = robot.camera(sync_pose=True)[2]
+            worker.join(1)
+            self.assertTrue(waiting.is_set())
+            self.assertAlmostEqual(meta['capture_pose']['navigation_z_m'], 0.05)
+            self.assertEqual(meta['capture_pose']['position'][2], 0.0)
+            self.assertIn('pose_wait_ms', meta)
+
+    def test_pose_wait_timeout_does_not_substitute_live_height_or_cross_epochs(self):
+        self.tick(0.08)
+        self.tele.wait_for_capture(10.03, 0, vision=True, timeout_s=0.001)
+        self.assertIsNone(self.tele.mapping_pose(10.03, 0))
+        with patch.object(self.tele._pose_updated, 'wait', side_effect=AssertionError):
+            self.tele.wait_for_capture(10.03, 0, vision=False)
+            self.tele.wait_for_capture(10.03, 1, vision=True)
+        self.assertIsNone(self.tele.observation_pose(10.03, 1))
 
     def test_invalid_delayed_and_reordered_messages_do_not_change_heading_or_refresh_age(self):
         self.tick(0.4)

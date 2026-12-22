@@ -105,19 +105,21 @@ python -m robot_sdk.fleet --stop-sdk OWL-02
 
 Agent 任务坐标、SDK 世界坐标、航向和高度字段的对应关系见[从相机观测到 OWL 航点](../docs/WRP_INDOOR.md#从相机观测到-owl-航点)。
 
-在[集群控制台](http://127.0.0.1:8770/multi.html)的设备卡片上切换「本地视觉」和「云端视觉」。Agent 页会自动同步，各台设备可以使用不同的模式。默认 OWL 档案使用本地视觉。选择云端视觉后，找物和目标拍照的预检及执行会上传相机图像。
+两台 OWL 均由云端 Qwen3.8-27B 处理指令和选择视点，本机 `owlv2-base-patch16-ensemble` 负责实时目标检测。Qwen 复核候选裁图和文字，描述场景时会收到相机画面。
 
-使用默认清单启动控制台时，两台 OWL 共用一条自动连接的 SSH 隧道。选择「云端视觉」后，设备卡片会显示连接状态。SSH 断开后控制台自动重试，本地视觉仍可用。关闭控制台只会停止它自己启动的隧道。详细配置见[视觉配置](../docs/WRP_INDOOR.md#web-控制台与-cli-的视觉配置)。
+Web Agent 找物或拍摄指定目标时，集群控制台的实时视角、单机控制卡和 Agent 页都会在对应设备的画面上标框。黄框表示 OWLv2 检出的候选，绿色带 ✓ 的框表示 Qwen 已复核通过。标签显示任务目标名称和 OWLv2 的置信度。框只叠加在网页上，第一视角录像和任务照片保留原图，屏幕录像会记录网页上的框。
+
+默认清单为两台 OWL 共用一条 SSH 隧道。[集群控制台](http://127.0.0.1:8770/multi.html)的设备卡片显示 Qwen 连接状态。SSH 断开后控制台自动重连。若模型预检失败，任务不会起飞。关闭控制台只会停止它自己启动的隧道。详细配置见[视觉配置](../docs/WRP_INDOOR.md#web-控制台与-cli-的视觉配置)。
 
 #### OWL-01 的遮挡搜索
 
 [OWL-01 档案](../examples/harness_owl01.json)启用了 `mission.exploration.occlusion_aware`。该选项需要 `frontier` 策略，作用于单机实时找物和目标拍照。系统从相机高度附近的点云估计遮挡区，优先选择能从侧面观察这些区域的安全视点。侧移后可以原地转向复查。普通候选朝向间隔最大 45°，回看角度根据实际位置计算。末排网格可向边界内侧调整，原有飞行边界、雷达净空和通道检查保持有效。
 
-日志中 `view_selected` 的 `expected_occluded_cells` 是预计能补看的格数，`camera_coverage` 的 `pending_occluded_cells` 是仍待观察的格数。它们只估计视野，目标确认仍需通过视觉验证。包含返航的 OWL-01 搜索任务在 240 秒时限内预留至少 30 秒，并在选点时加上预计航程和观测耗时。预估无法保证按时返航。
+日志中 `view_selected` 的 `expected_occluded_cells` 是预计能补看的格数，`camera_coverage` 的 `pending_occluded_cells` 是仍待观察的格数。它们只估计视野，目标确认仍需通过视觉验证。包含返航的 OWL-01 搜索任务在 600 秒时限内预留至少 30 秒，并在选点时加上预计航程和观测耗时。预估无法保证按时返航。
 
 #### OWL-01 的双目测距
 
-[OWL-01 档案](../examples/harness_owl01.json)将 `mission.photo_range_source` 设为 `auto`。本地和云端识别共用这个设置。机上 `sdk/deploy/owl/robot.json` 使用 `camera: gimbal`、`aligned_range: true`，将 [OWL-01 投影参数](deploy/owl/stereo_projection_owl01.json) 的 JSON 对象放进 `stereo_projection` 字段。保留原有设备专属配置。
+[OWL-01 档案](../examples/harness_owl01.json)将 `mission.photo_range_source` 设为 `auto`。机上 `sdk/deploy/owl/robot.json` 使用 `camera: gimbal`、`aligned_range: true`，将 [OWL-01 投影参数](deploy/owl/stereo_projection_owl01.json) 的 JSON 对象放进 `stereo_projection` 字段。保留原有设备专属配置。
 
 `fixed_mount: true` 对应 OWL-01 用胶带固定的相机。SDK 禁用云台电机指令，使用两台相机之间的固定外参，机身俯仰不改变这组外参。2026-12-17 用地面画面的 12 个对应点修正了旋转，沿用之前拟合的相机中心位置。只适用于当前安装，尚未独立验证测距精度。胶带松动、重贴或更换设备后需重新核对外参。恢复可动云台需要对应的零位标定和 `max_abs_pitch_deg`，不能直接沿用固定外参。
 

@@ -15,6 +15,7 @@ from .instruction_agent import InstructionAgent
 from .map_skills import MapSkills
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, MissionFrame, PlanInbox
+from .qwen import QwenAgentModel
 from .robot import RobotProfile, RobotSkills, SdkRobot, SkillError
 
 
@@ -140,6 +141,7 @@ class InstructionWorker:
             AssignedModel(self.model, steps),
             PlanInbox(Assignment(revision, 'execute')),
             memory,
+            open_detector=self.model.detector if isinstance(self.model, QwenAgentModel) else None,
         )
         agent.fleet_registration = asdict(self.frames.require(self.profile.id))
         memory.record(self.profile.id, revision, 'fleet_registration', registration=agent.fleet_registration)

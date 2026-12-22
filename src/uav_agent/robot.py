@@ -174,6 +174,14 @@ class Observation:
 
 
 @dataclass(frozen=True)
+class BoundedReturn(Waypoint):
+    """A return goal requiring current LiDAR evidence, even with EGO planning."""
+
+    segmented: bool = False
+    retry: bool = False
+
+
+@dataclass(frozen=True)
 class WaypointPreview:
     position: tuple[float, float, float]
     yaw: float
@@ -251,7 +259,9 @@ class SdkRobot:
         from robot_sdk.client import RobotClientError
 
         try:
-            jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=self.include_range)
+            jpeg, meta = await asyncio.to_thread(
+                self.client.camera_jpeg, include_range=self.include_range, sync_pose=True
+            )
         except RobotClientError as exc:
             if (
                 not self.optional_range
@@ -264,7 +274,7 @@ class SdkRobot:
                 }
             ):
                 raise
-            jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=False)
+            jpeg, meta = await asyncio.to_thread(self.client.camera_jpeg, include_range=False, sync_pose=True)
             return jpeg, {**meta, 'depth_status': 'depth_unavailable'}
         if self.optional_range and meta.get('depth_source') != 'stereo':
             # Older OWL SDKs expose a fixed transform unrelated to the current gimbal angle.
@@ -421,6 +431,8 @@ def compact_state(state: dict) -> dict:
             result['navigation']['trajectory_rejection'] = rejection
         if rejected_height := state['navigation'].get('rejected_height'):
             result['navigation']['rejected_height'] = rejected_height
+        if rejected_bounds := state['navigation'].get('rejected_bounds'):
+            result['navigation']['rejected_bounds'] = rejected_bounds
     return result
 
 
@@ -947,7 +959,8 @@ class RobotSkills:
         if recent_reverse and self.limit_global_survey_height:
             # A blocked exploration may only retrace its latest verified leg.
             return await self._preview_flown_corridor(position, yaw, recent_reverse=True)
-        ego_return = returning and state.get('backend') == 'ego_planner'
+        bounded = isinstance(waypoint, BoundedReturn)
+        ego_return = returning and state.get('backend') == 'ego_planner' and not bounded
         local = {}
         map_status, direct_clearance = 'unsupported', None
         if 'map3d' in self.profile.capabilities:
@@ -957,12 +970,24 @@ class RobotSkills:
                 if state.get('odom_frame') and local.get('frame_id') != state['odom_frame']:
                     raise SkillError('local map and odometry frames differ')
                 points = [point3(voxel, 'occupied voxel') for voxel in local.get('occupied', [])]
-                if any(math.dist(position, voxel) < 0.28 for voxel in points):
-                    error = UnconfirmedCorridor if self.requires_free_space else SkillError
+                endpoint_clearance = self.mission.clearance_m if bounded else 0.28
+                if any(math.dist(position, voxel) < endpoint_clearance for voxel in points):
+                    error = UnconfirmedCorridor if self.requires_free_space and not bounded else SkillError
                     raise error(f'waypoint {waypoint.id} is occupied in the local map')
                 direct_clearance = min(
                     (segment_distance(voxel, start, position) for voxel in points), default=None
                 )
+        if bounded:
+            self.require('map3d')
+            if direct_clearance is not None and direct_clearance < self.mission.clearance_m:
+                raise UnconfirmedCorridor(
+                    f'return clearance {direct_clearance:.3f} m below {self.mission.clearance_m:.3f} m'
+                )
+            origin = await self._verify_free_leg(
+                local, state, start, position, self.mission.clearance_m, bounded_return=waypoint
+            )
+            status = 'ego_return_segment' if waypoint.segmented else 'ego_live_return'
+            return WaypointPreview(position, yaw, status, direct_clearance, origin)
         if ego_return:
             if map_status != 'ready' or (state.get('planner') or {}).get('ready') is not True:
                 raise UnconfirmedCorridor(
@@ -1083,11 +1108,53 @@ class RobotSkills:
         status = 'recent_reverse_live_planner' if recent_reverse else 'flown_corridor_live_planner'
         return WaypointPreview(position, yaw, status, clearance)
 
+    def _check_return_departure(
+        self, waypoint: BoundedReturn, state: dict, local: dict, start: tuple, position: tuple
+    ) -> None:
+        if (
+            state.get('backend') != 'ego_planner'
+            or state.get('mode') != 'OFFBOARD'
+            or state.get('armed') is not True
+            or state.get('airborne') is not True
+            or (state.get('planner') or {}).get('ready') is not True
+            or not self.mission.contains(self.frame.to_local(start))
+        ):
+            raise RobotUnavailable('bounded return requires controlled flight inside the mission bounds')
+        if waypoint.segmented and math.dist(start, position) > self.mission.max_leg_m + 1e-7:
+            raise SkillError('return segment exceeds the maximum leg from the measured position')
+        if waypoint.retry and self.motion_battery(state) <= self.profile.return_battery_threshold + 1e-7:
+            raise SkillError('insufficient reserve for a return replan')
+        if isinstance(self.robot, SdkRobot):
+            odom = state.get('odom_stamp_s')
+            if (
+                local.get('epoch') != f'{self.localization_session}:{self.frame.epoch}'
+                or not isinstance(local.get('occupied'), list)
+                or not isinstance(odom, (int, float))
+                or not isinstance(local.get('free_stamp_s'), (int, float))
+                or not isinstance(local.get('stamp_s'), (int, float))
+                or not -0.05 <= odom - local['free_stamp_s'] <= 0.45
+                or not -0.05 <= odom - local['stamp_s'] <= 1.0
+            ):
+                raise UnconfirmedCorridor('bounded return requires a fresh LiDAR scan')
+
     async def _verify_free_leg(
-        self, local: dict, state: dict, start: tuple, position: tuple, clearance_m: float
+        self,
+        local: dict,
+        state: dict,
+        start: tuple,
+        position: tuple,
+        clearance_m: float,
+        *,
+        bounded_return: BoundedReturn | None = None,
     ) -> tuple:
         recent = []
         for attempt in range(3):
+            if bounded_return:
+                # A free-space scan may wait for a cloud. Recheck the actual departure
+                # pose and flight reserve after that wait, including on rescans.
+                state = await self._localized(moving=True)
+                start = self.navigation_position(state)
+                self._check_return_departure(bounded_return, state, local, start, position)
             if state.get('odom_frame') and local.get('frame_id') != state['odom_frame']:
                 raise SkillError('local map and odometry frames differ')
             try:
@@ -1103,8 +1170,9 @@ class RobotSkills:
             if attempt < 2:
                 recent.append(local)
                 await asyncio.sleep(0.15)
-                state = await self._localized(moving=True)
-                start = self.navigation_position(state)
+                if not bounded_return:
+                    state = await self._localized(moving=True)
+                    start = self.navigation_position(state)
                 local = await self.read_map()
         raise UnconfirmedCorridor(issue, free_stamp_s=local.get('free_stamp_s'))
 

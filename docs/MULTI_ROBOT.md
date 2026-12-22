@@ -10,7 +10,7 @@
 | `src/uav_agent/instruction_agent.py`、`robot.py` | 单机指令执行、前沿选择、通道检查、返航与技能；多机继续复用 |
 | `src/uav_agent/cloud.py` | 原有命名视点搜索协调器，兼容保留 |
 | `src/uav_agent/cooperative.py` | 新的区域/技能调度器、版本校验、全员预检、故障联动与发现事件 |
-| `src/uav_agent/fleet_worker.py` | 每机独立 Agent、记忆、地图和本地模型接口；SDK 控制权适配 |
+| `src/uav_agent/fleet_worker.py` | 每机独立 Agent、记忆、地图和模型接口；SDK 控制权适配 |
 | `src/uav_agent/fleet_frames.py` | 显式坐标配准、相对位姿、定位重置和时效检查 |
 | `src/uav_agent/fleet_mapping.py` | 有配准来源的 `.uavmap` 合并，占据优先，保留未知区域 |
 | `src/uav_agent/fleet_simulation.py` | 同一个物理房间内的多机仿真，包含运动线段的机间距离检查 |
@@ -23,8 +23,8 @@ flowchart TD
     User[任务与区域配置] --> S2[云端 27B / 确定性调度]
     Frames[共享坐标与定位上下文] --> S2
     S2 --> Validate[候选 ID / 版本 / 区域间距校验]
-    Validate --> A[设备 A 的 1B 与 InstructionAgent]
-    Validate --> B[设备 B 的 1B 与 InstructionAgent]
+    Validate --> A[设备 A 的 InstructionAgent]
+    Validate --> B[设备 B 的 InstructionAgent]
     A --> SA[设备 A SDK / 仿真端口]
     B --> SB[设备 B SDK / 仿真端口]
     A --> Reports[状态、覆盖结果和确认取证]
@@ -32,9 +32,9 @@ flowchart TD
     Reports --> S2
 ```
 
-云端只从程序给出的候选技能 ID 中选择，不生成飞行坐标、覆盖结论或目标确认。回复必须包含当前 revision；设备 ID、候选 ID、定位上下文或版本不匹配时拒绝下发。云端超时不会产生新的飞行动作。原有 `CloudChat` 提供 OpenAI 兼容模型接口。
+云端调度器只从程序给出的候选技能 ID 中选择，不生成飞行坐标、覆盖结论或目标确认。回复必须包含当前 revision；设备 ID、候选 ID、定位上下文或版本不匹配时拒绝下发。云端超时不会产生新的飞行动作。原有 `CloudChat` 提供 OpenAI 兼容模型接口。
 
-每个 worker 可注入独立的 `InternVL` 或兼容模型。`AssignedModel` 只接收已校验的结构化技能，单机模型仍负责观察与视点选择。模型权重可以共享，但 Agent 状态、任务取消、地图采集、历史目标和取证记录按设备隔离。
+SDK 任务使用 OWLv2 检测目标，由云端 Qwen3.8-27B 复核候选裁图。`AssignedModel` 只接收已校验的结构化技能，单机模型仍负责观察与视点选择。模型权重可以共享，但 Agent 状态、任务取消、地图采集、历史目标和取证记录按设备隔离。
 
 ## 单机兼容和控制台多任务
 

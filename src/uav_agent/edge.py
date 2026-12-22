@@ -114,7 +114,12 @@ class EdgeAgent:
             selected = await self._current(self.model.select(self.mission.target, choices, context), plan)
             if selected not in remaining:
                 raise ValueError('selected waypoint is outside the current assignment')
-            self.record('select', plan.revision, waypoint=selected, source='edge_model')
+            self.record(
+                'select',
+                plan.revision,
+                waypoint=selected,
+                source=getattr(self.model, 'selection_source', 'edge_model'),
+            )
             return selected
         except ValueError as exc:
             selected = choices[0]['id']
@@ -377,6 +382,9 @@ class EdgeAgent:
     async def _detect_target(self, target: str, observation: Observation) -> Detection:
         return await self.model.detect(target, observation)
 
+    async def _observe_view(self, plan: Assignment, id_: str) -> Observation:
+        return await self._current(self.skills.observe(), plan)
+
     async def _inspect(
         self,
         plan: Assignment,
@@ -397,7 +405,7 @@ class EdgeAgent:
 
         async def next_frame():
             await asyncio.sleep(0.35)
-            return await self._current(self.skills.observe(), plan)
+            return await self._observe_view(plan, id_)
 
         pending = None
         try:
@@ -406,9 +414,7 @@ class EdgeAgent:
                 if ready:
                     observation, detected, latency = ready
                 else:
-                    observation = (
-                        await pending if pending else await self._current(self.skills.observe(), plan)
-                    )
+                    observation = await pending if pending else await self._observe_view(plan, id_)
                 pending = asyncio.create_task(next_frame()) if attempt + 1 < attempts else None
                 image_id = self.memory.store_image(observation)
                 stamp = observation.camera_stamp

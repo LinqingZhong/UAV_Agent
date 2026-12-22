@@ -1,8 +1,8 @@
 # UAV Agent：语言驱动的无人机集群 / 空地协同 Agent
 
-基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供本地 1B 单机搜索、WRP 云端编排和室内仿真入口。
+基于 Robot SDK 的 [Agent Harness 使用说明](src/uav_agent/README.md) 提供 OWL 单机搜索、WRP 云端编排和室内仿真入口。OWL 使用本机 OWLv2 实时检测目标，云端 Qwen3.8-27B 负责指令理解、视点选择和视觉复核。
 
-[WRP 室内搜索与仿真回归](docs/WRP_INDOOR.md) 介绍 CPU 离线评测、AirSim 直连、原始 WRP 评测和 Web 控制台云端视觉配置。
+[WRP 室内搜索与仿真回归](docs/WRP_INDOOR.md) 介绍 CPU 离线评测、AirSim 直连、原始 WRP 评测和 Web 控制台模型配置。
 
 OWL SDK 多机接入、协同建图、相对定位与仿真验证见 [多机 Harness 说明](docs/MULTI_ROBOT.md)。下方 `agent/` 章节描述原有 AirSim 研究执行链，当前 OWL 控制与技能执行使用 `src/uav_agent/` 和 `robot/robot_sdk/`。
 

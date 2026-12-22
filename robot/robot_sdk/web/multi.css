@@ -63,30 +63,8 @@ button:disabled { cursor: default; }
 .recording .toggle[aria-checked="true"] { color: #a03429; }
 .recording .toggle[aria-checked="true"] i { background: #ba4035; border-color: #9d3329; }
 #record-notice { top: 76px; bottom: auto; overflow-wrap: anywhere; }
-.device-vision { container-type: inline-size; margin: 0 0 12px; }
-.vision-options {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px;
-  background: #ece6d9; border: 1px solid var(--line); border-radius: 8px;
-}
-.vision-options button {
-  display: flex; align-items: center; justify-content: center; gap: 4px; padding: 5px 1px;
-  min-height: 29px; font-size: .85rem; color: #685e4c; background: transparent;
-  border: 1px solid transparent; border-radius: 6px; white-space: nowrap;
-}
-.vision-options svg {
-  width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8;
-  stroke-linecap: round; stroke-linejoin: round;
-}
-.vision-options button:enabled:hover { color: var(--text); background: var(--recessed); }
-.vision-options button[aria-pressed="true"] {
-  color: #714808; background: var(--panel); border-color: #d4bc87;
-  box-shadow: 0 1px 2px #513c1214; font-weight: 650;
-}
-.vision-options button:disabled:not([aria-pressed="true"]) { opacity: .55; }
-.vision-hint { margin-top: 5px; line-height: 1.5; color: var(--warning); }
-@container (max-width: 160px) {
-  .vision-options svg { display: none; }
-}
+.vision-hint { margin: 0 0 12px; line-height: 1.5; }
+.vision-hint.warning { color: var(--warning); }
 .device-backend { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 5px 8px; margin-bottom: 8px; }
 .device-backend label { display: grid; gap: 4px; font-size: .8rem; }
 .backend-choice { margin-left: 0; max-width: none; min-height: 32px; width: 100%; }
@@ -101,6 +79,7 @@ button:disabled { cursor: default; }
 .view-status { color: var(--muted); font-size: .75rem; white-space: nowrap; }
 .camera-frame { background: #292720; position: relative; aspect-ratio: 16 / 9; display: grid; place-items: center; }
 .camera-frame img { width: 100%; height: 100%; object-fit: contain; position: absolute; inset: 0; }
+.camera-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .camera-placeholder { color: #e0d5bc; font-size: .85rem; padding: 12px; text-align: center; }
 .empty { display: grid; place-items: center; min-height: 115px; border: 1px dashed #d5c7a8; border-radius: 10px; padding: 17px; color: var(--muted); background: #faf5e9; text-align: center; font-size: .87rem; }
 .panel-header, .map-heading { justify-content: space-between; gap: 10px; }

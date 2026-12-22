@@ -20,17 +20,19 @@ from .connections import require_env
 from .connections import sdk_endpoint as _sdk_endpoint
 from .edge import EdgeAgent
 from .instruction_agent import InstructionAgent
-from .instructions import MAP_SKILLS
+from .instructions import MAP_SKILLS, VISUAL_TARGET_SKILLS
 from .memory import MissionMemory
 from .mission import Assignment, InstructionMission, PlanInbox, SearchMission, label, number
 from .models import CloudChat, InternVL
 from .open_vocabulary import OpenVocabularyDetector
+from .qwen import QwenAgentModel, ReviewedOwlDetector
 from .robot import (
     DEFAULT_BATTERY_FRACTION,
     DEFAULT_RETURN_BATTERY_RESERVE,
     RobotProfile,
     RobotSkills,
     SdkRobot,
+    SkillError,
 )
 
 
@@ -87,12 +89,9 @@ def _cloud(config: dict) -> CloudChat:
     return CloudChat(config['base_url'], config['model'], token)
 
 
-def _visual_skills(cfg: dict) -> tuple:
-    """Optional detectors: local OWLv2 (`open_vocabulary`) or the WRP cloud model (`cloud_vision`). The cloud detector
-    also enables the mapping prerequisite unless `cloud_vision.overview` is false."""
+def _visual_skills(cfg: dict, backends: dict | None = None) -> tuple:
+    """SDK profiles combine both services. Standalone simulations can use either one."""
     if 'cloud_vision' in cfg:
-        if 'open_vocabulary' in cfg:
-            raise ValueError('configure either open_vocabulary or cloud_vision')
         raw = cfg['cloud_vision']
         if not isinstance(raw, dict):
             raise ValueError('cloud_vision must be an object')
@@ -123,10 +122,37 @@ def _visual_skills(cfg: dict) -> tuple:
                     raise ValueError(f'cloud_vision.overview.{key} must be nonnegative')
         token = require_env(label(raw['token_env'], 'cloud_vision.token_env')) if 'token_env' in raw else ''
         model = label(raw.get('model', 'qwen3.8-27b'), 'cloud_vision.model')
-        return CloudVisionDetector(CloudVision(base_url, model, token), compact=compact), overview
+        cloud = CloudVision(base_url, model, token)
+        if 'open_vocabulary' in cfg:
+            local = OpenVocabularyDetector(cfg['open_vocabulary'], backends)
+            return ReviewedOwlDetector(cloud, local), overview
+        return CloudVisionDetector(cloud, compact=compact), overview
     if 'open_vocabulary' in cfg:
         return OpenVocabularyDetector(cfg['open_vocabulary']), None
     return None, None
+
+
+def _sdk_model(cfg: dict, backends: dict) -> tuple[QwenAgentModel, dict | None]:
+    if 'cloud_vision' not in cfg or 'open_vocabulary' not in cfg:
+        raise ValueError('SDK Agent profiles require cloud_vision (Qwen) and open_vocabulary (OWLv2)')
+    detector, overview = _visual_skills(cfg, backends)
+    return QwenAgentModel(detector), overview
+
+
+async def _prepare_detection(detector, skills, targets):
+    if not detector or not targets:
+        return
+    if isinstance(detector, ReviewedOwlDetector):
+        await detector.prepare_queries(targets)
+    else:
+        detector.prepare_targets(targets)
+    observation = await skills.observe()
+    try:
+        await detector.detect(targets[0], observation)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        if isinstance(detector, ReviewedOwlDetector):
+            raise SkillError(f'OWLv2 检测预检失败，请检查本机模型目录和运行设备。{exc}') from exc
+        raise
 
 
 def _initial(agents: dict[str, EdgeAgent]) -> None:
@@ -293,7 +319,7 @@ async def _run_mission(
     if 'saved_maps' in cfg and not instruction_mode:
         raise ValueError('saved_maps currently requires a single-robot instruction mission')
     if instruction_mode and (args.coordinated or len(cfg['robots']) != 1):
-        raise ValueError('instruction missions use one robot with the local edge model')
+        raise ValueError('instruction missions use one robot')
     parser = InstructionMission if instruction_mode else SearchMission
     mission = parser.parse(mission_config)
     if args.target:
@@ -301,16 +327,13 @@ async def _run_mission(
             raise ValueError('use --instruction for this configuration')
         mission = replace(mission, target=label(args.target, 'target'))
     agents = {}
-    models = {}
+    backends = {}
     fleet_specs = _fleet_specs(args.fleet_config) if any('host' not in raw for raw in cfg['robots']) else {}
     for raw in cfg['robots']:
         profile = _profile(raw)
         if profile.id in agents:
             raise ValueError(f'duplicate robot id {profile.id}')
-        edge = {**cfg.get('edge', {}), **raw.get('edge', {})}
-        key = (edge['model_path'], edge.get('device', 'cuda:0'))
-        if key not in models:
-            models[key] = InternVL(*key)
+        model, overview = _sdk_model({**cfg, **raw}, backends)
         device_mission = mission
         if 'mission' in raw:
             objective = (
@@ -344,62 +367,55 @@ async def _run_mission(
                 map_sessions.append(maps)
         args_for_agent = (
             RobotSkills(robot, profile, device_mission, maps=maps),
-            models[key],
+            model,
             PlanInbox(initial),
             memory,
         )
         if instruction_mode:
-            detector, overview = _visual_skills(cfg)
-            agent = InstructionAgent(*args_for_agent, open_detector=detector, overview=overview)
+            agent = InstructionAgent(*args_for_agent, open_detector=model.detector, overview=overview)
         else:
             agent = EdgeAgent(*args_for_agent)
         agents[profile.id] = agent
     if not agents:
         raise ValueError('configure at least one robot')
-    if not args.execute:
-        reports = []
-        for key, agent in agents.items():
-            if instruction_mode:
-                await agent.compile()
+    if args.execute and len(agents) > 1 and not args.coordinated:
+        raise ValueError('multi-robot execution requires --coordinated')
+    reports = []
+    for key, agent in agents.items():
+        if instruction_mode:
+            steps = await agent.compile()
+            targets = [step.text for step in steps if step.skill in VISUAL_TARGET_SKILLS]
+        else:
+            targets = [mission.target]
+        await agent.model.warm_up()
+        if targets or not args.execute:
             await agent.skills.initialize()
-            state = await agent.skills.get_state()
-            if instruction_mode:
-                if any(step.skill in MAP_SKILLS for step in agent.steps):
-                    await agent.skills.verify_map()
-                clearance = await agent.skills.verify_takeoff_clearance(state)
-                report = {**agent.report(), 'status': 'ready', 'state': state}
-                if clearance is not None:
-                    report['takeoff_clearance'] = clearance
-                reports.append(report)
-            else:
-                reports.append(
-                    {
-                        'device': key,
-                        'status': 'ready',
-                        'state': state,
-                        'waypoints': [point.id for point in agent.mission.waypoints],
-                    }
-                )
+            await _prepare_detection(agent.model.detector, agent.skills, targets)
+        if args.execute:
+            continue
+        state = await agent.skills.get_state()
+        if instruction_mode:
+            if any(step.skill in MAP_SKILLS for step in steps):
+                await agent.skills.verify_map()
+            clearance = await agent.skills.verify_takeoff_clearance(state)
+            report = {**agent.report(), 'status': 'ready', 'state': state}
+            if clearance is not None:
+                report['takeoff_clearance'] = clearance
+            reports.append(report)
+        else:
+            reports.append(
+                {
+                    'device': key,
+                    'status': 'ready',
+                    'state': state,
+                    'waypoints': [point.id for point in agent.mission.waypoints],
+                }
+            )
+    if not args.execute:
         return reports
     if instruction_mode:
-        agent = next(iter(agents.values()))
-        steps = await agent.compile()
-        await next(iter(models.values())).warm_up()
-        visual_targets = [step.text for step in steps if step.skill in ('find', 'photograph_object')]
-        if agent.open_detector and visual_targets:
-            agent.open_detector.prepare_targets(visual_targets)
-            await agent.skills.initialize()
-            await agent.open_detector.detect(visual_targets[0], await agent.skills.observe())
         return await _run_owned_flights(agents, None, args.assignments, memory)
-    if len(agents) > 1 and not args.coordinated:
-        raise ValueError('multi-robot execution requires --coordinated')
     coordinator = FleetCoordinator(agents, _cloud(cfg['cloud']), memory) if args.coordinated else None
-    # Load and exercise the configured local model while the robots are still stationary.
-    for model in models.values():
-        try:
-            await model.select(mission.target, [{'id': 'model_ready', 'distance_m': 0.0}], {})
-        except ValueError:
-            pass  # an invalid choice is recoverable; failures loading the model are not
     _initial(agents)
     return await _run_owned_flights(agents, coordinator, args.assignments, memory)
 
@@ -472,7 +488,7 @@ async def _simulate(args: argparse.Namespace, memory: MissionMemory) -> list[dic
             'obstacles': len(scene.obstacles),
             'exploration_strategy': args.exploration_strategy,
             'model_viewpoint_choices': sum(
-                view['source'] in ('edge_model', 'nearest_available') for view in selected
+                view['source'] in ('cloud_model', 'edge_model', 'nearest_available') for view in selected
             ),
             'frontier_viewpoints': sum('frontier_unknown_cells' in view for view in selected),
             'views_checked': len(checked),

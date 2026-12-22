@@ -3,13 +3,96 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from .cloud_vision import triangulate
 from .mission import InstructionMission
 
 Cell = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class SightLine:
+    """Tentative camera ray in mission coordinates. Only used to rank viewing poses."""
+
+    origin: tuple[float, float]
+    yaw: float  # radians
+    observed_at: float
+    stamp: float | None
+    depth: float | None = None
+
+    @property
+    def direction(self):
+        return math.cos(self.yaw), math.sin(self.yaw)
+
+    def point(self, distance):
+        return tuple(x + distance * d for x, d in zip(self.origin, self.direction))
+
+    def agrees(self, other: SightLine) -> bool:
+        if math.dist(self.origin, other.origin) > 2.0:
+            return False
+        if self.depth and other.depth:
+            return math.dist(self.point(self.depth), other.point(other.depth)) < 0.85
+        # Compare rays at a common range before trying to intersect them.
+        distance = self.depth or other.depth or CameraCoverage.range_m
+        return math.dist(self.point(distance), other.point(distance)) < 1.0 and abs(
+            math.remainder(self.yaw - other.yaw, math.tau)
+        ) < math.radians(55)
+
+
+@dataclass
+class SearchHints:
+    """Bound the detour for a description even if a distractor keeps reappearing."""
+
+    recent: list[SightLine] = field(default_factory=list)
+    focus: SightLine | None = None
+    attempts: int = 0
+    total: int = 0
+    blocked_edge: bool = False
+
+    def observe(self, ray: SightLine) -> bool:
+        if self.focus and ray.observed_at < self.focus.observed_at:
+            return False
+        if self.recent and ray.observed_at < self.recent[-1].observed_at - 90:
+            return False
+        self.recent = [r for r in self.recent if abs(ray.observed_at - r.observed_at) <= 90][-7:]
+        prior = next((r for r in reversed(self.recent) if ray.agrees(r)), None)
+        if prior and (
+            ray.observed_at == prior.observed_at or (ray.stamp is not None and ray.stamp == prior.stamp)
+        ):
+            return False
+        self.recent.append(ray)
+        if not prior:
+            return False
+        if not ray.depth and math.dist(prior.origin, ray.origin) >= 0.35:
+            point = triangulate([(r.origin, r.direction) for r in (prior, ray)])
+            if point and 0.6 <= math.dist(point, ray.origin) <= 5.0:
+                ray = replace(ray, depth=math.dist(point, ray.origin))
+        if self.focus is None or self.blocked_edge or not self.focus.agrees(ray):
+            self.attempts = 0
+        self.focus, self.blocked_edge = ray, False
+        return True
+
+    def after_blocked_turn(self, ray: SightLine) -> None:
+        self.focus, self.blocked_edge, self.attempts = ray, True, 0
+
+    def active(self, now: float, position: tuple) -> SightLine | None:
+        ray = self.focus
+        if (
+            not ray
+            or self.total >= 6
+            or self.attempts >= (1 if self.blocked_edge else 3)
+            or not 0 <= now - ray.observed_at <= (20 if self.blocked_edge else 90)
+            or math.dist(position[:2], ray.origin) > 2.0
+        ):
+            return None
+        return ray
+
+    def dismiss(self):
+        self.focus = None
+        self.recent.clear()
 
 
 @dataclass

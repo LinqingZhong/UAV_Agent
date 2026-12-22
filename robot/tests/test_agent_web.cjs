@@ -34,7 +34,7 @@ function boot() {
   };
   const context = vm.createContext({ document, Option: Element, console,
     setTimeout() {}, clearTimeout() {}, crypto: { randomUUID: () => 'request' },
-    window: { addEventListener() {} }, URL, Map, Set });
+    window: { addEventListener() {}, showCameraFeed() {} }, URL, Map, Set });
   const source = readFileSync(`${__dirname}/../robot_sdk/web/agent.js`, 'utf8').replace(/poll\(\);\s*$/, '');
   vm.runInContext(source, context);
   vm.runInContext(`
@@ -99,33 +99,18 @@ test('approach events show the range interval, verification failures and station
   assert.match(title('approach_target_reacquire', { turn: false }), /保持朝向/);
 });
 
-test('cloud image disclosure follows the configured device and refreshes on configuration changes', () => {
+test('Agent shows a single detection and review pipeline and discloses cloud uploads', () => {
   const { context, elements } = boot();
-  vm.runInContext("state.visionModes = {a: 'cloud_vision', b: 'open_vocabulary'}; renderDevices();", context);
-  const cards = elements.get('devices');
-  assert.match(cards.children[0].children[2].textContent, /云端视觉.*发送相机图像/);
-  assert.match(cards.children[1].children[2].textContent, /本地 OWLv2/);
-  vm.runInContext("state.visionModes = {}; renderDevices();", context);
-  assert.equal(cards.children[0].children.length, 2);
+  vm.runInContext("$('run-device').value = '*'; updateComposer(); renderDevices();", context);
+  assert.match(elements.get('composer-help').textContent, /云端 Qwen.*上传候选裁图.*相机画面/);
+  for (const card of elements.get('devices').children) {
+    assert.match(card.children[2].textContent, /OWLv2 检测.*Qwen 复核/);
+  }
 });
 
-test('Agent reflects per-device fleet settings without a second selector', () => {
+test('single and broadcast submissions omit vision settings and retries keep the request ID', async () => {
   const { context, elements } = boot();
-  const run = code => vm.runInContext(code, context);
-  run(`state.visionModes = {a: 'cloud_vision', b: 'edge'};
-    $('run-device').value = '*'; updateComposer(); renderDevices();`);
-  assert.equal(elements.has('vision-cloud'), false);
-  assert.match(elements.get('composer-help').textContent, /a 使用云端视觉.*上传相机图像/);
-  assert.equal(elements.get('devices').children[1].children[2].textContent, '本地视觉');
-  run("state.visionModes.a = 'edge'; updateComposer(); renderDevices()");
-  assert.doesNotMatch(elements.get('composer-help').textContent, /上传相机图像/);
-  assert.equal(elements.get('devices').children[0].children[2].textContent, '本地视觉');
-});
-
-test('single and broadcast submissions include the chosen mode, including retries after a switch', async () => {
-  const { context, elements } = boot();
-  vm.runInContext(`state.visionModes = {a:'edge', b:'edge'};
-    $('run-device').value = 'a'; state.selected = 's'; updateComposer();
+  vm.runInContext(`$('run-device').value = 'a'; state.selected = 's'; updateComposer();
     var sent = [], sequence = 0;
     crypto.randomUUID = () => String(++sequence);
     refresh = async () => {};
@@ -133,15 +118,13 @@ test('single and broadcast submissions include the chosen mode, including retrie
   const submit = () => elements.get('composer').handlers.submit({ preventDefault() {} });
   await submit();
   await submit();
-  vm.runInContext("state.visionModes.a = 'cloud_vision'; updateComposer()", context);
-  await submit();
   vm.runInContext("$('run-device').value = '*'; updateComposer()", context);
   await submit();
   const requests = JSON.parse(vm.runInContext('JSON.stringify(sent)', context));
-  assert.deepEqual(requests.map(([,body]) => body.vision_mode), ['edge', 'edge', 'cloud_vision', {a: 'cloud_vision', b: 'edge'}]);
-  assert.deepEqual(requests.map(([,body]) => body.request_id), ['1','1','2','3']);
-  assert.match(requests[3][0], /\/batch$/);
-  assert.deepEqual(Object.keys(requests[3][1].instructions), ['a','b']);
+  assert.ok(requests.every(([, body]) => !('vision_mode' in body)));
+  assert.deepEqual(requests.map(([,body]) => body.request_id), ['1','1','2']);
+  assert.match(requests[2][0], /\/batch$/);
+  assert.deepEqual(Object.keys(requests[2][1].instructions), ['a','b']);
 });
 
 test('an online camera shows an out-of-range measurement until it recovers', () => {
@@ -253,4 +236,70 @@ test('OWL telemetry distinguishes lost RC from lost console without disabling la
   vm.runInContext('state.connected = false; renderDevices();', context);
   assert.match(summary(), /状态未知/);
   assert.doesNotMatch(summary(), /空中|收到遥控输入/);
+});
+
+test('live cameras share a frame, align labels with letterboxing and clear old reviews', async () => {
+  const window = { devicePixelRatio: 2 };
+  const requests = [], strokes = [], labels = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let tick, serial = 0, fail = false;
+  const boxes = [
+    { target: '蓝色水瓶', score: 0.8137, box: [100, 200, 500, 800], verified: false },
+    { target: '背包', score: 0.47, box: [625, 200, 950, 800], verified: true },
+  ];
+  const context = vm.createContext({
+    window, document: { addEventListener() {} }, AbortSignal,
+    setInterval(fn) { tick = fn; },
+    URL: { createObjectURL: () => 'blob:' + (++serial), revokeObjectURL() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    async fetch(path) {
+      requests.push(path);
+      return {
+        ok: !fail, blob: async () => ({}),
+        headers: { get: name => name === 'X-Detections' && boxes.length ? JSON.stringify(boxes) : null },
+      };
+    },
+  });
+  vm.runInContext(readFileSync(`${__dirname}/../robot_sdk/web/camera.js`, 'utf8'), context);
+  function camera(width, height) {
+    const ctx = {
+      scale() {}, measureText: text => ({ width: text.length * 6 }), fillRect() {},
+      strokeRect(...args) { if (this.lineWidth === 2) strokes.push([this.strokeStyle, ...args]); },
+      fillText(text) { labels.push(text); },
+    };
+    const canvas = { getContext: () => ctx }, placeholder = {};
+    const image = Object.assign(new Element(), {
+      parentElement: { querySelector: sel => sel === '.camera-overlay' ? canvas : placeholder },
+      clientWidth: width, clientHeight: height, naturalWidth: 200, naturalHeight: 200,
+      isConnected: true, decode: async () => {},
+    });
+    return { image, canvas, placeholder };
+  }
+  const a = camera(400, 200), b = camera(200, 400);
+  window.showCameraFeed(a.image, 'OWL-01');
+  window.showCameraFeed(b.image, 'OWL-01');
+  await flush();
+  assert.deepEqual(requests, ['/api/camera/OWL-01?overlay=1']);
+  assert.equal(a.image.src, b.image.src);
+  assert.equal(a.canvas.width, 800);
+  assert.deepEqual(strokes[0], ['#ffce42', 120, 40, 80, 120]);
+  assert.deepEqual(strokes[2], ['#ffce42', 20, 140, 80, 120]);
+  assert.equal(strokes[1][0], '#42ed87');
+  assert.deepEqual(labels.slice(0, 2), ['蓝色水瓶  81.4%', '✓ 背包  47.0%']);
+  boxes[0].verified = true;
+  tick();
+  await flush();
+  assert.equal(strokes[4][0], '#42ed87');
+  assert.equal(labels[4], '✓ 蓝色水瓶  81.4%');
+  window.showCameraFeed(a.image, null);
+  assert.ok(a.image.hidden && a.canvas.hidden && !a.placeholder.hidden);
+  assert.ok(!b.canvas.hidden);
+  boxes.length = 0;
+  tick();
+  await flush();
+  assert.ok(!b.image.hidden && b.canvas.hidden);
+  fail = true;
+  tick();
+  await flush();
+  assert.ok(b.image.hidden && b.canvas.hidden && !b.placeholder.hidden);
 });

@@ -6,20 +6,25 @@ import os
 import tempfile
 import time
 import unittest
+from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from uav_agent.cli import _visual_skills
+from uav_agent.cli import _search, _visual_skills
 from uav_agent.cloud_vision import CloudVisionDetector, TargetSpec
+from uav_agent.exploration import CandidateView
 from uav_agent.instruction_agent import InstructionAgent
 from uav_agent.instructions import Step
 from uav_agent.memory import MissionMemory
-from uav_agent.mission import Assignment, InstructionMission, PlanInbox
+from uav_agent.mission import Assignment, InstructionMission, PlanInbox, Waypoint
 from uav_agent.models import Detection
-from uav_agent.open_vocabulary import OpenVocabularyDetector
+from uav_agent.open_vocabulary import ObjectCandidate, OpenVocabularyDetector, visual_queries
+from uav_agent.qwen import QwenAgentModel, ReviewedOwlDetector
 from uav_agent.robot import Observation, SkillError
 from uav_agent.simulation import SCENES, RoomRobot, simulation_skills
+from uav_agent.visibility import CameraCoverage
+from uav_agent.vision_preview import VisionPreview
 from uav_agent.web_mission import WebProfile, prepare
 
 RED, BLUE = 'red toolbox', 'blue toolbox'
@@ -390,89 +395,567 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
             json.dumps(
                 {
                     'mission': {},
-                    'edge': {'model_path': 'unused'},
+                    'open_vocabulary': {'model_path': 'unused'},
+                    'cloud_vision': {'base_url': 'http://localhost:8133/v1'},
                     'robots': [{'id': 'SIM', 'capabilities': ['flight', 'camera', 'waypoint', 'map3d']}],
                     **config,
                 }
             ),
             encoding='utf-8',
         )
-        return WebProfile(path, {('unused', 'cuda:0'): self.model})
+        return WebProfile(path, {})
 
-    def make_agent(self, profile, mode=None):
-        return profile.agent(('127.0.0.1', 1, 'dummy'), 'run', 'search', self.memory, vision_mode=mode)
+    def make_agent(self, profile):
+        return profile.agent(('127.0.0.1', 1, 'dummy'), 'run', 'Find a blue toolbox', self.memory)
 
-    async def test_web_switch_is_per_run_and_local_never_needs_cloud_credentials(self):
-        raw = {'base_url': 'http://localhost:8133/v1', 'token_env': 'WRP_TEST_TOKEN'}
-        profile = self.profile(web_cloud_vision=raw)
-        self.assertEqual(profile.vision_mode, 'edge')
-        with patch.dict(os.environ, WRP_TEST_TOKEN='test'):
-            cloud = self.make_agent(profile, 'cloud_vision')
-        with patch.dict(os.environ, clear=True):
-            local = self.make_agent(profile)
-            explicit = self.make_agent(self.profile(cloud_vision=raw), 'edge')
-        self.assertIsNone(local.open_detector)
-        self.assertIsNone(explicit.open_detector)
-        self.assertIsNone(local.overview)
-        self.assertEqual([step.skill for step in await local.compile()], ['find', 'find'])
-        self.assertIsInstance(cloud.open_detector, CloudVisionDetector)
-        self.assertEqual([step.skill for step in await cloud.compile()], ['map_area', 'find', 'find'])
-        self.assertIs(cloud.model, local.model)
-        cloud.skills = self.agent.skills
-        cloud.open_detector.detect = AsyncMock(side_effect=ConnectionRefusedError())
-        with self.assertRaisesRegex(SkillError, '云端视觉预检失败'):
-            await prepare(cloud)
-        self.assertFalse(cloud.skills.motion_attempted)
-
-    def test_web_rejects_unconfigured_or_invalid_vision_choices(self):
-        profile = self.profile()
-        for mode in ['cloud_vision', 'unknown', {'base_url': 'http://localhost'}]:
-            with self.subTest(mode=mode), self.assertRaises(ValueError):
-                self.make_agent(profile, mode)
-        with self.assertRaises(ValueError):
-            self.profile(web_cloud_vision={}, cloud_vision={})
-
-    async def test_web_preflight_shares_cli_configuration_but_not_detector_caches(self):
-        raw = dict(
-            base_url='http://localhost:8133/v1',
-            model='test-model',
-            token_env='WRP_TEST_TOKEN',
-            compact=True,
-            overview={'share': 0.3},
-        )
+    async def test_web_shares_one_endpoint_and_weights_but_not_run_caches(self):
+        raw = dict(base_url='http://localhost:8133/v1', token_env='WRP_TEST_TOKEN', overview={'share': 0.3})
         profile = self.profile(cloud_vision=raw)
         with patch.dict(os.environ, WRP_TEST_TOKEN='fixture'):
             agent = self.make_agent(profile)
             other = self.make_agent(profile)
-        self.assertEqual(profile.vision_mode, 'cloud_vision')
-        self.assertIsInstance(agent.open_detector, CloudVisionDetector)
-        self.assertEqual(agent.open_detector.cloud.token, 'fixture')
-        self.assertEqual(agent.open_detector.cloud.model, 'test-model')
-        self.assertTrue(agent.open_detector.compact)
+        self.assertIsInstance(agent.model, QwenAgentModel)
+        self.assertIsInstance(agent.open_detector, ReviewedOwlDetector)
+        self.assertIsInstance(agent.open_detector.local, OpenVocabularyDetector)
+        self.assertIs(agent.model.cloud, agent.open_detector.cloud)
+        self.assertEqual(agent.model.cloud.token, 'fixture')
+        self.assertEqual(agent.model.cloud.model, 'qwen3.8-27b')
         self.assertEqual(agent.overview, {'share': 0.3})
         self.assertIsNot(agent.open_detector, other.open_detector)
+        self.assertIsNot(agent.open_detector.local, other.open_detector.local)
+        self.assertIs(agent.open_detector.local.backend, other.open_detector.local.backend)
+        self.assertEqual([s.skill for s in await agent.compile()], ['map_area', 'find'])
+
+    async def test_preflight_prepares_english_queries_and_checks_local_inference(self):
+        agent = self.make_agent(self.profile())
         agent.skills = self.agent.skills
-        agent.open_detector.detect = AsyncMock(return_value=())
+        agent.model.compile_instruction = AsyncMock(
+            return_value={'steps': [{'skill': 'find', 'object': '蓝色工具箱'}]}
+        )
+        agent.model.cloud.complete = AsyncMock(
+            side_effect=[{'ready': True}, {'category': 'toolbox', 'attributes': {'body': 'blue'}}]
+        )
+        agent.open_detector.local._detect = Mock(return_value=())
         await prepare(agent)
-        agent.open_detector.detect.assert_awaited_once()
-        self.assertEqual([step.skill for step in agent.steps], ['map_area', 'find', 'find'])
+        queries = agent.open_detector.local._detect.call_args.args[1]
+        self.assertEqual(queries[0], 'toolbox')
+        self.assertIn('a toolbox with a blue body', queries)
+        self.assertIn('a partially occluded toolbox', queries)
+        self.assertEqual(agent._mission_started()['visual_queries']['蓝色工具箱'], queries)
+        self.assertEqual(agent.model.cloud.complete.await_count, 2)
+        self.assertFalse(agent.skills.motion_attempted)
+        agent.model.cloud.complete = AsyncMock(side_effect=ConnectionRefusedError())
+        with self.assertRaisesRegex(SkillError, 'Qwen 预检失败'):
+            await prepare(agent)
         self.assertFalse(agent.skills.motion_attempted)
 
-    async def test_web_no_overview_and_legacy_modes(self):
+    async def test_cli_checks_both_models_without_motion(self):
+        path = self.profile().path
+        cfg = json.loads(path.read_text(encoding='utf-8'))
+        cfg['robots'][0].update(host='unused', allowed_backends=['room_sim'])
+        path.write_text(json.dumps(cfg), encoding='utf-8')
+        args = Namespace(
+            config=path, instruction='Find a blue toolbox', target=None, execute=False, coordinated=False
+        )
+        with (
+            patch('uav_agent.cli._sdk_endpoint', return_value=()),
+            patch('uav_agent.cli.SdkRobot', return_value=self.robot),
+            patch('uav_agent.cloud_vision.CloudVision.complete', new_callable=AsyncMock) as cloud,
+            patch.object(OpenVocabularyDetector, '_detect', return_value=()) as detect,
+        ):
+            cloud.side_effect = [{'ready': True}, {'category': 'toolbox', 'attributes': {'body': 'blue'}}] * 2
+            self.assertEqual((await _search(args, self.memory))[0]['status'], 'ready')
+            self.assertEqual(detect.call_args.args[1], visual_queries('toolbox', (('body', 'blue'),)))
+            detect.side_effect = RuntimeError('weights unavailable')
+            with self.assertRaisesRegex(SkillError, 'OWLv2 检测预检失败'):
+                await _search(args, self.memory)
+        self.assertFalse(self.robot.airborne)
+        self.assertFalse(self.robot.routes)
+
+    async def test_qwen_select_and_compile_only_accept_allowed_choices(self):
+        model = self.make_agent(self.profile()).model
+        model.cloud.complete_sync = Mock(side_effect=[{'answer': 2}, {'answer': '3'}, {'answer': '99'}])
+        options = [{'id': 'a'}, {'id': 'b'}]
+        self.assertEqual(await model.select('target', options, {}), 'b')
+        with self.assertRaises(ValueError):
+            await model.select('target', options, {})
+        with self.assertRaisesRegex(ValueError, 'unsupported action'):
+            await model.compile_instruction('mysterious request')
+
+    def configure_owl(self):
+        local = OpenVocabularyDetector(
+            {'model_path': 'unused', 'queries': {RED: ['toolbox'], BLUE: ['toolbox']}}
+        )
+        local._detect = Mock(return_value=(ObjectCandidate('toolbox', 0.24, BOX),))
+        detector = ReviewedOwlDetector(self.cloud, local)
+        detector.specs = self.detector.specs
+        self.agent.open_detector = detector
+        self.agent.model = QwenAgentModel(detector)
+        return detector
+
+    async def test_compound_queries_are_general_and_preserve_manual_overrides(self):
+        detector = self.configure_owl()
+        detector.specs['消防水带'] = TargetSpec('fire hose', ())
+        detector.specs['货运包裹'] = TargetSpec('shipping parcel', ())
+        await detector.prepare_queries([BLUE, '消防水带', '货运包裹', '消防水带'])
+        queries = detector.local.queries
+        self.assertEqual(queries[BLUE], ('toolbox',))
+        self.assertIn('a hose at the edge of the image', queries['消防水带'])
+        self.assertIn('a partially occluded shipping parcel', queries['货运包裹'])
+        self.assertNotIn('water', visual_queries('bottle of water'))
+        detector.local._detect.return_value = (
+            ObjectCandidate('hose', 0.7, BOX),
+            ObjectCandidate('fire hose', 0.4, BOX),
+            ObjectCandidate('parcel', 0.5, (0, 0, 300, 300)),
+        )
+        matches = await detector.detect('消防水带', self.obs)
+        self.assertEqual([c.label for c in matches], ['hose'])
+        self.cloud.complete.assert_not_awaited()
+
+    async def test_clipped_stationary_view_requests_checked_turn_and_fresh_reinspection(self):
+        detector = self.configure_owl()
+        step = Step('photograph_object', BLUE)
+        self.agent.steps = (step,)
+        self.agent.mission = self.agent.exploration.mission = replace(
+            self.agent.mission, initial_search_scan=False, exploration_strategy='frontier'
+        )
+        self.robot.step_s = 0.001
+        right = ObjectCandidate('toolbox', 0.21, (890, 350, 1000, 550))
+        centre = ObjectCandidate('toolbox', 0.78, BOX)
+        detector.local._detect.side_effect = [(right,), (centre,)]
+        self.cloud.complete.return_value['whole'] = True
+        result = await self.agent._execute_step(self.plan, 0, step)
+        self.assertEqual(result['status'], 'completed', result)
+        events = self.memory.context('SIM', 200)['recent']
+        turns = [e['data'] for e in events if e['event'] == 'edge_recheck_requested']
+        self.assertEqual(len(turns), 1)
+        self.assertLess(turns[0]['yaw_delta_deg'], 0)
+        commands = [e['data'] for e in events if e['event'] == 'waypoint_submitted']
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0]['turn_only'])
+        frames = [e['data'] for e in events if e['event'] == 'observation']
+        self.assertFalse(frames[0]['confirmed'])
+        self.assertTrue(frames[-1]['confirmed'])
+        self.assertGreater(frames[-1]['camera_stamp_s'], frames[0]['camera_stamp_s'])
+
+    async def test_survey_edge_is_only_a_bounded_turn_hint_not_a_verified_location(self):
+        detector = self.configure_owl()
+        step = Step('photograph_object', BLUE, required_text='C12')
+        mapping = Step('map_area')
+        self.agent.steps = (mapping, step)
+        detector.local._detect.return_value = (ObjectCandidate('toolbox', 0.2, (0, 300, 140, 640)),)
+        self.agent.skills.observe = AsyncMock(return_value=self.obs)
+        await asyncio.gather(*await self.agent._keyframe(self.plan, 'first', 0))
+        self.assertFalse(self.agent._overview_settled(0))
+        self.assertFalse(self.memory.semantic_sightings('SIM', self.obs.epoch, confirmed_only=False))
+        pose = self.agent.skills.frame.to_local(self.obs.pose)
+        yaw = self.agent.skills.frame.local_yaw_deg(self.obs.heading)
+        view = self.agent._edge_view(self.plan, mapping, 0, pose, yaw)
+        self.assertEqual(view.waypoint.offset, pose)
+        self.assertGreater(view.waypoint.yaw_deg, yaw)
+        self.assertIsNotNone(view.orientation)
+        with self.assertRaisesRegex(SkillError, 'fresh camera frame'):
+            await self.agent._observe_view(self.plan, view.waypoint.id)
+        await asyncio.gather(*await self.agent._keyframe(self.plan, 'repeat', 0))
+        self.assertIsNone(self.agent._edge_view(self.plan, mapping, 0, pose, yaw))
+
+    async def test_preview_updates_each_box_on_review_without_extra_cloud_calls(self):
+        local = self.configure_owl().local
+        extra = (10, 20, 160, 150)
+        local._detect.return_value = (
+            ObjectCandidate('toolbox', 0.24, BOX),
+            ObjectCandidate('toolbox', 0.19, extra),
+        )
+        self.agent.steps = (Step('find', BLUE), Step('return_home'))
+        preview = self.agent.preview = VisionPreview(self.agent)
+        jpeg = self.obs.jpeg
+        expected = [
+            dict(target=BLUE, box=BOX, score=0.24, verified=False),
+            dict(target=BLUE, box=extra, score=0.19, verified=False),
+        ]
+        self.assertEqual(preview.detections(jpeg), expected)
+        self.cloud.complete.assert_not_awaited()
+
+        async def respond(*args, **kwargs):
+            if self.cloud.complete.await_count == 1:
+                return {'is_item': True, 'parts': self.parts}
+            expected[0]['verified'] = True
+            self.assertEqual(preview.detections(jpeg), expected)
+            return {'is_item': False}
+
+        self.cloud.complete.side_effect = respond
+        await self.agent._survey_objects(BLUE, '', jpeg)
+        self.assertEqual(preview.detections(jpeg), expected)
+        self.agent.results.append({'skill': 'find', 'status': 'found'})
+        self.assertEqual(preview.detections(jpeg), expected[:1])
+        self.assertEqual(self.cloud.complete.await_count, 2)
+
+    async def test_preview_only_confirms_the_current_inscription_and_target(self):
+        self.configure_owl()
+        self.agent.steps = (
+            Step('takeoff'),
+            Step('map_area'),
+            Step('find', BLUE, required_text='A101'),
+            Step('photograph_object', BLUE, required_text='B204'),
+            Step('find', RED),
+        )
+        preview = self.agent.preview = VisionPreview(self.agent)
+        jpeg = self.obs.jpeg
+        self.assertEqual(preview.detections(jpeg), [])
+        self.agent.results.append({})
+        self.cloud.complete.return_value['parts']['text'] = {'visible': True, 'value': 'B204'}
+        await self.agent._survey_objects(BLUE, 'A101', jpeg)
+        self.assertFalse(preview.detections(jpeg)[0]['verified'])
+        await self.agent._survey_objects(BLUE, 'B204', jpeg)
+        self.assertEqual(len(preview.detections(jpeg)), 1)
+        self.assertTrue(preview.detections(jpeg)[0]['verified'])
+        self.agent.results.append({})
+        self.assertFalse(preview.detections(jpeg)[0]['verified'])
+        self.agent.results.append({})
+        self.assertTrue(preview.detections(jpeg)[0]['verified'])
+        self.agent.results.append({})
+        self.assertEqual(preview.detections(jpeg)[0]['target'], RED)
+        self.assertFalse(preview.detections(jpeg)[0]['verified'])
+
+    async def test_preview_expires_and_rejects_stale_reviews_and_unrelated_frames(self):
+        local = self.configure_owl().local
+        self.agent.steps = (Step('find', BLUE),)
+        preview = self.agent.preview = VisionPreview(self.agent)
+        jpeg = self.obs.jpeg
+        key = (BLUE, '')
+        match = [{'match': True, 'box_1000': BOX}]
+        now = time.monotonic()
+        preview.reviewed(key, now - 1, jpeg, match)
+        similar, _ = await self.robot.camera()
+        self.assertNotEqual(jpeg, similar)
+        self.assertTrue(preview.detections(similar)[0]['verified'])
+        local._detect.return_value = (
+            ObjectCandidate('toolbox', 0.65, (280, 300, 580, 600)),
+            ObjectCandidate('toolbox', 0.64, (420, 300, 720, 600)),
+        )
+        pair = preview.detections(similar)
+        self.assertEqual(len(pair), 2)
+        self.assertLessEqual(sum(item['verified'] for item in pair), 1)
+        local._detect.return_value = (ObjectCandidate('toolbox', 0.65, (50, 20, 240, 200)),)
+        self.assertFalse(preview.detections(similar)[0]['verified'])
+        local._detect.return_value = (ObjectCandidate('toolbox', 0.65, BOX),)
+        self.robot.position = (1.9, 0.2, 0.95)
+        changed, _ = await self.robot.camera()
+        self.assertFalse(preview.detections(changed)[0]['verified'])
+        with patch('uav_agent.vision_preview.time.monotonic', return_value=now + 5):
+            self.assertFalse(preview.detections(jpeg)[0]['verified'])
+        preview.reviewed(key, now, jpeg, [{'match': None, 'box_1000': BOX}])
+        preview.reviewed(key, now - 0.5, jpeg, match)
+        self.assertFalse(preview.detections(jpeg)[0]['verified'])
+        local._detect.return_value = ()
+        self.assertEqual(preview.detections(jpeg), [])
+
+    async def test_owl_boxes_only_then_cached_qwen_review_for_survey_and_confirmation(self):
+        detector = self.configure_owl()
+        self.cloud.complete.return_value['whole'] = True
+        self.assertEqual((await detector.detect(BLUE, self.obs))[0].score, 0.24)
+        self.cloud.complete.assert_not_awaited()
+        self.assertTrue((await self.agent._survey_objects(BLUE, '', self.obs.jpeg))[0]['match'])
+        result = await self.agent._detect_target(BLUE, self.obs)
+        self.assertTrue(result.confirmed)
+        self.assertEqual(result.box, BOX)
+        self.assertTrue(
+            (await self.agent._frame_photo(BLUE, self.obs, required_text='', approach=False)).confirmed
+        )
+        self.cloud.complete.assert_awaited_once()
+        prompt, crop = self.cloud.complete.await_args.args
+        self.assertIn('close-up', prompt)
+        self.assertNotIn('blue', prompt)
+        self.assertNotEqual(crop, self.obs.jpeg)
+        self.assertFalse((await self.agent._detect_target(RED, self.obs)).confirmed)
+
+    async def test_no_cloud_detection_fallback_on_empty_or_failed_local_inference(self):
+        detector = self.configure_owl()
+        detector.local._detect.side_effect = [(), RuntimeError('unavailable')]
+        self.agent.model.detect = AsyncMock()
+        for target in (BLUE, RED):
+            self.assertFalse((await self.agent._detect_target(target, self.obs)).confirmed)
+        self.cloud.complete.assert_not_awaited()
+        self.agent.model.detect.assert_not_awaited()
+
+    async def test_owl_ocr_and_full_outline_are_required_on_the_same_crop(self):
+        self.configure_owl()
+        self.cloud.complete.return_value['parts']['text'] = {'visible': True, 'value': 'B204'}
+        result = await self.agent._frame_photo(
+            BLUE, self.obs, approach=False, required_text='B204', require_full_outline=True
+        )
+        self.assertFalse(result.confirmed)
+        self.assertTrue(result.reframe)
+        result = await self.agent._frame_photo(
+            BLUE, self.obs, approach=False, required_text='B204', require_full_outline=False
+        )
+        self.assertTrue(result.confirmed)
+        self.assertFalse(
+            (await self.agent._frame_photo(BLUE, self.obs, approach=False, required_text='A101')).confirmed
+        )
+        self.cloud.complete.assert_awaited_once()
+        self.assertNotIn('B204', self.cloud.complete.await_args.args[0])
+
+    async def test_nested_proposals_review_one_real_outer_box_and_keep_the_neighbour(self):
+        detector = self.configure_owl()
+        boxes = [
+            (313, 573, 353, 685),
+            (286, 559, 310, 652),
+            (286, 557, 357, 713),
+            (296, 637, 357, 721),
+            (490, 525, 635, 710),
+        ]
+        # Two fragments, their enclosing proposal, a lower fragment, and another object.
+        detector.local._detect.return_value = tuple(
+            ObjectCandidate('toolbox', score, box)
+            for score, box in zip((0.47, 0.44, 0.42, 0.27, 0.24), boxes)
+        )
+        objects = await detector.survey(BLUE, self.obs.jpeg)
+        self.assertEqual([item['box_1000'] for item in objects], [boxes[2], boxes[-1]])
+        self.assertEqual(self.cloud.complete.await_count, 2)
+
+    async def test_moving_hint_must_be_fresh_on_arrival_and_still_at_the_hold_pose(self):
+        self.configure_owl()
+        step = Step('photograph_object', BLUE)
+        obs = replace(self.obs, time_s=time.time() - 5)
+        self.agent.last_state = {'position': obs.pose}
+        pose = self.agent.skills.frame.to_local(obs.pose)
+        box = (0, 200, 140, 570)
+        self.agent._offer_edge(self.plan, BLUE, box, obs, 'moving')
+        self.assertIsNone(self.agent._edge_hint)
+        with patch('uav_agent.instruction_agent.time.time', return_value=obs.time_s + 0.5):
+            self.agent._offer_edge(self.plan, BLUE, box, obs, 'moving')
+        held = self.agent._edge_hint
+        drifted = (pose[0] + 0.25, *pose[1:])
+        self.assertIsNone(self.agent._edge_view(self.plan, step, 0, drifted, 0))
+        self.agent._edge_hint = held
+        self.assertIsNotNone(self.agent._edge_view(self.plan, step, 0, pose, 0))
+
+    async def test_survey_and_stationary_unknowns_share_a_hint_but_never_photo_evidence(self):
+        self.configure_owl()
+        self.agent.exploration.camera = CameraCoverage()
+        step = Step('photograph_object', BLUE, required_text='B204')
+        self.agent.steps = (Step('map_area'), step)
+        self.agent.skills.observe = AsyncMock(return_value=self.obs)
+        await asyncio.gather(*await self.agent._keyframe(self.plan, 'one', 0))
+        track = self.agent._hints(self.plan, step)
+        self.assertIsNone(track.focus)
+        self.agent.skills.observe.return_value = replace(
+            self.obs, metadata={'stamp_s': self.obs.camera_stamp + 1}, time_s=time.time()
+        )
+        ready = await self.agent._inspect_visual_target(
+            self.plan, 'second', step, self.agent._visual_detector(step)
+        )
+        self.assertFalse(ready)
+        self.assertFalse(self.agent.evidence)
+        self.assertIsNotNone(track.focus)
+        self.assertIsNone(self.agent._hints(self.plan, replace(step, required_text='D301')).focus)
+        self.assertIsNone(self.agent._hints(replace(self.plan, revision=2), step).focus)
+        self.assertFalse(self.agent._overview_settled(0))
+        self.agent._reject_contradictions(
+            (BLUE, 'B204'),
+            self.plan,
+            replace(self.obs, time_s=time.time()),
+            [{'match': False, 'box_1000': BOX}],
+        )
+        self.assertIsNone(track.focus)
+        self.assertFalse(self.agent._candidates[BLUE, 'B204'].rejected)
+
+    async def test_interior_outline_missing_changes_view_instead_of_locking_or_approaching(self):
+        detector = self.configure_owl()
+        step = Step('photograph_object', BLUE)
+        self.agent.steps = (step,)
+        self.agent.mission = self.robot.mission = self.agent.skills.mission = replace(
+            self.agent.mission,
+            initial_search_scan=False,
+            exploration_strategy='frontier',
+            occlusion_aware=True,
+            require_observed_free=True,
+            max_actions=8,
+        )
+        self.robot.step_s = 0.001
+        self.agent._recall_attempted.add(0)
+        self.agent.exploration.camera = CameraCoverage()
+        self.agent._note_occlusion(self.plan, step, BOX, self.obs)
+
+        async def review(*args, **kwargs):
+            # The first close-up confirms the colour but the outline is hidden.
+            return {'is_item': True, 'parts': self.parts, 'whole': self.cloud.complete.await_count > 1}
+
+        self.cloud.complete.side_effect = review
+        with patch.object(detector, 'detect', new=AsyncMock(return_value=())):
+            result = await self.agent._execute_step(self.plan, 0, step)
+        self.assertEqual(result['status'], 'completed', result)
+        events = self.memory.context('SIM', 100)['recent']
+        self.assertNotIn('approach_target_locked', [e['event'] for e in events])
+        checks = [e['data'] for e in events if e['event'] == 'side_review_requested']
+        self.assertEqual([c['reason'] for c in checks], ['repeated_uncertain'])
+        frames = [e['data'] for e in events if e['event'] == 'observation']
+        self.assertFalse(frames[0]['confirmed'])
+        self.assertFalse(frames[0]['reframe'])
+        self.assertTrue(frames[-1]['confirmed'])
+        self.assertNotEqual(frames[0]['observer_pose_m'], frames[-1]['observer_pose_m'])
+        self.assertEqual(self.robot.metrics()['clearance_violations'], 0)
+
+    async def test_blocked_edge_turn_replans_a_side_view_and_requires_another_picture(self):
+        detector = self.configure_owl()
+        step = Step('photograph_object', BLUE)
+        self.agent.steps = (step,)
+        self.agent.mission = self.robot.mission = self.agent.skills.mission = replace(
+            self.agent.mission,
+            initial_search_scan=False,
+            exploration_strategy='frontier',
+            occlusion_aware=True,
+            require_observed_free=True,
+            max_actions=8,
+        )
+        self.robot.step_s = 0.001
+        edge = ObjectCandidate('toolbox', 0.42, (890, 350, 1000, 550))
+        center = ObjectCandidate('toolbox', 0.75, BOX)
+        detector.local._detect.side_effect = lambda *_: (
+            (edge,) if detector.local._detect.call_count == 1 else (center,)
+        )
+        self.cloud.complete.return_value['whole'] = True
+        navigate = self.agent._navigate_waypoint
+
+        async def refuse_turn(plan, waypoint, **options):
+            if options.get('turn_only'):
+                raise SkillError('in-place turn clearance blocked by occupancy at (0.1, 0.2, 1)')
+            return await navigate(plan, waypoint, **options)
+
+        with (
+            patch.object(self.agent, '_navigate_waypoint', side_effect=refuse_turn),
+            patch.object(detector, 'detect', new=AsyncMock(return_value=())),
+        ):
+            result = await self.agent._execute_step(self.plan, 0, step)
+        events = self.memory.context('SIM', 100)['recent']
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(sum(e['event'] == 'turn_position_blocked' for e in events), 1)
+        checks = [e['data'] for e in events if e['event'] == 'side_review_requested']
+        self.assertEqual([c['reason'] for c in checks], ['turn_blocked'])
+        self.assertEqual(sum(self.agent._edge_attempts.values()), 1)
+        self.assertFalse(any(self.agent._edge_checks.values()))
+        frames = [e['data'] for e in events if e['event'] == 'observation']
+        self.assertFalse(frames[0]['confirmed'])
+        self.assertTrue(frames[-1]['confirmed'])
+        self.assertGreater(frames[-1]['camera_stamp_s'], frames[0]['camera_stamp_s'])
+        self.assertEqual(self.robot.metrics()['clearance_violations'], 0)
+
+    async def test_moving_edge_needs_two_fresh_consistent_frames_and_cannot_redirect(self):
+        detector = self.configure_owl()
+        step = Step('find', BLUE, approach=True)
+        edge = ObjectCandidate('toolbox', 0.22, (0, 330, 100, 640))
+        detector.local._detect.return_value = (edge,)
+        arrived = asyncio.Event()
+        observations = iter([None, 10.0, 10.0, 9.9, 10.3])
+
+        async def observe(*, in_flight):
+            self.assertTrue(in_flight)
+            stamp = next(observations, 'done')
+            if stamp == 'done':
+                arrived.set()
+                await asyncio.Future()
+            if stamp is None:
+                raise SkillError('missing capture-time height')
+            return replace(self.obs, metadata={'stamp_s': stamp}, time_s=time.time())
+
+        async def navigate(*args, **options):
+            self.assertIsNone(options['redirect'])
+            await asyncio.wait_for(arrived.wait(), 3)
+
+        self.agent.skills.observe = observe
+        self.agent._navigate_waypoint = AsyncMock(side_effect=navigate)
+        leg = CandidateView(Waypoint('leg', (0, 1, 1)), 1, None, (0, 1))
+        await self.agent._navigate_view(self.plan, leg, step, self.agent._detect_target)
+        self.agent._navigate_waypoint.assert_awaited_once()
+        self.assertEqual(detector.local._detect.call_count, 2)
+        self.cloud.complete.assert_not_awaited()
+        events = self.memory.context('SIM', 10)['recent']
+        summary = next(e['data'] for e in events if e['event'] == 'in_flight_vision_summary')
+        self.assertEqual(summary['rejection_reasons'], {'missing capture-time height': 1})
+        self.assertEqual(summary['distinct_frames'], 2)
+        pose = self.agent.skills.frame.to_local(self.obs.pose)
+        hint = self.agent._edge_hint
+        self.assertEqual(hint.source, 'moving')
+        for bad in (
+            replace(hint, epoch=77),
+            replace(hint, revision=9),
+            replace(hint, observed_at=0),
+            replace(hint, pose=(17, 5, 0)),
+        ):
+            self.agent._edge_hint = bad
+            self.assertIsNone(self.agent._edge_view(self.plan, step, 0, pose, 0))
+        self.agent._edge_hint = hint
+        view = self.agent._edge_view(self.plan, step, 0, pose, 0)
+        self.assertEqual(view.waypoint.offset, pose)
+        self.assertIsNotNone(view.orientation)
+        self.assertFalse(self.agent.evidence)
+
+    async def test_visible_contradiction_at_edge_cannot_trigger_recheck(self):
+        detector = self.configure_owl()
+        step = Step('find', RED)
+        self.agent.steps = (Step('map_area'), step)
+        detector.local._detect.return_value = (ObjectCandidate('toolbox', 0.9, (0, 200, 130, 670)),)
+        self.agent._offer_edge(self.plan, RED, (0, 210, 140, 670), self.obs, 'moving')
+        self.assertIsNotNone(self.agent._edge_hint)
+        self.agent.skills.observe = AsyncMock(return_value=self.obs)
+        await asyncio.gather(*await self.agent._keyframe(self.plan, 'wrong-colour', 0))
+        self.assertIsNone(self.agent._edge_hint)
+        self.assertFalse((await self.agent._detect_target(RED, self.obs)).reframe)
+
+    async def test_edge_turn_never_spends_the_return_battery(self):
+        detector = self.configure_owl()
+        step = Step('photograph_object', BLUE)
+        self.agent.steps = (step, Step('return_home'), Step('land'))
+        self.agent.mission = replace(self.agent.mission, initial_search_scan=False)
+        self.robot.step_s = 0.001
+        self.agent._recall_attempted.add(0)
+        detector.local._detect.return_value = (ObjectCandidate('toolbox', 0.8, (0, 200, 130, 670)),)
+        state = self.robot.state
+
+        async def read_state():
+            data = await state()
+            if self.cloud.complete.await_count:
+                data['battery_fraction'] = self.agent.skills.profile.return_battery_threshold
+            return data
+
+        self.robot.state = read_state
+        self.agent._navigate_waypoint = AsyncMock()
+        result = await self.agent._execute_step(self.plan, 0, step)
+        self.assertEqual(result['reason'], 'return_battery_reserve_reached')
+        self.agent._navigate_waypoint.assert_not_awaited()
+        self.assertFalse(self.agent.captures)
+
+    async def test_flight_samples_distinct_frames_without_cloud_or_steering(self):
+        detector = self.configure_owl()
+        self.agent.skills.observe = AsyncMock(return_value=self.obs)
+        view = CandidateView(Waypoint('leg', (0, 0.95, 0.95)), 0.95, None, (0, 1))
+
+        async def navigate(*args, **options):
+            self.assertIsNone(options['redirect'])
+            await asyncio.sleep(0.41)
+
+        self.agent._navigate_waypoint = navigate
+        await self.agent._navigate_view(self.plan, view, Step('find', BLUE), self.agent._detect_target)
+        self.assertGreaterEqual(self.agent.skills.observe.await_count, 2)
+        detector.local._detect.assert_called_once()
+        self.cloud.complete.assert_not_awaited()
+        events = [e['event'] for e in self.memory.context('SIM', 10)['recent']]
+        self.assertIn('in_flight_candidates', events)
+        self.assertIn('in_flight_vision_summary', events)
+
+    async def test_no_overview_keeps_owl_and_qwen(self):
         agent = self.make_agent(
             self.profile(cloud_vision={'base_url': 'http://localhost', 'overview': False})
         )
         self.assertIsNone(agent.overview)
-        self.assertEqual([step.skill for step in await agent.compile()], ['find', 'find'])
-        self.assertIsNone(self.make_agent(self.profile()).open_detector)
-        local = self.make_agent(self.profile(open_vocabulary={'model_path': 'unused'}))
-        self.assertIsInstance(local.open_detector, OpenVocabularyDetector)
-        self.assertIsNone(local.overview)
+        self.assertEqual([step.skill for step in await agent.compile()], ['find'])
+        self.assertIsInstance(agent.open_detector, ReviewedOwlDetector)
 
     def test_bad_config_is_rejected_before_any_requests(self):
         raw = {'base_url': 'http://localhost'}
-        with self.assertRaisesRegex(ValueError, 'either'):
-            self.profile(cloud_vision=raw, open_vocabulary={})
+        with self.assertRaisesRegex(ValueError, 'open_vocabulary'):
+            self.profile(cloud_vision=raw, open_vocabulary=None)
         for extra in (
             {'overview': {'share': 0.9}},
             {'overview': []},

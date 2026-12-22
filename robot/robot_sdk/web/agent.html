@@ -6,6 +6,7 @@
   <title>Agent · 无人集群</title>
   <link rel="stylesheet" href="/multi.css">
   <link rel="stylesheet" href="/agent.css">
+  <script defer src="/camera.js"></script>
   <script defer src="/recording.js"></script>
   <script defer src="/agent.js"></script>
 </head>
@@ -90,6 +91,7 @@
         <figcaption><span id="camera-label"></span><span class="muted">实时相机</span></figcaption>
         <div class="camera-frame">
           <img id="camera" alt="无人机实时相机" hidden>
+          <canvas class="camera-overlay" aria-hidden="true" hidden></canvas>
           <span id="camera-placeholder" class="camera-placeholder">等待相机画面</span>
         </div>
       </figure>

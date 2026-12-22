@@ -15,8 +15,8 @@ class VisionTunnelTests(unittest.TestCase):
         self.settings['local_port'] = local_port()
         cloud = dict(base_url=f'http://{LOOPBACK}:{self.settings["local_port"]}/v1', model='test')
         self.profiles = {
-            'A': SimpleNamespace(vision_configs={'cloud_vision': {'cloud_vision': cloud}}),
-            'B': SimpleNamespace(vision_configs={'edge': {}}),
+            'A': SimpleNamespace(cloud_config=cloud),
+            'B': SimpleNamespace(cloud_config={}),
         }
         self.tunnel = configured_tunnel(self.config, self.profiles)
 

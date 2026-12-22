@@ -108,6 +108,8 @@ class SavedSearchPlane:
                 hops[cell] = max(options, key=lambda g: distance[self.to_cell(position(g))])
 
         def best_heading(grid):
+            if grid == start and exploration.turns_blocked(grid):
+                return None
             unseen = [
                 angle
                 for c, angle in self._footprint(grid, position(grid), exploration)

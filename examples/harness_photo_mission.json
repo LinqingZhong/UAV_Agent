@@ -25,7 +25,8 @@
       "return_battery_threshold": 0.30
     }
   ],
-  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
+  "cloud_vision": {"base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b", "overview": false},
+  "open_vocabulary": {"model_path": "D:/models/owlv2-base-patch16-ensemble", "device": "cuda:0"},
   "_comments": {
     "mission": "自然语言任务配置。",
     "mission.instruction": "必填，最多 1600 字符。按执行顺序写明目标、拍摄要求和返航要求。",
@@ -53,9 +54,7 @@
     "robots[].return_battery_threshold": "触发停止探索并返航的电量比例，必须高于 min_battery。可省略，默认比 min_battery 高 10 个百分点，最大为 1。",
     "robots[].waypoint_timeout_s": "可选，单个航点的等待时限，单位秒。默认 25，范围 1–120。",
     "robots[].camera_horizontal_fov_deg": "可选，相机水平视场角，单位度。默认 72，范围为 1 到小于 180。",
-    "edge": "本机视觉语言模型配置。",
-    "edge.model_path": "必填，已下载到本机的 InternVL 模型目录。",
-    "edge.device": "模型运行设备。可省略，默认 cuda:0。也可指定其他 CUDA 设备，例如 cuda:1，或使用 cpu。",
-    "open_vocabulary": "可选的 OWLv2 检测配置，省略时由本机模型处理视觉识别。启用时填入 model_path，可另设 device（默认 cuda:0）、threshold（默认 0.18）和 queries（目标名称到检测词列表的映射）。"
+    "cloud_vision": "Qwen3.8-27B 的 OpenAI 兼容服务，用于指令解析、选点、场景描述和候选框复核。overview 控制前置普查。",
+    "open_vocabulary": "本机 OWLv2 检测配置。model_path 指向权重目录，可另设 device（默认 cuda:0）、threshold（默认 0.18）和 queries（目标名称到检测词列表的映射）。"
   }
 }

@@ -2,7 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  configured: [], visionModes: {},
+  configured: [],
   sessions: [], devices: new Map(), turns: new Map(), active: null, activeRuns: [],
   selected: null, session: null, camera: null, pending: false, connected: false,
   request: null, refreshing: false, commandPending: false, deviceFingerprint: null,
@@ -33,6 +33,7 @@ const eventNames = {
   initial_search_scan_started: '开始原地环视', initial_search_scan_view: '环视方向检测',
   initial_search_scan_completed: '完成360°环视', initial_scan_observation_unresolved: '环视目标待确认',
   visual_detector_selected: '识别流程', open_detection_result: '检测器结果',
+  in_flight_candidates: 'OWLv2 飞行中候选', in_flight_vision_summary: '航段检测统计',
   view_corridor_unconfirmed: '航段通道未确认', search_corridor_wait: '等待新雷达扫描',
   search_corridor_replan: '重新选择探索航点', search_corridor_unconfirmed: '仍无法确认可飞通道',
   search_mode_selected: '选择搜索方式', search_mapping_started: '开始同步采集雷达地图',
@@ -121,10 +122,6 @@ function renderSessions() {
   $('history-empty').hidden = content.length > 0;
 }
 
-function fleetVision(id) {
-  return state.visionModes[id] === 'cloud_vision' ? 'cloud_vision' : 'edge';
-}
-
 function updateComposer() {
   const selectedId = state.session ? $('run-device').value : '';
   const targets = selectedId === '*' ? (state.session?.devices || []) : [selectedId];
@@ -136,15 +133,12 @@ function updateComposer() {
   const offline = targets.some(id => !state.devices.get(id)?.online || !state.configured.includes(id));
   $('submit-run').disabled = unavailable || !targets.length || offline || Boolean(busy)
     || !$('instruction').value.trim();
-  const cloud = targets.filter(id => fleetVision(id) === 'cloud_vision');
   const help = busy
     ? busy.device + ' · ' + (phases[busy.status] || busy.status)
     : offline ? '请在集群控制台连接设备并启动机上 SDK。'
       : selectedId === '*' ? '各机独立预检并执行同一指令；不会自动分区或避让。'
         : '真机通过预检后自动执行；不同设备可并行运行。';
-  $('composer-help').textContent = cloud.length
-    ? help + ' ' + cloud.join('、') + ' 使用云端视觉，找物和目标拍照会上传相机图像。'
-    : help;
+  $('composer-help').textContent = help + ' 指令由云端 Qwen 处理。视觉复核会上传候选裁图，场景描述会上传相机画面。';
 }
 
 function renderOperator() {
@@ -180,16 +174,11 @@ function renderDevices() {
   const devices = state.session?.devices || [];
   if (!devices.includes(state.camera)) state.camera = devices[0] || null;
   window.updateRecordingDevices?.([...state.devices.values()], state.camera);
-  const cards = devices.map((id) => {
-    const active = state.activeRuns.find(run => run.device === id);
-    const mode = active?.vision_mode || state.visionModes[id];
-    const vision = mode === 'edge' && state.visionModes[id] === 'open_vocabulary' ? 'open_vocabulary' : mode;
-    return [id, deviceSummary(state.devices.get(id)), vision];
-  });
+  const cards = devices.map(id => [id, deviceSummary(state.devices.get(id))]);
   const fingerprint = JSON.stringify([cards, state.camera, state.activeRuns.map(run => run.device)]);
   if (fingerprint !== state.deviceFingerprint) {
     state.deviceFingerprint = fingerprint;
-    const content = cards.map(([id, summary, vision]) => {
+    const content = cards.map(([id, summary]) => {
       const button = element('button', 'panel agent-device');
       button.type = 'button';
       button.dataset.camera = id;
@@ -198,9 +187,7 @@ function renderDevices() {
       title.append(element('strong', '', id));
       if (state.activeRuns.some(run => run.device === id)) title.append(element('span', 'pill', '任务设备'));
       button.append(title, element('span', 'muted', summary));
-      if (vision === 'cloud_vision') button.append(element('span', 'muted', '云端视觉 · 找物时发送相机图像'));
-      if (vision === 'edge') button.append(element('span', 'muted', '本地视觉'));
-      if (vision === 'open_vocabulary') button.append(element('span', 'muted', '本地 OWLv2 视觉'));
+      button.append(element('span', 'muted', 'OWLv2 检测 · Qwen 复核'));
       return button;
     });
     $('devices').replaceChildren(...content);
@@ -208,19 +195,7 @@ function renderDevices() {
   }
   $('camera-panel').hidden = !state.camera;
   $('camera-label').textContent = state.camera || '';
-  const image = $('camera');
-  if (state.devices.get(state.camera)?.online) {
-    if (image.dataset.device !== state.camera) {
-      image.hidden = true;
-      $('camera-placeholder').hidden = false;
-    }
-    image.dataset.device = state.camera;
-    image.src = '/api/camera/' + encodeURIComponent(state.camera) + '?t=' + Date.now();
-  } else {
-    image.removeAttribute('src');
-    image.hidden = true;
-    $('camera-placeholder').hidden = false;
-  }
+  window.showCameraFeed($('camera'), state.connected && state.devices.get(state.camera)?.online ? state.camera : null);
 }
 
 function renderSession(session) {
@@ -248,9 +223,6 @@ function renderSession(session) {
       const header = element('div', 'agent-reply-header');
       const status = element('span', 'pill');
       header.append(element('strong', '', 'Agent'), element('span', 'muted', run.device), status);
-      if (run.vision_mode) {
-        header.append(element('span', 'muted', run.vision_mode === 'cloud_vision' ? '云端视觉' : '本地视觉'));
-      }
       const resolved = element('p', 'agent-resolved muted');
       const error = element('p', 'agent-error');
       const details = element('details', 'agent-chain');
@@ -421,7 +393,6 @@ async function refresh() {
     const changed = JSON.stringify(root.sessions) !== JSON.stringify(state.sessions);
     state.sessions = root.sessions;
     state.configured = root.devices;
-    state.visionModes = root.vision_modes || {};
     state.activeRuns = root.active_runs || (root.active ? [root.active] : []);
     // A failed telemetry refresh must not suppress a connected page's heartbeats.
     state.devices = new Map((fleet?.devices || []).map((device) => [device.id, device]));
@@ -480,14 +451,6 @@ $('devices').addEventListener('click', (event) => {
     renderDevices();
   }
 });
-$('camera').addEventListener('load', () => {
-  $('camera').hidden = false;
-  $('camera-placeholder').hidden = true;
-});
-$('camera').addEventListener('error', () => {
-  $('camera').hidden = true;
-  $('camera-placeholder').hidden = false;
-});
 $('new-session').addEventListener('click', () => {
   const choices = state.configured.map((id) => {
     const label = element('label');
@@ -540,12 +503,8 @@ $('composer').addEventListener('submit', async (event) => {
   const sessionId = state.selected;
   const instruction = $('instruction').value.trim();
   const device = $('run-device').value;
-  const vision_mode = device === '*'
-    ? Object.fromEntries(state.session.devices.map(id => [id, fleetVision(id)]))
-    : fleetVision(device);
-  if (state.request?.instruction !== instruction || state.request?.device !== device
-      || JSON.stringify(state.request?.vision_mode) !== JSON.stringify(vision_mode)) {
-    state.request = { instruction, device, vision_mode, request_id: crypto.randomUUID() };
+  if (state.request?.instruction !== instruction || state.request?.device !== device) {
+    state.request = { instruction, device, request_id: crypto.randomUUID() };
   }
   state.pending = true;
   updateComposer();
@@ -554,7 +513,6 @@ $('composer').addEventListener('submit', async (event) => {
     const runs = device === '*'
       ? (await api('/api/agent/sessions/' + sessionId + '/batch', {
           request_id: state.request.request_id,
-          vision_mode,
           instructions: Object.fromEntries(state.session.devices.map(id => [id, instruction])),
         })).runs
       : [await api('/api/agent/sessions/' + sessionId + '/runs', state.request)];

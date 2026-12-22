@@ -247,7 +247,7 @@ class MapSkillsTests(unittest.IsolatedAsyncioTestCase):
             PlanInbox(Assignment(1, 'execute')),
             memory,
             open_detector=CloudVisionDetector(cloud),
-            overview=config['web_cloud_vision']['overview'],
+            overview=config['cloud_vision']['overview'],
         )
 
     async def run_cloud_miss(self, prefix=''):
@@ -571,15 +571,16 @@ class FrontierSurveyTests(unittest.IsolatedAsyncioTestCase):
         model.describe = AsyncMock(return_value='The room and doorway are visible.')
         models = {}
         paths = agent_profile_paths(inventory, read_json(inventory), [])
-        with patch('uav_agent.web_mission.InternVL', return_value=model):
-            profiles = [WebProfile(path, models) for path in paths]
+        profiles = [WebProfile(path, models) for path in paths]
+        model.detector = None
         self.assertEqual({profile.device for profile in profiles}, {'OWL-01', 'OWL-02'})
 
         for profile in profiles:
             with self.subTest(device=profile.device), tempfile.TemporaryDirectory() as folder:
                 directory = Path(folder)
                 with closing(MissionMemory(directory / 'run')) as memory:
-                    agent = profile.agent(('127.0.0.1', 1, 'fixture'), 'run', instruction, memory)
+                    with patch.object(profile, 'new_model', return_value=(model, None)):
+                        agent = profile.agent(('127.0.0.1', 1, 'fixture'), 'run', instruction, memory)
                     self.assertEqual(agent.mission.exploration_strategy, 'frontier')
                     self.assertTrue(agent.skills.robot.include_free)
                     self.assertEqual(agent.skills.maps.directory, root / 'maps' / 'survey')

@@ -68,8 +68,9 @@ async def run(args):
                 endpoint = sdk_endpoint({'id': key}, specs, connections, execute=args.execute)
                 robot = SdkRobot(*endpoint, include_free=True)
                 mission = InstructionMission.parse({**profile.mission, 'instruction': 'cooperative task'})
+                model, _ = profile.new_model()
                 workers[key] = SdkInstructionWorker(
-                    robot, profile.profile, mission, profile.model, frames, regions, operating, output
+                    robot, profile.profile, mission, model, frames, regions, operating, output
                 )
                 frames.update(key, await robot.state())
             if args.snapshot:

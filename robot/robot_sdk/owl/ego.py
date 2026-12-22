@@ -154,9 +154,14 @@ class TrajectoryBounds:
                 values = np.polyval(coefficients, times)
                 if not np.all((values >= lower - 1e-8) & (values <= upper + 1e-8)):
                     if violation is not None and np.isfinite(values).all():
+                        below = float(lower - values.min())
+                        above = float(values.max() - upper)
                         violation.update(
                             piece=index,
                             axis=axis,
+                            axis_name='xyz'[axis],
+                            side='lower' if below > above else 'upper',
+                            excess_m=max(below, above),
                             minimum_m=float(values.min()),
                             maximum_m=float(values.max()),
                             lower_m=float(lower),
@@ -260,7 +265,7 @@ class Goal:
     failure_reason: str | None = None
     rejection: str | None = None
     rejected_height: dict | None = None
-    bounds_rejected: bool = False
+    rejected_bounds: dict | None = None
     poses: deque = field(default_factory=deque)
     height_difference: dict | None = None
     height_log_at: float = -math.inf
@@ -283,6 +288,7 @@ class Goal:
             failure_reason=self.failure_reason,
             trajectory_rejection=self.rejection,
             **({'rejected_height': self.rejected_height} if self.rejected_height else {}),
+            **({'rejected_bounds': self.rejected_bounds} if self.rejected_bounds else {}),
             observation_stamp_s=self.observation,
             delta_from_current_world=self.delta,
             turn_only=self.turn_only,
@@ -625,7 +631,7 @@ class EgoControl(NativeControl):
             except (ValueError, OverflowError) as exc:
                 request.rejection = str(exc)
                 request.rejected_height = None
-                request.bounds_rejected = False
+                request.rejected_bounds = None
                 return
             now = self._ros.Time.now().to_sec()
             # The vendor resets traj_id when a new global waypoint is accepted.
@@ -639,7 +645,7 @@ class EgoControl(NativeControl):
                 return
             if request.trajectory_bounds is not None:
                 envelope = request.trajectory_bounds
-                request.bounds_rejected = False
+                request.rejected_bounds = None
                 # A curve grazing the hard altitude limit leaves no room for physical
                 # tracking error. Reject it before execution, without clipping its XYZ
                 # geometry/derivatives or changing the measured-position safety band.
@@ -653,14 +659,18 @@ class EgoControl(NativeControl):
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                     inside = False
                 if not inside:
-                    request.bounds_rejected = bool(violation) and not envelope.height_only
-                    if envelope.height_only and violation:
-                        request.rejected_height = dict(violation, trajectory_id=candidate.id)
+                    if violation:
+                        detail = dict(violation, trajectory_id=candidate.id)
+                        if envelope.height_only:
+                            request.rejected_height = detail
+                        else:
+                            request.rejected_bounds = detail
                         LOGGER.warning(
-                            'survey_height_rejected goal=%s state=%s relative_to_origin=%s',
+                            '%s goal=%s state=%s relative_to_origin=%s',
+                            'survey_height_rejected' if envelope.height_only else 'mission_bounds_rejected',
                             request.id,
                             request.state,
-                            request.rejected_height,
+                            detail,
                         )
                     request.rejection = (
                         f'EGO trajectory leaves the global survey height band tracking reserve ({margin:.2f} m)'
@@ -1281,7 +1291,7 @@ class EgoControl(NativeControl):
                     and not planner_lost
                     and self._active is None
                     and self._pending is None
-                    and (request.rejected_height or request.bounds_rejected)
+                    and (request.rejected_height or request.rejected_bounds)
                     and not height_exceeded
                     and request.trajectory_bounds.contains((measured,))
                 ):

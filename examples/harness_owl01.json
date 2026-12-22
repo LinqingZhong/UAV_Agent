@@ -4,10 +4,10 @@
     "takeoff_height_m": 0.9,
     "photo_range_source": "auto",
     "photo_distance_m": [1.5, 2.0],
-    "timeout_s": 240,
-    "bounds": {"min_m": [-0.4, -0.6, 0.0], "max_m": [2.0, 3.0, 1.4]},
+    "timeout_s": 600,
+    "bounds": {"min_m": [-2.0, -5.0, 0.0], "max_m": [5.0, 5.0, 1.4]},
     "exploration": {
-      "strategy": "frontier", "spacing_m": 0.65, "max_leg_m": 1.5, "max_actions": 24,
+      "strategy": "frontier", "spacing_m": 0.65, "max_leg_m": 1.5, "max_actions": 200,
       "occlusion_aware": true,
       "survey_guides_m": {
         "4091全局建图": [[11.66, -1.17], [11.93, -5.77], [-2.58, -3.43], [-1.03, 6.14], [13.48, 3.80]]
@@ -26,8 +26,8 @@
       "min_battery": 0.20
     }
   ],
-  "edge": {"model_path": "D:/models/InternVL3_5-1B-HF", "device": "cuda:0"},
-  "web_cloud_vision": {
+  "open_vocabulary": {"model_path": "D:/models/owlv2-base-patch16-ensemble", "device": "cuda:0"},
+  "cloud_vision": {
     "base_url": "http://127.0.0.1:18180/v1", "model": "qwen3.8-27b",
     "overview": {"return_time_reserve_s": 30, "scan_battery_estimate": 0.16}
   }

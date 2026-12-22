@@ -159,8 +159,14 @@ class EgoTest(unittest.TestCase):
         self.send(outside)
         self.assertIsNone(self.ctrl._pending)
         self.assertIn('leaves the mission bounds', self.ctrl._request.rejection)
+        detail = self.ctrl.navigation_status()['rejected_bounds']
+        self.assertEqual((detail['trajectory_id'], detail['piece']), (1, 0))
+        self.assertEqual((detail['axis_name'], detail['side']), ('y', 'upper'))
+        self.assertAlmostEqual(detail['maximum_m'], 0.4)
+        self.assertAlmostEqual(detail['excess_m'], 0.2)
         self.send(trajectory(2, self.new_trajectory_time(), 0.0, vx=0.25))
         self.assertIsNotNone(self.ctrl._pending)
+        self.assertNotIn('rejected_bounds', self.ctrl.navigation_status())
 
     def test_only_an_unstarted_bounds_rejection_with_live_planner_allows_replanning(self):
         bounds = dict(origin=[0, 0, 0], heading=0, min_m=[-0.2, -0.2, 0], max_m=[1.0, 0.2, 1.4])
@@ -169,7 +175,7 @@ class EgoTest(unittest.TestCase):
                 self.pose(0, 0)
                 self.robot.set_goal(0.5, 0, 1, trajectory_bounds=bounds)
                 candidate = trajectory(1, self.new_trajectory_time(), 0, vx=0.25)
-                candidate.coef_y = [0, 0, 0, -0.4, 0.8, 0]
+                candidate.coef_y = [0, 0, 0, 0.4, -0.8, 0]
                 self.send(candidate)
                 self.assertIsNone(self.ctrl._pending)
                 request = self.ctrl._request
@@ -188,6 +194,11 @@ class EgoTest(unittest.TestCase):
                 self.ctrl._navigation_tick(self.robot.tele.snapshot(), time.monotonic())
                 status = self.ctrl.navigation_status()
                 self.assertEqual(status['state'], 'failed')
+                if case == 'planning':
+                    self.assertEqual(status['rejected_bounds']['side'], 'lower')
+                    self.assertAlmostEqual(status['rejected_bounds']['excess_m'], 0.2)
+                if case == 'invalid':
+                    self.assertNotIn('rejected_bounds', status)
                 self.assertEqual(
                     status['failure_reason'] == 'mission_bounds_plan_rejected', case == 'planning'
                 )

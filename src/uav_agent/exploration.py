@@ -15,7 +15,7 @@ from .mission import InstructionMission, MissionFrame, Waypoint, point3
 from .robot import RobotUnavailable, SkillError, segment_distance
 from .saved_search import SavedSearchPlane
 from .survey_regions import SurveyRegions
-from .visibility import CameraCoverage
+from .visibility import CameraCoverage, SightLine
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,7 @@ class CandidateView:
     rescan_targets: frozenset[Cell] = frozenset()
     survey_region: Cell | None = None
     revealed_cells: int = 0
+    side_review: bool = False
 
     def context(self) -> dict:
         result = {
@@ -64,6 +65,8 @@ class CandidateView:
             result['survey_region'] = self.survey_region
         if self.revealed_cells:
             result['expected_occluded_cells'] = self.revealed_cells
+        if self.side_review:
+            result['side_review'] = True
         return result
 
 
@@ -122,6 +125,7 @@ class ExplorationMap:
     visited: set[tuple[int, int]] = field(default_factory=set)
     looked: set[tuple[tuple[int, int], int]] = field(default_factory=set)
     failed_looks: set[tuple[tuple[int, int], int]] = field(default_factory=set)
+    turn_blocked_until: dict[Cell, float] = field(default_factory=dict)
     unreachable: set[tuple[int, int]] = field(default_factory=set)
     retry_after: dict[tuple[int, int], float] = field(default_factory=dict)
     seen: set[tuple[int, int]] = field(default_factory=set)
@@ -153,6 +157,16 @@ class ExplorationMap:
 
     def cell(self, position: tuple[float, float, float]) -> tuple[int, int]:
         return tuple(round(pos / self.mission.spacing_m) for pos in position[:2])
+
+    def block_turns(self, cell: Cell) -> None:
+        # The SDK checks the swept volume at the hold position for every yaw.
+        # Keep the cell available for routing again after the local scan changes.
+        until = time.monotonic() + 30.0
+        self.turn_blocked_until[cell] = until
+        self.retry_after[cell] = max(until, self.retry_after.get(cell, 0))
+
+    def turns_blocked(self, cell: Cell) -> bool:
+        return time.monotonic() < self.turn_blocked_until.get(cell, 0)
 
     @staticmethod
     def sector(cell: tuple[int, int]) -> tuple[int, int]:
@@ -528,6 +542,50 @@ class ExplorationMap:
                 best = (score, view)
         return best[1] if best else None
 
+    def _side_view(self, ray: SightLine, current, near, position, clear, obstacles) -> CandidateView | None:
+        """Aim across the original sight line from a live, corridor-checked neighbour."""
+        # Without stereo or parallax this is only a nominal aiming distance.
+        # A hypothesis is never an approach waypoint or a free-space observation.
+        target = ray.point(ray.depth or CameraCoverage.range_m)
+        # A second attempt must change the sight line from the latest pose too.
+        previous = math.atan2(target[1] - current[1], target[0] - current[0])
+        dx, dy = math.cos(previous), math.sin(previous)
+        layer = obstacles[np.abs(obstacles[:, 2] - current[2]) < 0.28, :2]
+        best = None
+        for grid in near:
+            endpoint = position(grid)
+            vx, vy = endpoint[0] - current[0], endpoint[1] - current[1]
+            lateral = abs(vx * dy - vy * dx)
+            if lateral < 0.4 or lateral < abs(vx * dx + vy * dy):
+                continue
+            delta = target[0] - endpoint[0], target[1] - endpoint[1]
+            distance = math.hypot(*delta)
+            if distance < max(0.6, self.mission.clearance_m):
+                continue
+            yaw = math.degrees(math.atan2(delta[1], delta[0]))
+            change = min(abs(math.remainder(yaw - math.degrees(a), 360)) for a in (ray.yaw, previous))
+            look = grid, self.direction(yaw)
+            if change < 12 or look in self.looked or look in self.failed_looks:
+                continue
+            blocker = CameraCoverage._blocker(delta, distance, layer - endpoint[:2])
+            if blocker < distance - 0.25:
+                continue
+            leg = math.dist(current, endpoint)
+            gain = len(self._camera_footprint(endpoint, yaw, obstacles) - self.seen)
+            score = min(change, 55) / (1 + 0.3 * leg) + min(gain, 10) * 0.25
+            if best is None or score > best.priority:
+                waypoint = Waypoint(f'side_review_{grid[0]}_{grid[1]}_{look[1]}', endpoint, yaw)
+                best = CandidateView(
+                    waypoint,
+                    leg,
+                    clear(grid)[1],
+                    grid,
+                    new_visible_cells=gain,
+                    priority=score,
+                    side_review=True,
+                )
+        return best
+
     def candidates(
         self,
         frame: MissionFrame,
@@ -537,6 +595,7 @@ class ExplorationMap:
         *,
         trace: dict | None = None,
         subject_bearing_deg: float | None = None,
+        review_ray: SightLine | None = None,
         retreat_from_subject: bool = False,
         map_guidance: SavedSearchPlane | None = None,
         continuous: bool = False,
@@ -872,12 +931,18 @@ class ExplorationMap:
                 visible_targets = {}
                 checked = self.visited | self.survey.passed if global_survey else self.visited
                 unvisited = [grid for grid in near if grid not in checked]
+                if visual and not recovery and review_ray is not None:
+                    review = self._side_view(review_ray, current, near, position, clear, obstacles)
+                    if review is not None:
+                        return finish([review], 'side_review')
                 if visual and not recovery and self.camera.pending:
                     # Only a checked turn or one of the live corridor-approved neighbours.
                     # The target of the sight line itself need not be flyable.
                     reveals = []
                     for grid in [cell, *unvisited]:
                         turn = grid == cell
+                        if turn and self.turns_blocked(cell):
+                            continue
                         endpoint = current if turn else position(grid)
                         aim = self.camera.aim(endpoint, heading, self.camera_horizontal_fov_deg, obstacles)
                         if not aim:
@@ -1182,6 +1247,8 @@ class ExplorationMap:
         ranked = [candidate.context() for candidate in candidates] if trace is not None else None
 
         def unobserved_bearings(grid: tuple[int, int]) -> list[tuple[int, int]]:
+            if self.turns_blocked(grid):
+                return []
             origin = current if grid == cell else position(grid)
             options = []
             for direction, yaw in enumerate(headings):

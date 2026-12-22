@@ -90,8 +90,8 @@ class AgentConsole:
             if device is None or device.provider != 'owl' or profile.device in self.profiles:
                 raise ValueError(f'{profile.device} 必须是设备清单中的 OWL，且只能配置一次')
             self.profiles[profile.device] = profile
-        self.vision_modes = {key: profile.resolve_vision_mode(None) for key, profile in self.profiles.items()}
         self.vision_tunnel = None
+        self.previews = {}
         self.client_factory = client_factory
         from uav_agent.fleet_frames import FleetFrames
 
@@ -109,50 +109,29 @@ class AgentConsole:
         self.monitor.start()
 
     def fleet_vision(self):
-        """Device choices shared by all tabs for the lifetime of this console."""
-        with self.lock:
-            active = {run['device'] for run in self.history.actives()}
-            return {
-                key: {
-                    'mode': self.vision_modes[key],
-                    'options': list(profile.vision_configs),
-                    'busy': key in active,
-                    'tunnel': self.vision_tunnel.status(key) if self.vision_tunnel else None,
-                }
-                for key, profile in self.profiles.items()
-            }
+        """Read-only connection status, without profile URLs or credentials."""
+        return {
+            key: {'tunnel': self.vision_tunnel.status(key) if self.vision_tunnel else None}
+            for key in self.profiles
+        }
 
-    def set_vision_mode(self, device_id, mode):
+    def camera_preview(self, device_id, jpeg):
         with self.lock:
-            if not isinstance(device_id, str) or device_id not in self.profiles:
-                raise ValueError('请选择已配置 Agent 的设备')
-            if self.closing.is_set() or self.history.active(device_id):
-                raise ValueError('请在设备任务结束后切换视觉模式')
-            if mode is None:
-                raise ValueError('请选择视觉模式')
-            self.vision_modes[device_id] = self.profiles[device_id].resolve_vision_mode(mode)
-            return {'device': device_id, 'vision_mode': self.vision_modes[device_id]}
-
-    def _task_vision(self, device_id, expected):
-        # Check the mode shown at submission under the same lock as run creation.
-        mode = self.vision_modes[device_id]
-        if expected is not None and expected != mode:
-            raise ValueError(f'{device_id} 视觉模式已变化，请核对集群控制台后重新提交')
-        return mode
+            preview = self.previews.get(device_id)
+        if preview is None:
+            return []
+        try:
+            labels = preview.detections(jpeg)
+        except (ImportError, RuntimeError, OSError, ValueError):
+            # A display failure must not obscure the operator's camera.
+            return []
+        with self.lock:
+            return labels if self.previews.get(device_id) is preview else []
 
     def view(self):
         with self.lock:
             return {
                 'devices': sorted(self.profiles),
-                'vision_modes': {
-                    key: 'open_vocabulary'
-                    if mode == 'edge' and self.profiles[key].vision_mode == 'open_vocabulary'
-                    else mode
-                    for key, mode in self.vision_modes.items()
-                },
-                'vision_options': {
-                    key: list(profile.vision_configs) for key, profile in self.profiles.items()
-                },
                 'sessions': self.history.sessions(),
                 'active': self.history.active(),
                 'active_runs': self.history.actives(),
@@ -173,7 +152,7 @@ class AgentConsole:
         with self.lock:
             return {**self.history.session(session_id), 'runs': self.history.runs(session_id)}
 
-    def submit(self, session_id, device_id, instruction, request_id, vision_mode=None):
+    def submit(self, session_id, device_id, instruction, request_id):
         if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 1600:
             raise ValueError('请输入 1–1600 字符的指令')
         if not isinstance(request_id, str) or not re.fullmatch('[0-9a-f-]{32,36}', request_id):
@@ -188,14 +167,9 @@ class AgentConsole:
                 raise ValueError('请先选择本次任务的执行设备')
             existing = self.history.existing(session_id, request_id)
             if existing:
-                if (
-                    existing['device'] != device_id
-                    or existing['instruction'] != instruction.strip()
-                    or (vision_mode is not None and existing['vision_mode'] != vision_mode)
-                ):
+                if existing['device'] != device_id or existing['instruction'] != instruction.strip():
                     raise ValueError('请求编号已用于另一条指令')
                 return existing
-            mode = self._task_vision(device_id, vision_mode)
             if self.closing.is_set() or self.history.active(device_id):
                 raise ValueError('该设备任务尚未结束或仍未确认落地')
             if any(
@@ -203,7 +177,9 @@ class AgentConsole:
                 for key, control in self.controls.items()
             ):
                 raise ValueError('该设备执行线程尚未退出')
-            run = self.history.add_run(session_id, request_id, device_id, instruction.strip(), mode)
+            run = self.history.add_run(
+                session_id, request_id, device_id, instruction.strip(), 'owlv2_then_qwen'
+            )
             control = self.controls[run['id']] = RunControl(present=time.monotonic())
             control.worker = threading.Thread(
                 target=self._run, args=(run,), daemon=True, name=f'agent-{device_id}'
@@ -228,28 +204,17 @@ class AgentConsole:
             self.wake.set()
             return self.history.run(run_id)
 
-    def submit_many(self, session_id, instructions, request_id, vision_mode=None):
+    def submit_many(self, session_id, instructions, request_id):
         if not isinstance(instructions, dict) or not instructions:
             raise ValueError('instructions 必须按设备 ID 给出指令')
         if not isinstance(request_id, str) or not re.fullmatch('[0-9a-f-]{32,36}', request_id):
             raise ValueError('无效的请求编号')
-        if isinstance(vision_mode, dict):
-            if set(vision_mode) != set(instructions) or not all(
-                isinstance(m, str) for m in vision_mode.values()
-            ):
-                raise ValueError('视觉模式必须与批量任务的设备一一对应')
-            expected = vision_mode
-        else:
-            expected = dict.fromkeys(instructions, vision_mode)
         with self.lock:
             session = self.history.session(session_id)
             previous = self.history.batch(session_id, request_id)
             if previous:
                 runs = [self.history.run(key) for key in previous[1]]
-                if previous[0] != instructions or (
-                    vision_mode is not None
-                    and any(run['vision_mode'] != expected[run['device']] for run in runs)
-                ):
+                if previous[0] != instructions:
                     raise ValueError('请求编号已用于另一组指令')
                 return {'request_id': request_id, 'runs': runs}
             if self.closing.is_set():
@@ -257,7 +222,6 @@ class AgentConsole:
             for device, instruction in instructions.items():
                 if device not in session['devices'] or device not in self.profiles:
                     raise ValueError('批量任务包含未配置的会话设备')
-                self._task_vision(device, expected[device])
                 if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 1600:
                     raise ValueError('请输入 1–1600 字符的指令')
                 if self.history.active(device) or any(
@@ -270,7 +234,7 @@ class AgentConsole:
             try:
                 for device, instruction in instructions.items():
                     child = uuid.uuid5(uuid.NAMESPACE_URL, f'{session_id}:{request_id}:{device}').hex
-                    runs.append(self.submit(session_id, device, instruction, child, expected[device]))
+                    runs.append(self.submit(session_id, device, instruction, child))
                 self.history.save_batch(session_id, request_id, instructions, [run['id'] for run in runs])
             except Exception:
                 for run in runs:
@@ -341,7 +305,7 @@ class AgentConsole:
         control = self.controls[run_id]
         endpoint, sdk_minimum = self._endpoint(run, reserve=True)
         profile = self.profiles[device_id]
-        agent = profile.agent(endpoint, run_id, instruction, memory, vision_mode=run['vision_mode'])
+        agent = profile.agent(endpoint, run_id, instruction, memory)
         client = agent.skills.robot.client
         client.agent_interrupted = lambda: control.stop_requested.is_set() or control.unknown.is_set()
         minimum = max(profile.profile.min_battery, sdk_minimum if sdk_minimum is not None else 0.30)
@@ -397,6 +361,12 @@ class AgentConsole:
                     return 'cancelled', None
                 self.history.update(run_id, status='running')
             memory.record(device_id, 1, 'web_preflight_passed')
+            if subjects and getattr(agent.open_detector, 'local', None) is not None:
+                from uav_agent.vision_preview import VisionPreview
+
+                agent.preview = VisionPreview(agent)
+                with self.lock:
+                    self.previews[device_id] = agent.preview
             task = asyncio.create_task(agent.run(initialized=True))
             try:
                 while not task.done():
@@ -414,6 +384,8 @@ class AgentConsole:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
         finally:
+            with self.lock:
+                self.previews.pop(device_id, None)
             await agent.skills.close_maps()
 
     def _run(self, run):
@@ -672,8 +644,6 @@ class AgentConsole:
         parts = path.strip('/').split('/')[2:]
         if method == 'GET' and not parts:
             return self.view()
-        if method == 'POST' and parts == ['vision']:
-            return self.set_vision_mode(body.get('device'), body.get('vision_mode'))
         if method == 'GET' and parts == ['frames']:
             return self.frame_view()
         if method == 'POST' and parts == ['frames', 'register']:
@@ -702,18 +672,16 @@ class AgentConsole:
             return self.create(body.get('devices'))
         if len(parts) == 2 and parts[0] == 'sessions' and method == 'GET':
             return self.session(parts[1])
-        if len(parts) == 3 and parts[0] == 'sessions' and parts[2] == 'runs' and method == 'POST':
-            return self.submit(
-                parts[1],
-                body.get('device'),
-                body.get('instruction'),
-                body.get('request_id'),
-                body.get('vision_mode'),
-            )
-        if len(parts) == 3 and parts[0] == 'sessions' and parts[2] == 'batch' and method == 'POST':
-            return self.submit_many(
-                parts[1], body.get('instructions'), body.get('request_id'), body.get('vision_mode')
-            )
+        if len(parts) == 3 and parts[0] == 'sessions' and method == 'POST':
+            if 'vision_mode' in body:
+                # Stale clients may still promise local-only processing.
+                raise ValueError('请刷新页面。Agent 现使用 OWLv2 检测和云端 Qwen 复核。')
+            if parts[2] == 'runs':
+                return self.submit(
+                    parts[1], body.get('device'), body.get('instruction'), body.get('request_id')
+                )
+            if parts[2] == 'batch':
+                return self.submit_many(parts[1], body.get('instructions'), body.get('request_id'))
         if len(parts) >= 3 and parts[0] == 'runs':
             if method == 'POST' and parts[2:] == ['presence']:
                 started = time.monotonic()

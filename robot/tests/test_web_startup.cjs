@@ -69,57 +69,32 @@ async function boot(View, mapsAvailable = true) {
     },
     ...(View ? { VoxelView: View } : {}),
   });
+  context.window.showCameraFeed = () => {};
   vm.runInContext(source, context, { filename: 'multi.js' });
   await new Promise(setImmediate);
   return { document, requests, intervals, context, devices };
 }
 
 const healthyView = class { set() {} dispose() {} };
-test('fleet vision selection updates just the chosen device without an SDK command', async () => {
+test('fleet shows read-only Qwen tunnel health without a mode switch', async () => {
   const { document, intervals, context, devices } = await boot(healthyView);
   const poll = intervals.find(callback => callback.name === 'poll');
   const [a, b] = document.querySelector('#devices').children;
-  assert.equal(a.querySelector('.device-vision').hidden, true);
-  const vision = {
-    'OWL-01': {mode: 'edge', options: ['edge', 'cloud_vision']},
-    'OWL-02': {mode: 'edge', options: ['edge']},
-  };
-  const writes = [];
+  const hint = a.querySelector('.vision-hint');
+  assert.equal(hint.hidden, true);
+  const vision = {'OWL-01': {tunnel: 'reconnecting'}};
   context.fetch = async (path, options) => {
-    if (path === '/api/fleet') return {ok: true, json: async () => ({devices, agent_vision: vision})};
-    const body = JSON.parse(options.body);
-    writes.push([path, body]);
-    vision[body.device].mode = body.vision_mode;
-    return {ok: true, json: async () => body};
+    assert.equal(path, '/api/fleet');
+    assert.notEqual(options?.method, 'POST');
+    return {ok: true, json: async () => ({devices, agent_vision: vision})};
   };
   await poll();
-  const local = a.querySelector('.vision-local');
-  const cloud = a.querySelector('.vision-cloud');
-  assert.equal(a.querySelector('.device-vision').hidden, false);
-  assert.equal(local.getAttribute('aria-pressed'), 'true');
-  assert.equal(cloud.disabled, false);
-  assert.equal(b.querySelector('.vision-cloud').disabled, true);
-  await cloud.handlers.get('click')();
-  await new Promise(setImmediate);
-  assert.deepEqual(writes, [['/api/agent/vision', {device: 'OWL-01', vision_mode: 'cloud_vision'}]]);
-  assert.equal(cloud.getAttribute('aria-pressed'), 'true');
-  assert.equal(b.querySelector('.vision-local').getAttribute('aria-pressed'), 'true');
-  assert.match(a.querySelector('.device-vision').querySelector('.vision-hint').textContent, /上传相机图像/);
-  vision['OWL-01'].tunnel = 'reconnecting';
-  await poll();
-  assert.match(a.querySelector('.device-vision').querySelector('.vision-hint').textContent, /重连/);
+  assert.match(hint.textContent, /重连/);
+  assert.equal(b.querySelector('.vision-hint').hidden, true);
   vision['OWL-01'].tunnel = 'ready';
   await poll();
-  assert.match(a.querySelector('.device-vision').querySelector('.vision-hint').textContent, /云端视觉已连接/);
-  vision['OWL-01'].busy = true;
-  await poll();
-  assert.equal(local.disabled, true);
-  await local.handlers.get('click')();
-  assert.equal(writes.length, 1);
-  vision['OWL-01'].busy = false;
-  await poll();
-  await local.handlers.get('click')();
-  assert.equal(local.getAttribute('aria-pressed'), 'true');
+  assert.match(hint.textContent, /Qwen 已连接/);
+  assert.doesNotMatch(source, /vision-local|vision-cloud|api\/agent\/vision/);
 });
 
 const scenarios = [

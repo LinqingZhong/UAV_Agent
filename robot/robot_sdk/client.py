@@ -98,10 +98,13 @@ class RobotClient:
         """Read a registered scan with its capture pose and localization session."""
         return self._json('GET', '/survey/scan')
 
-    def camera_jpeg(self, *, include_range: bool = False) -> Tuple[bytes, Dict[str, Any]]:
-        raw, headers = self._request(
-            'GET', '/camera?range=1' if include_range else '/camera?depth=0', accept='image/jpeg'
-        )
+    def camera_jpeg(
+        self, *, include_range: bool = False, sync_pose: bool = False
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        path = '/camera?range=1' if include_range else '/camera?depth=0'
+        if sync_pose:
+            path += '&sync_pose=1'
+        raw, headers = self._request('GET', path, accept='image/jpeg')
         return raw, json.loads(headers.get('x-image-meta') or '{}')
 
     def camera(self, with_depth: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:

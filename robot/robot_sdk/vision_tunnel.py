@@ -33,7 +33,7 @@ def configured_tunnel(config, profiles):
     base = f'http://{LOOPBACK}:{settings["local_port"]}/v1'
     models = {}
     for device, profile in profiles.items():
-        cloud = profile.vision_configs.get('cloud_vision', {}).get('cloud_vision', {})
+        cloud = profile.cloud_config
         if str(cloud.get('base_url', '')).rstrip('/') == base:
             models[device] = cloud.get('model', 'qwen3.8-27b')
     return VisionTunnel(settings, models) if models else None

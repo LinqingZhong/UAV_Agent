@@ -36,6 +36,7 @@ FILES = {
     '/': ('multi.html', 'text/html; charset=utf-8'),
     '/multi.html': ('multi.html', 'text/html; charset=utf-8'),
     '/multi.css': ('multi.css', 'text/css; charset=utf-8'),
+    '/camera.js': ('camera.js', 'text/javascript; charset=utf-8'),
     '/multi.js': ('multi.js', 'text/javascript; charset=utf-8'),
     '/agent.html': ('agent.html', 'text/html; charset=utf-8'),
     '/agent.css': ('agent.css', 'text/css; charset=utf-8'),
@@ -615,12 +616,17 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return True
 
-    def send(self, content, mime='application/json; charset=utf-8', status=200):
+    def send(self, content, mime='application/json; charset=utf-8', status=200, *, detections=None):
         if not isinstance(content, bytes):
             content = json.dumps(content, ensure_ascii=False, allow_nan=False).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(content)))
+        if detections:
+            self.send_header(
+                'X-Detections',
+                json.dumps(detections, ensure_ascii=True, allow_nan=False, separators=(',', ':')),
+            )
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
@@ -683,7 +689,11 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'GET' and path.startswith('/api/camera/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:
-                    return self.send(self.server.recording.preview(device), 'image/jpeg')
+                    jpeg = self.server.recording.preview(device)
+                    detections = None
+                    if self.server.agent and parse_qs(url.query).get('overlay') == ['1']:
+                        detections = self.server.agent.camera_preview(device.id, jpeg)
+                    return self.send(jpeg, 'image/jpeg', detections=detections)
             if method == 'GET' and path.startswith('/api/map/'):
                 device = fleet.devices.get(path.rsplit('/', 1)[-1])
                 if device:

@@ -548,6 +548,13 @@ class SimHttpTest(unittest.TestCase):
                 agent.camera_jpeg()
         self.assertTrue(agent.camera_jpeg()[0])
 
+    def test_pose_wait_is_requested_by_the_agent_only(self):
+        with patch.object(self.robot, 'camera', wraps=self.robot.camera) as camera:
+            self.client().camera_jpeg()
+            self.assertNotIn('sync_pose', camera.call_args.kwargs)
+            self.client().camera_jpeg(sync_pose=True)
+            self.assertTrue(camera.call_args.kwargs['sync_pose'])
+
     def test_health_state_camera_takeoff(self):
         c = self.client()
         h = c.health()

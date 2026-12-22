@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -231,7 +232,7 @@ class OwlRobot:
         return self.ctrl.failsafe_land()
 
     def camera(
-        self, with_depth: bool = False, *, include_range: bool = False
+        self, with_depth: bool = False, *, include_range: bool = False, sync_pose: bool = False
     ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
         rgb, depth, meta = self.cam.grab(depth=with_depth, include_range=include_range)
         if self.cam.source == 'gimbal' and self.backend in ('ego_planner', 'native'):
@@ -239,12 +240,17 @@ class OwlRobot:
             meta['gimbal'] = self._gimbal_status()
         if self.backend == 'ego_planner' and 'stamp_s' in meta:
             epoch = self.tele.localization_frame()[1]
+            vision = self.ctrl.flight_height_reference == 'vision'
+            if sync_pose:
+                started = time.monotonic()
+                self.tele.wait_for_capture(meta['stamp_s'], epoch, vision=vision)
+                meta['pose_wait_ms'] = round(1000 * (time.monotonic() - started), 1)
             pose = self.tele.observation_pose(meta['stamp_s'], epoch)
             if pose is not None:
                 meta['capture_pose'] = {key: pose[key] for key in ('position', 'heading', 'frame', 'epoch')}
                 # Keep raw PX4 position intact for older clients. Navigation uses the
                 # LiDAR datum only when we can interpolate it at this exact frame.
-                if self.ctrl.flight_height_reference == 'vision':
+                if vision:
                     mapped = self.tele.mapping_pose(meta['stamp_s'], epoch)
                     if mapped and (mapped['frame'], mapped['epoch']) == (pose['frame'], pose['epoch']):
                         meta['capture_pose']['navigation_z_m'] = mapped['position'][2]

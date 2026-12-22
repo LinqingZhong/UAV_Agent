@@ -17,14 +17,17 @@ from uav_agent.models import Detection, InternVL
 from uav_agent.open_vocabulary import ObjectCandidate, OpenVocabularyDetector
 from uav_agent.photo_range import PhotoRange, estimate_photo_range, photo_approach_distance
 from uav_agent.robot import (
+    BoundedReturn,
     Observation,
     RobotProfile,
     RobotSkills,
     RobotUnavailable,
+    SdkRobot,
     SkillError,
     TurnNotSettled,
     UnconfirmedCorridor,
     WaypointPreview,
+    segment_distance,
 )
 from uav_agent.simulation import DENSE, DOORWAY, ROOM, FixtureModel, RoomRobot, RoomScene
 
@@ -703,6 +706,197 @@ class InstructionHarnessTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(all(spec.contains(pos) for pos in attempts))
                 finally:
                     await agent.skills.land()
+
+    async def bounded_ego_return(self, *, radius=6.0):
+        scene = RoomScene((-1, -4, 0), (5, 2, 1.4), (), None, map_radius_m=radius)
+        spec = replace(mission(scene), takeoff_height=0.9, max_leg_m=1.5, require_observed_free=True)
+        agent, robot = self.agent([], spec, scene)
+        agent.skills.profile = replace(agent.skills.profile, allowed_backends=frozenset({'ego_planner'}))
+        state = robot.state
+
+        async def ego_state():
+            return dict(await state(), backend='ego_planner', mode='OFFBOARD')
+
+        robot.state = ego_state
+        await agent.skills.initialize()
+        await agent.skills.takeoff()
+        self.addAsyncCleanup(agent.skills.land)
+        robot.position = (3.66, -2.473, 0.915)
+        agent.last_state = await agent.skills.get_state()
+        agent.deadline = asyncio.get_running_loop().time() + 12
+        return agent, robot
+
+    async def test_bounded_return_detours_before_dispatching_a_blocked_long_home_goal(self):
+        for use_trail in (True, False):
+            with self.subTest(use_trail=use_trail):
+                agent, robot = await self.bounded_ego_return(radius=3 if use_trail else 6)
+                home = (0.0, 0.0, 0.9)
+                start = robot.position
+                # 4.42 m to home, only 0.16 m clearance on the direct line.
+                obstacle = (1.92, -1.102, 0.91)
+                self.assertAlmostEqual(segment_distance(obstacle, start, home), 0.16, places=2)
+                if use_trail:
+                    agent._return_route = [home, (1.2, -0.2, 0.9), (2.5, -0.1, 0.9), (3.5, -1.1, 0.9), start]
+                read = robot.local_map
+
+                async def blocked():
+                    return dict(await read(), occupied=[obstacle])
+
+                robot.local_map = blocked
+                result = await agent._return_home(agent.inbox.current)
+                self.assertEqual(result['status'], 'completed')
+                self.assertEqual(robot.position, home)
+                self.assertGreaterEqual(len(robot.routes), 3)
+                self.assertNotEqual(robot.routes[0]['target'], home)
+                if use_trail:
+                    # The earlier anchor is visible but farther away than one leg.
+                    expected = tuple((a + b) / 2 for a, b in zip(start, (2.5, -0.1, 0.9)))
+                    self.assertLess(math.dist(robot.routes[0]['target'], expected), 1e-6)
+                for leg in robot.routes:
+                    self.assertLessEqual(leg['direct_m'], agent.mission.max_leg_m)
+                    self.assertTrue(agent.mission.contains(leg['target']))
+                    self.assertGreaterEqual(
+                        segment_distance(obstacle, start, leg['target']), agent.mission.clearance_m
+                    )
+                    start = leg['target']
+                self.assertFalse(agent._return_plan_retry_used)
+
+    async def test_return_without_live_free_evidence_never_dispatches_even_with_a_trail(self):
+        agent, robot = await self.bounded_ego_return()
+        agent._return_route = [(0, 0, 0.9), (2.5, -2, 0.9), robot.position]
+        data = await robot.local_map()
+        robot.local_map = AsyncMock(return_value=dict(data, free=[robot.position]))
+        with self.assertRaises(UnconfirmedCorridor):
+            await agent._return_home(agent.inbox.current)
+        self.assertEqual(agent.skills.waypoints_dispatched, 0)
+        self.assertEqual(robot.routes, [])
+
+    def test_local_return_detour_respects_rotated_mission_bounds(self):
+        frame = MissionFrame((1.0, 2.0, 0.0), math.pi / 2, 1)
+        start, home = frame.to_world((2, 0, 0.9)), frame.to_world((0, 0, 0.9))
+        free = FreeSpace(
+            dict(
+                status='ready',
+                free_status='ready',
+                free_voxel_m=0.2,
+                free=[(i / 5, j / 5, 0.9) for i in range(-1, 12) for j in range(7, 24)],
+                occupied=[frame.to_world((1, 0, 0.9))],
+            )
+        )
+
+        def in_bounds(p):
+            x, y, z = frame.to_local(p)
+            return -0.1 <= x <= 2.1 and -1 <= y <= 0.1 and 0 <= z <= 1.4
+
+        point, _, strategy = free.return_step(
+            start, [home], in_bounds=in_bounds, max_leg_m=1.5, clearance_m=0.32, arrival_m=0.08
+        )
+        self.assertEqual(strategy, 'detour')
+        self.assertTrue(in_bounds(point))
+        self.assertLess(frame.to_local(point)[1], -0.32)
+        self.assertTrue(free.supports_leg(start, point))
+        self.assertTrue(free.supports_leg(point, home))
+
+    async def test_long_bounds_rejection_splits_once_and_preserves_aircraft_diagnostics(self):
+        agent, robot = await self.bounded_ego_return()
+        goal = robot.goal
+        attempts = []
+        detail = dict(axis_name='z', side='upper', excess_m=0.027, trajectory_id=17)
+
+        async def dispatch(position, yaw):
+            attempts.append(position)
+            if len(attempts) == 1:
+                robot.navigation = dict(
+                    id='refused',
+                    state='failed',
+                    failure_reason='mission_bounds_plan_rejected',
+                    rejected_bounds=detail,
+                )
+                return robot.navigation.copy()
+            return await goal(position, yaw)
+
+        robot.goal = dispatch
+        result = await agent._return_home(agent.inbox.current)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(attempts[0], attempts[-1])
+        self.assertEqual(robot.position, (0, 0, 0.9))
+        self.assertGreaterEqual(len(robot.routes), 3)
+        self.assertTrue(all(leg['direct_m'] <= agent.mission.max_leg_m for leg in robot.routes))
+        events = self.memory.context('SIM', 50)['recent']
+        for kind in ('mission_bounds_plan_rejected', 'return_bounds_replan'):
+            records = [event['data'] for event in events if event['event'] == kind]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]['rejected_bounds'], detail)
+            self.assertEqual(records[0]['goal_id'], 'refused')
+
+    async def test_bounded_segments_recheck_the_map_and_authority_before_dispatch(self):
+        for case in ('new_obstacle', 'stale_scan', 'low_battery', 'out_of_bounds', 'mode_change'):
+            with self.subTest(case=case):
+                agent, robot = await self.bounded_ego_return(radius=2.5)
+                read, state = robot.local_map, robot.state
+                scans = 0
+
+                async def changing_map():
+                    nonlocal scans
+                    data = await read()
+                    if robot.routes:
+                        scans += 1
+                        # The next segment has been selected, but has not been submitted.
+                        if scans >= 2 and case == 'new_obstacle':
+                            data['occupied'] = [robot.position]
+                        if scans >= 2 and case == 'stale_scan':
+                            data['free_status'] = 'stale'
+                    return data
+
+                async def changing_state():
+                    data = await state()
+                    if scans >= 2:
+                        if case == 'mode_change':
+                            data['mode'] = 'POSCTL'
+                        if case == 'low_battery':
+                            data['battery_fraction'] = 0.19
+                        if case == 'out_of_bounds':
+                            data['position'] = (5.01, 0.0, 0.9)
+                    return data
+
+                robot.local_map, robot.state = changing_map, changing_state
+                with self.assertRaises(SkillError):
+                    await agent._return_home(agent.inbox.current)
+                self.assertGreaterEqual(scans, 2)
+                self.assertEqual(len(robot.routes), 1)
+                self.assertNotEqual(robot.routes[0]['target'], (0, 0, 0.9))
+
+    async def test_segment_preview_uses_measured_distance_and_independent_retry_reserve(self):
+        agent, robot = await self.bounded_ego_return()
+        target = BoundedReturn('leg', (2.16, -2.473, 0.915), segmented=True)
+        state = robot.state
+
+        async def return_battery():
+            return dict(await state(), battery_fraction=0.29)
+
+        robot.state = return_battery
+        await agent.skills.preview(target)
+        with self.assertRaisesRegex(SkillError, 'reserve'):
+            await agent.skills.preview(replace(target, retry=True))
+        robot.position = (3.68, -2.473, 0.915)
+        with self.assertRaisesRegex(SkillError, 'maximum leg'):
+            await agent.skills.preview(target)
+
+    async def test_bounded_return_sdk_rejects_expired_or_mismatched_scan_even_if_ready(self):
+        agent, robot = await self.bounded_ego_return()
+        sdk = object.__new__(SdkRobot)
+        data = await robot.local_map()
+        state = await robot.state()
+        now = state['odom_stamp_s']
+        data.update(epoch=f'{robot.localization_session}:1', stamp_s=now, free_stamp_s=now)
+        sdk.state, sdk.local_map = AsyncMock(return_value=state), AsyncMock(return_value=data)
+        target = BoundedReturn('leg', (2.5, -2.473, 0.915), segmented=True)
+        with patch.object(agent.skills, 'robot', sdk):
+            await agent.skills.preview(target)
+            for change in (dict(stamp_s=now - 1.1), dict(free_stamp_s=now - 0.5), dict(epoch='other:1')):
+                sdk.local_map.return_value = {**data, **change}
+                with self.assertRaises(SkillError):
+                    await agent.skills.preview(target)
 
     async def test_return_repreviews_when_recovery_candidate_loses_free_space(self):
         spec = InstructionMission.parse({'instruction': 'Move forward and return'})

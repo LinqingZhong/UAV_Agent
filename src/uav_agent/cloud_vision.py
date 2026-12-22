@@ -88,7 +88,7 @@ class CloudVision:
         self.model, self.token, self.timeout_s = model, token, timeout_s
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _complete(self, text: str, jpeg: bytes | None, tokens: int) -> dict:
+    def complete_sync(self, text: str, jpeg: bytes | None, tokens: int) -> dict:
         content = [{'type': 'text', 'text': text}]
         if jpeg is not None:
             url = 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode()
@@ -108,15 +108,17 @@ class CloudVision:
         try:
             with self.opener.open(request, timeout=self.timeout_s) as response:
                 output = json.load(response)['choices'][0]['message']['content']
+            parsed = json.loads(output)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f'cloud model returned HTTP {exc.code}') from exc
-        parsed = json.loads(output)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError('cloud model returned an invalid completion') from exc
         if not isinstance(parsed, dict):
             raise ValueError('cloud response must be an object')
         return parsed
 
     async def complete(self, text: str, jpeg: bytes | None = None, tokens: int = 400) -> dict:
-        return await asyncio.to_thread(self._complete, text, jpeg, tokens)
+        return await asyncio.to_thread(self.complete_sync, text, jpeg, tokens)
 
 
 async def normalize_instruction(cloud: CloudVision, task: str) -> dict:
@@ -139,6 +141,7 @@ class CloudVisionDetector:
     accepts look-alikes."""
 
     authoritative = True
+    check_outline = False
 
     def __init__(self, cloud: CloudVision, compact: bool = False):
         self.cloud = cloud
@@ -261,6 +264,11 @@ class CloudVisionDetector:
         if read_text and 'text' not in names:
             names.append('text')
         prompt = CLOSEUP.format(category=spec.category, parts=', '.join(names) or 'none')
+        if self.check_outline:
+            prompt += (
+                ' Also include a top-level boolean "whole": true only if the complete outline of the'
+                ' object is visible from top to base, with nothing cut off.'
+            )
         if read_text:
             prompt += (
                 ' For parts.text transcribe the full inscription on the central object verbatim in its'
@@ -272,6 +280,8 @@ class CloudVisionDetector:
         is_item = raw.get('is_item')
         match = spec.match(reported) if is_item is True else (False if is_item is False else None)
         result = {'is_item': is_item is True, 'parts': reported, 'match': match}
+        if self.check_outline:
+            result['whole'] = raw.get('whole') is True
         with self._lock:
             self._closeups[key] = result
             if len(self._closeups) > 32:
