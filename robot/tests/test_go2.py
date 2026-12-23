@@ -6,16 +6,19 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace as NS
+from unittest.mock import patch as mock_patch
 
 import numpy as np
 from robot_sdk import RobotClient, RobotClientError
-from robot_sdk.go2.hardware import Telemetry, Unitree, xyz
+from robot_sdk.go2.entry_arc import EntryArc
+from robot_sdk.go2.hardware import HandoverError, SwitchReader, Telemetry, Unitree, local_returns, xyz
 from robot_sdk.go2.motion import (
     Controller,
     aligning,
     context,
     differential_drive,
     drive,
+    limit_delayed_scan,
     motion_limits,
     ramp,
     target,
@@ -73,10 +76,121 @@ class FakeGo2:
 
 
 class TestGo2Service(unittest.TestCase):
+    def test_short_odometry_gap_is_diagnostic_only_and_never_masks_other_guards(self):
+        self.hw.data.update(localisation_ok=False, odom_receive_age_s=0.42)
+        self.assertTrue(self.c.state()['odom_gap_only'])
+        self.assertFalse(self.c.state()['motion_ready'])
+        with self.assertRaises(ValueError):
+            self.c.submit(None, 'velocity', dict(vx=0.1, vy=0))
+        self.assertFalse(self.hw.commands)
+        for changes in (
+            dict(odom_receive_age_s=0.61),
+            dict(odom_receive_age_s=0.10),
+            dict(lidar_ok=False),
+            dict(sensor_error='invalid scan'),
+            dict(avoidance_enabled=False),
+            dict(roll_pitch_deg=[30, 0]),
+            dict(battery_fraction=0.1),
+            dict(motor_temperatures_c=[60] * 12),
+        ):
+            with self.subTest(changes=changes):
+                before = self.hw.data.copy()
+                self.hw.data.update(changes)
+                self.assertFalse(self.c.state()['odom_gap_only'])
+                self.hw.data = before
+
     def setUp(self):
         self.hw = FakeGo2()
         self.c = Controller(self.hw, allow_motion=True)
         self.addCleanup(self.c.close)
+
+    def test_only_registered_onboard_owner_is_independent_of_ssh_heartbeat(self):
+        self.c.link_at = time.monotonic() - 5
+        with self.assertRaisesRegex(ValueError, 'control link'):
+            self.c._check(None)
+        self.c.set_autonomy_owner(OWNER)
+        self.c.operator(OWNER, 'acquire')
+        self.c.operator(OWNER, 'link_watch')
+        self.c.operator(OWNER, 'link_beat', 1)
+        self.assertTrue(self.c._check(OWNER)['motion_ready'])
+        self.hw.data['avoidance_enabled'] = False
+        with self.assertRaises(ValueError):
+            self.c._check(OWNER)
+        self.hw.data['avoidance_enabled'] = True
+        self.c.watch['time'] = time.monotonic() - 2
+        with self.assertRaisesRegex(ValueError, 'control link'):
+            self.c._check(OWNER)
+
+    def test_task_queries_mode_once_across_waypoints_and_again_for_next_owner(self):
+        calls = []
+        self.hw.data['mode'] = None
+
+        def query():
+            calls.append(True)
+            self.hw.data['mode'] = 'mcf'
+
+        self.hw.check_task_mode = query
+        self.assertTrue(self.c.state()['mode_check_pending'])
+        self.assertEqual(calls, [])
+        for owner in (OWNER, 'c' * 32):
+            self.c.operator(owner, 'acquire')
+            self.c.operator(owner, 'acquire')
+            self.c.operator(owner, 'link_watch')
+            self.c.operator(owner, 'link_beat', 1)
+            self.assertFalse(self.c.state()['mode_check_pending'])
+            for _ in range(2):
+                job = self.c.submit(owner, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+                self.c.worker.join(1)
+                self.assertEqual(self.c.jobs[job['id']]['status'], 'done')
+            self.c.operator(owner, 'release')
+        self.assertEqual(len(calls), 2)
+
+    def test_timeout_rejects_new_owner_and_manual_motion_before_actuation(self):
+        def timeout():
+            raise ValueError('3104')
+
+        self.hw.check_task_mode = timeout
+        with self.assertRaisesRegex(ValueError, '3104'):
+            self.c.operator(OWNER, 'acquire')
+        self.assertIsNone(self.c.owner)
+        with self.assertRaisesRegex(ValueError, '3104'):
+            self.c.submit(None, 'velocity', dict(vx=0.1, vy=0))
+        self.assertEqual(self.hw.commands, [])
+
+    def test_map_continuation_uses_first_check_but_cannot_replay_a_finished_job(self):
+        calls = []
+        self.hw.check_task_mode = lambda: calls.append(True)
+        p = dict(x=0, y=0, map_context=context(self.hw.data))
+        first = self.c.submit(None, 'goto', p, more_legs=True)
+        self.c.worker.join(1.2)
+        self.assertEqual(self.c.jobs[first['id']]['status'], 'done')
+        second = self.c.submit(None, 'goto', p, previous_goal_id=first['id'])
+        self.c.worker.join(1.2)
+        self.assertEqual(self.c.jobs[second['id']]['status'], 'done')
+        self.assertEqual(len(calls), 1)
+        with self.assertRaisesRegex(ValueError, 'no longer current'):
+            self.c.submit(None, 'goto', p, previous_goal_id=first['id'])
+        self.c.submit(None, 'goto', p)
+        self.c.worker.join(1)
+        self.assertEqual(len(calls), 2)
+
+    def test_lidar_gap_does_not_authorize_motion_or_mask_another_fault(self):
+        self.hw.data.update(lidar_ok=False, lidar_receive_age_s=1.02)
+        self.assertTrue(self.c.state()['lidar_gap_only'])
+        self.assertFalse(self.c.state()['motion_ready'])
+        for changes in (
+            dict(localisation_ok=False),
+            dict(sensor_error='bad scan'),
+            dict(avoidance_enabled=False),
+            dict(battery_fraction=0.1),
+            dict(roll_pitch_deg=[30, 0]),
+            dict(lidar_receive_age_s=0.1),
+        ):
+            before = self.hw.data.copy()
+            self.hw.data.update(changes)
+            self.assertFalse(self.c.state()['lidar_gap_only'])
+            self.assertFalse(self.c.state()['motion_ready'])
+            self.hw.data = before
 
     def client(self):
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -486,7 +600,7 @@ class TestGo2Service(unittest.TestCase):
             calls[0] += 1
             if calls[0] == 1:
                 entered.set()
-                release.wait(1.0)
+                release.wait(4.0)
             else:
                 second.set()
                 finish.wait(1.0)
@@ -494,13 +608,40 @@ class TestGo2Service(unittest.TestCase):
 
         c.mapping.grid.update = slow
         self.assertTrue(entered.wait(1.0))
-        time.sleep(0.65)
+        time.sleep(3.05)
         release.set()
         self.assertTrue(second.wait(0.5))
         state = c.state()
         self.assertIn('stale', state['ground_grid']['error'])
         self.assertTrue(state['background_mapping'])
         finish.set()
+
+    def test_ground_scan_slows_after_one_second_and_stops_after_three(self):
+        hw = self.mapped_hardware()
+        c = Controller(hw, True, navigation=dict(enabled=True))
+        self.addCleanup(c.close)
+        c.state()
+        c.grid_at = time.monotonic()
+        c.grid.accepted_at = time.monotonic() - 0.617
+        self.assertIsNone(c.state()['ground_grid']['error'])
+        self.assertFalse(c.state()['lidar_degraded'])
+        c.grid.accepted_at = time.monotonic() - 1.10
+        self.assertTrue(c.state()['motion_ready'])
+        self.assertTrue(c.state()['lidar_degraded'])
+        c.grid.accepted_at = time.monotonic() - 3.01
+        self.assertIn('stale', c.state()['ground_grid']['error'])
+        self.assertFalse(c.state()['motion_ready'])
+
+    def test_delayed_scan_reduces_speed_without_steering_into_another_corridor(self):
+        slow = dict(lidar_degraded=True)
+        for v in ((1.0, 0.0, 0.8), (-0.4, 0.3, -0.5), (0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.1, 0.0, 0.2)):
+            self.assertEqual(limit_delayed_scan({}, v), v)
+            out = limit_delayed_scan(slow, v)
+            self.assertLessEqual(math.hypot(*out[:2]), min(0.22, math.hypot(*v[:2])) + 1e-12)
+            self.assertLessEqual(abs(out[2]), min(math.radians(30), abs(v[2])) + 1e-12)
+            np.testing.assert_allclose(np.cross(v, out), 0, atol=1e-12)
+            if any(v):
+                self.assertGreater(np.dot(v, out), 0)
 
     def test_short_car_approach_does_not_predict_past_its_checked_endpoint(self):
         hw = FakeGo2()
@@ -554,6 +695,83 @@ class TestGo2Service(unittest.TestCase):
         c.grid.update = refresh
         return hw, c
 
+    def test_entry_arc_rejects_mismatched_requests_and_brakes_for_a_new_obstacle(self):
+        hw, c = self.recovery_controller()
+        c.grid.occupied.clear()
+        arc = EntryArc(hw.data['position'], 0, 50)
+        command = dict(
+            x=arc.endpoint[0],
+            y=arc.endpoint[1],
+            yaw=arc.end_heading,
+            rolling=True,
+            observation=True,
+            entry_arc_deg=50,
+        )
+        for bad in (dict(observation=False), dict(x=2), dict(entry_arc_deg=0), dict(entry_arc_deg=True)):
+            with self.assertRaises(ValueError):
+                c.submit(None, 'goto', dict(command, **bad))
+        self.assertEqual(hw.commands, [])
+        job = c.submit(None, 'goto', command)
+        self.assertTrue(hw.moving.wait(1))
+        with c.lock:
+            self.assertEqual(c.navigation['phase'], 'entry_arc_left')
+            c.grid.occupied.add((8, 0))
+        c.worker.join(1)
+        self.assertFalse(c.worker.is_alive())
+        self.assertEqual(c.jobs[job['id']]['status'], 'error')
+        self.assertTrue(c.jobs[job['id']]['error']['route_blocked'])
+        self.assertEqual(hw.commands[-2:], [(0, 0, 0), ('route', False)])
+
+    def test_stalled_forward_entry_aborts_without_retry(self):
+        hw, c = self.recovery_controller()
+        c.grid.occupied.clear()
+        arc = EntryArc(hw.data['position'], 0, 50)
+        job = c.submit(
+            None,
+            'goto',
+            dict(
+                x=arc.endpoint[0],
+                y=arc.endpoint[1],
+                yaw=arc.end_heading,
+                rolling=True,
+                observation=True,
+                entry_arc_deg=50,
+            ),
+        )
+        deadline = time.monotonic() + 3
+        while c.worker.is_alive() and time.monotonic() < deadline:
+            c.link_at = time.monotonic()
+            c.worker.join(0.05)
+        self.assertFalse(c.worker.is_alive())
+        error = c.jobs[job['id']]['error']
+        self.assertIn('without displacement', error['message'])
+        self.assertTrue(error['inspection_required'])
+        self.assertNotIn('route_blocked', error)
+        self.assertEqual(hw.commands[-2:], [(0, 0, 0), ('route', False)])
+
+    def test_entry_arc_stops_on_localization_change(self):
+        hw, c = self.recovery_controller()
+        c.grid.occupied.clear()
+        arc = EntryArc(hw.data['position'], 0, -50)
+        job = c.submit(
+            None,
+            'goto',
+            dict(
+                x=arc.endpoint[0],
+                y=arc.endpoint[1],
+                yaw=arc.end_heading,
+                rolling=True,
+                observation=True,
+                entry_arc_deg=-50,
+            ),
+        )
+        self.assertTrue(hw.moving.wait(1))
+        hw.data['odom_epoch'] += 1
+        c.worker.join(1)
+        self.assertFalse(c.worker.is_alive())
+        self.assertIn('odometry reset', c.jobs[job['id']]['error']['message'])
+        self.assertEqual(hw.commands[-2:], [(0, 0, 0), ('route', False)])
+
     def test_margin_recovery_replans_to_same_goal_after_braking_and_new_scans(self):
         hw, c = self.recovery_controller()
         c.submit(None, 'goto', dict(x=1, y=0, yaw=0, rolling=True))
@@ -579,6 +797,29 @@ class TestGo2Service(unittest.TestCase):
         c.worker.join(1.0)
         self.assertEqual(hw.commands[-2:], [(0.0, 0.0, 0.0), ('route', False)])
 
+    def test_measured_recovery_rejection_brakes_then_reobserves_before_a_bounded_retry(self):
+        from robot_sdk.go2.recovery import recovery_safe
+
+        hw, c = self.recovery_controller()
+        calls = []
+
+        def check(*args, **kwargs):
+            calls.append(time.monotonic())
+            if len(calls) == 1:
+                kwargs['diagnostics'].update(reason='measured_clearance_decreased')
+                return False
+            return recovery_safe(*args, **kwargs)
+
+        with mock_patch('robot_sdk.go2.motion.recovery_safe', side_effect=check):
+            job = c.submit(None, 'goto', dict(x=1, y=0, yaw=0, rolling=True))
+            self.assertTrue(hw.moving.wait(1.5))
+            self.assertGreaterEqual(calls[1] - calls[0], 0.4)
+            self.assertEqual(c.navigation['recoveries'], 2)
+            self.assertNotIn('error', c.jobs[job['id']])
+            c.stop(None)
+            c.worker.join(1)
+        self.assertEqual(hw.commands[-2:], [(0.0, 0.0, 0.0), ('route', False)])
+
     def test_new_obstacle_interrupts_recovery_and_releases_control(self):
         hw, c = self.recovery_controller()
         job = c.submit(None, 'goto', dict(x=1, y=0, yaw=0, rolling=True))
@@ -588,6 +829,7 @@ class TestGo2Service(unittest.TestCase):
         c.worker.join(1.0)
         self.assertEqual(c.jobs[job['id']]['status'], 'error')
         self.assertIn('Go2 recovery rejected:', c.jobs[job['id']]['error']['message'])
+        self.assertTrue(c.jobs[job['id']]['error']['route_blocked'])
         self.assertEqual(
             c.jobs[job['id']]['error']['recovery_rejection']['reason'], 'physical_sweep_occupied'
         )
@@ -1156,6 +1398,199 @@ class TestGo2Service(unittest.TestCase):
         self.c.worker.join(1)
         self.assertIn('handover failure', self.c.state()['motion_blocked'])
 
+    def test_release_timeout_only_repeats_false_after_zero_and_records_acknowledgement(self):
+        calls = []
+
+        def route(enabled):
+            calls.append(enabled)
+            if not enabled:
+                self.assertEqual(self.hw.commands[-1], (0.0, 0.0, 0.0))
+                if calls.count(False) == 1:
+                    raise HandoverError('release', 3104, 0.453)
+
+        self.hw.route = route
+        job = self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+        self.c.worker.join(2)
+        result = self.c.jobs[job['id']]
+        self.assertEqual(calls, [True, False, False])
+        self.assertTrue(result['release_confirmed'])
+        self.assertEqual(result['release_failures'][0]['code'], 3104)
+        self.assertIsNone(self.c.fault)
+
+    def test_release_retry_extends_only_the_false_setter_and_restores_normal_timeout(self):
+        for code in (0, 3104):
+            calls = []
+            client = NS(
+                SetTimeout=lambda value: calls.append(('timeout', value)),
+                UseRemoteCommandFromApi=lambda on: calls.append(('set', on)) or code,
+            )
+            unit = NS(avoid=client, rpc_lock=threading.Lock())
+            if code:
+                with self.assertRaises(HandoverError):
+                    Unitree.retry_release(unit)
+            else:
+                Unitree.retry_release(unit)
+            self.assertEqual(calls, [('timeout', 1.5), ('set', False), ('timeout', 0.45)])
+
+    def test_release_timeout_twice_blocks_motion_without_reacquiring(self):
+        writes = []
+        self.hw.move = lambda *velocity: writes.append(velocity)
+
+        def route(enabled):
+            writes.append(enabled)
+            if not enabled:
+                raise HandoverError('release', 3104, 0.453)
+
+        self.hw.route = route
+        job = self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+        self.c.worker.join(2)
+        result = self.c.jobs[job['id']]
+        self.assertEqual(writes[0], True)
+        self.assertEqual(writes[-3:], [(0.0, 0.0, 0.0), False, False])
+        self.assertEqual(writes.count(True), 1)
+        self.assertEqual([f['code'] for f in result['release_failures']], [3104, 3104])
+        self.assertFalse(result['release_confirmed'])
+        self.assertEqual(result['status'], 'error')
+        with self.assertRaisesRegex(ValueError, '3104'):
+            self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+
+    def test_zero_write_failure_preserves_fault_and_prevents_release_retry(self):
+        calls = []
+
+        def move(*velocity):
+            if not any(velocity):
+                raise ValueError('zero write failed')
+
+        def route(enabled):
+            calls.append(enabled)
+            if not enabled:
+                raise HandoverError('release', 3104, 0.453)
+
+        self.hw.move, self.hw.route = move, route
+        job = self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+        self.c.worker.join(2)
+        self.assertEqual(calls, [True, False])
+        self.assertFalse(self.c.jobs[job['id']]['release_confirmed'])
+        self.assertIn('zero write failed', self.c.state()['motion_blocked'])
+
+    def test_rejected_release_never_retries_or_allows_new_motion(self):
+        calls = []
+
+        def route(enabled):
+            calls.append(enabled)
+            if not enabled:
+                raise HandoverError('release', 3101, 0.02)
+
+        self.hw.route = route
+        job = self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+        self.c.worker.join(2)
+        self.assertEqual(calls, [True, False])
+        self.assertFalse(self.c.jobs[job['id']]['release_confirmed'])
+        self.assertIn('3101', self.c.state()['motion_blocked'])
+        with self.assertRaisesRegex(ValueError, '3101'):
+            self.c.submit(None, 'velocity', dict(vx=0.1, vy=0, timeout_s=0.1))
+
+    def test_isolated_switch_reader_rejects_late_success_and_preserves_late_denial(self):
+        from unittest.mock import Mock
+
+        for code, enabled in [(0, True), (0, False), (3101, False), (3104, False)]:
+            with self.subTest(code=code, enabled=enabled):
+                reader = SwitchReader.__new__(SwitchReader)
+                reader.pipe, reader.pending, reader.sequence = Mock(), False, 0
+                reader.pipe.poll.side_effect = [False, True, True]
+                reader.pipe.recv.side_effect = [(1, code, enabled, 0.46), (2, 0, True, 0.002)]
+                self.assertEqual(reader.query(), (3104, False))
+                if code == 3101 or (code == 0 and not enabled):
+                    self.assertEqual(reader.query(), (code, False))
+                    self.assertEqual(reader.sequence, 1)
+                else:
+                    self.assertEqual(reader.query(), (0, True))
+                    self.assertEqual(reader.sequence, 2)
+                    self.assertEqual(reader.rpc_s, 0.002)
+                self.assertFalse(reader.pending)
+
+    def test_isolated_reader_fails_closed_on_wrong_sequence_or_stuck_worker(self):
+        from unittest.mock import Mock
+
+        reader = SwitchReader.__new__(SwitchReader)
+        reader.pipe, reader.pending, reader.sequence = Mock(), False, 0
+        reader.pipe.poll.side_effect = [True, False, False]
+        reader.pipe.recv.return_value = (99, 0, True, 0.002)
+        with self.assertRaisesRegex(ValueError, 'sequence mismatch'):
+            reader.query()
+        self.assertEqual(reader.query(), (3104, False))
+        with self.assertRaises(TimeoutError):
+            reader.query()
+        self.assertEqual(reader.pipe.send.call_count, 2)
+
+    def test_monitor_uses_isolated_reader_and_keeps_rpc_timing(self):
+        hw = Unitree.__new__(Unitree)
+        Telemetry.__init__(hw)
+        hw.rpc_lock, hw.closed = threading.Lock(), threading.Event()
+        hw.api_version = 'v1'
+        hw.avoid = NS(GetApiVersion=lambda: 'v1')
+        hw.switch_reader = NS(query=lambda: (hw.closed.set() or 0, True), rpc_s=0.0012)
+        hw._monitor()
+        state = hw.state()
+        self.assertTrue(state['avoidance_enabled'])
+        self.assertTrue(state['avoidance_check']['isolated'])
+        self.assertEqual(state['avoidance_check']['sdk_s'], 0.0012)
+
+    def test_avoidance_monitor_never_queries_mode_and_explicit_switch_invalidates_grant(self):
+        hw = Unitree.__new__(Unitree)
+        Telemetry.__init__(hw)
+        hw.rpc_lock = threading.Lock()
+        hw.api_version = 'v1'
+        calls = []
+        for code in (3104, 0):
+            hw.closed = threading.Event()
+            hw.motion = NS(CheckMode=lambda: (calls.append(code) or code, {'name': 'mcf'}))
+            hw.avoid = NS(GetApiVersion=lambda: 'v1', SwitchGet=lambda: (hw.closed.set() or 0, True))
+            hw._monitor()
+            self.assertEqual(len(calls), 0 if code else 1)
+            if code:
+                with self.assertRaisesRegex(ValueError, '3104'):
+                    hw.check_task_mode()
+            else:
+                hw.check_task_mode()
+            s = hw.state()
+            self.assertEqual(s['mode'], None if code else 'mcf')
+            self.assertGreaterEqual(s['task_mode_check']['mode_s'], 0)
+            self.assertEqual(s['last_mode_timeout']['check_id'], 1)
+        for api in (1001, 1003):
+            hw._switch_request(NS(header=NS(identity=NS(api_id=api))))
+            self.assertEqual(hw.state()['mode'], 'mcf' if api == 1001 else None)
+        self.assertEqual(calls, [3104, 0])
+
+    def test_avoidance_read_failure_is_distinct_from_switch_off_and_stale_status(self):
+        hw = Unitree.__new__(Unitree)
+        Telemetry.__init__(hw)
+        hw.rpc_lock = threading.Lock()
+        hw.api_version = 'v1'
+        hw.motion = NS(CheckMode=lambda: (0, {'name': 'mcf'}))
+        hw.avoid = NS(GetApiVersion=lambda: 'v1')
+        for result in ((0, True), (0, False), (3101, True), None):
+            hw.closed = threading.Event()
+
+            def read():
+                hw.closed.set()
+                if result is None:
+                    raise TimeoutError
+                return result
+
+            hw.avoid.SwitchGet = read
+            hw._monitor()
+            s = hw.state()
+            self.assertEqual(s['avoidance_enabled'], result == (0, True))
+            if result:
+                self.assertEqual(s['avoidance_check']['switch_code'], result[0])
+                self.assertEqual(s['avoidance_check']['switch_enabled'], result[1])
+            else:
+                self.assertEqual(s['avoidance_check'], {'error': 'TimeoutError'})
+            hw.avoid_at -= 3
+            self.assertFalse(hw.state()['avoidance_enabled'])
+            self.assertGreater(hw.state()['avoidance_age_s'], 2)
+
     def test_only_avoidance_client_receives_motion(self):
         calls = []
         hw = Unitree.__new__(Unitree)
@@ -1198,7 +1633,12 @@ class TestGo2Service(unittest.TestCase):
             position=[0, 0, 0.32],
             points=points,
         )
-        self.hw.frame = lambda: scan
+
+        def frame():
+            scan['stamp_s'] += 0.05
+            return dict(scan)
+
+        self.hw.frame = frame
         controller = Controller(self.hw, True, navigation={'enabled': True})
         self.addCleanup(controller.close)
         controller.submit(None, 'goto', dict(x=1.0, y=0.0))
@@ -1233,6 +1673,110 @@ class TestGo2Service(unittest.TestCase):
 
 
 class TestTelemetry(unittest.TestCase):
+    def test_slow_cloud_geometry_never_blocks_odometry_and_cannot_publish_across_reset(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                hw = Telemetry()
+
+                def odom(t, x):
+                    return NS(
+                        header=NS(stamp=NS(sec=10, nanosec=t), frame_id='odom'),
+                        pose=NS(pose=NS(position=NS(x=x, y=0, z=0.32), orientation=NS(w=1, x=0, y=0, z=0))),
+                    )
+
+                hw.odometry(odom(0, 0))
+                x, y = np.meshgrid(np.linspace(-1, 1, 25), np.linspace(-1, 1, 25))
+                points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size))).astype('<f4')
+                cloud = NS(
+                    header=NS(stamp=NS(sec=10, nanosec=0), frame_id='odom'),
+                    height=1,
+                    width=len(points),
+                    point_step=12,
+                    row_step=points.nbytes,
+                    data=points.tobytes(),
+                    is_bigendian=False,
+                    fields=[NS(offset=i * 4, name=name, datatype=7, count=1) for i, name in enumerate('xyz')],
+                )
+                entered, release, updated = threading.Event(), threading.Event(), threading.Event()
+
+                def slow(*unused):
+                    entered.set()
+                    release.wait(2)
+
+                with mock_patch('robot_sdk.go2.hardware.flat_ground_error', side_effect=slow):
+                    worker = threading.Thread(target=hw.cloud, args=(cloud,))
+                    worker.start()
+                    self.assertTrue(entered.wait(1))
+
+                    def update():
+                        hw.odometry(odom(100_000_000, 1.0 if reset else 0.01))
+                        updated.set()
+
+                    updater = threading.Thread(target=update)
+                    updater.start()
+                    try:
+                        promptly_updated = updated.wait(0.20)
+                    finally:
+                        release.set()
+                        worker.join(2)
+                        updater.join(2)
+                self.assertTrue(promptly_updated, 'point-cloud geometry blocked fresh odometry')
+                self.assertAlmostEqual(hw.state()['odom_stamp_s'], 10.1)
+                if reset:
+                    self.assertIsNone(hw.scan)
+                    self.assertFalse(hw.state()['lidar_ok'])
+                else:
+                    self.assertEqual(hw.scan['stamp_s'], 10)
+                    self.assertTrue(hw.state()['lidar_ok'])
+
+    def test_pair_offset_reports_the_selected_pose_separately_from_latest_odometry(self):
+        hw = Telemetry()
+        now = time.monotonic()
+        hw.poses.extend(
+            [
+                (10.0, now, 'odom', [0, 0, 0.32], 0),
+                (10.12, now, 'odom', [0, 0, 0.32], 0),
+            ]
+        )
+        x, y = np.meshgrid(np.linspace(-1, 1, 30), np.linspace(-1, 1, 30))
+        points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size))).astype('<f4')
+        cloud = NS(
+            header=NS(stamp=NS(sec=10, nanosec=0), frame_id='odom'),
+            height=1,
+            width=len(points),
+            point_step=12,
+            row_step=points.nbytes,
+            data=points.tobytes(),
+            is_bigendian=False,
+            fields=[NS(offset=i * 4, name=name, datatype=7, count=1) for i, name in enumerate('xyz')],
+        )
+        hw.cloud(cloud)
+        s = hw.state()
+        self.assertTrue(s['lidar_ok'])
+        self.assertEqual(s['lidar_paired_odom_offset_s'], 0)
+        self.assertAlmostEqual(s['lidar_odom_offset_s'], -0.12)
+        self.assertEqual(s['unpaired_lidar_frames'], 0)
+        self.assertEqual(s['lidar_stream']['received_frames'], 1)
+
+    def test_lidar_processing_grace_is_three_seconds_and_never_masks_raw_loss(self):
+        hw = Telemetry()
+        hw.cloud_at = 100.0
+        for now, expected in ((100.617, True), (101.1, True), (103.0, True), (103.001, False)):
+            hw.cloud_received_at = now - 0.0586
+            with self.subTest(now=now), mock_patch('robot_sdk.go2.hardware.time.monotonic', return_value=now):
+                self.assertEqual(hw.state()['lidar_ok'], expected)
+        hw.cloud_received_at = 100.0
+        with mock_patch('robot_sdk.go2.hardware.time.monotonic', return_value=101.001):
+            self.assertFalse(hw.state()['lidar_ok'])
+            hw.cloud_received_at = 101.0
+            hw.sensor_error = 'invalid scan'
+            self.assertFalse(hw.state()['lidar_ok'])
+
+    def test_three_metre_filter_follows_registered_pose_and_includes_boundary(self):
+        points = np.array([[7, -2, 0.3], [7.001, -2, 0.3], [4, -2, 3.31], [1, -2, 0.3]])
+        np.testing.assert_array_equal(local_returns(points, (4, -2, 0.3)), points[[0, 3]])
+        np.testing.assert_array_equal(local_returns(points, (5, -2, 0.3)), points[[0, 1]])
+
     def test_bms_missing_cells_never_infers_charge_from_supply_voltage(self):
         hw = Telemetry()
         msg = NS(
@@ -1265,10 +1809,27 @@ class TestTelemetry(unittest.TestCase):
 
     def test_raw_sport_velocity_is_available_for_independent_comparison(self):
         hw = Telemetry()
-        hw.sport(NS(body_height=0.32, error_code=100, velocity=[0.1, 0.2, 0.0], yaw_speed=0.3))
+        hw.sport(
+            NS(
+                body_height=0.32,
+                error_code=100,
+                velocity=[0.1, 0.2, 0.0],
+                yaw_speed=0.3,
+                mode=2,
+                gait_type=1,
+                foot_force=[22, 24, 19, 20],
+            )
+        )
         state = hw.state()
         self.assertEqual(state['sport_velocity_m_s'], [0.1, 0.2, 0.0])
         self.assertAlmostEqual(state['sport_yaw_rate_rad_s'], 0.3)
+        self.assertEqual(state['sport_mode'], 2)
+        self.assertEqual(state['gait_type'], 1)
+        self.assertEqual(state['foot_force'], [22.0, 24.0, 19.0, 20.0])
+        hw.sport_at -= 1
+        stale = hw.state()
+        for field in ('sport_mode', 'gait_type', 'foot_force'):
+            self.assertIsNone(stale[field])
 
     def test_measured_speed_uses_source_time_and_epoch(self):
         hw = Telemetry()
@@ -1310,10 +1871,18 @@ class TestTelemetry(unittest.TestCase):
         hw.cloud(cloud)
         self.assertTrue(parse_frame(hw.frame(True))['occupied'])
         raw = hw.frame()
+        self.assertLessEqual(np.linalg.norm(np.asarray(raw['points']) - raw['position'], axis=1).max(), 3)
+        self.assertLess(len(raw['points']), len(xyz(cloud)))
+        self.assertEqual(hw.state()['lidar_point_counts']['in_radius'], len(raw['points']))
         scan = Scan.parse(raw, context_key(raw['context']))
         cap = Capture('GO2-01')
         cap.ingest(scan)
         self.assertTrue(cap.finish().encode())
+        header.stamp.nanosec += 1000
+        cloud.data = list((points + 10).astype('>f4').tobytes())
+        hw.cloud(cloud)
+        self.assertFalse(hw.state()['lidar_ok'])
+        self.assertEqual(hw.frame()['status'], 'stale')
         old = hw.state()['odom_epoch']
         p.x = 3
         header.stamp.nanosec += 1000
@@ -1329,6 +1898,35 @@ class TestTelemetry(unittest.TestCase):
 
 
 class TestGroundPaths(unittest.TestCase):
+    def test_local_range_only_limits_the_new_frame_and_reobservation_updates_old_hits(self):
+        grid = GroundGrid(obstacle_height_min_m=-0.20, obstacle_height_max_m=0.30)
+
+        def observe(stamp, x, endpoint):
+            pose = (x, 0.025, 0.325)
+            raw = np.array([[endpoint, 0.025, 0.325]] * 40 + [[x + 3.1, 0.025, 0.325]])
+            grid.update(
+                dict(
+                    status='ready',
+                    context=dict(session='dog', frame='odom', epoch=0),
+                    stamp_s=stamp,
+                    origin=pose,
+                    position=pose,
+                    points=local_returns(raw, pose),
+                )
+            )
+
+        observe(1, 0.025, 1.025)
+        self.assertIn((10, 0), grid.occupied)
+        self.assertNotIn((31, 0), grid.occupied)
+        observe(2, 6.025, 7.025)
+        self.assertIn((10, 0), grid.occupied)
+        self.assertIn((5, 0), grid.free)
+        observe(3, 0.025, 2.025)
+        self.assertIn((10, 0), grid.occupied)
+        observe(4, 0.025, 2.025)
+        self.assertNotIn((10, 0), grid.occupied)
+        self.assertIn((70, 0), grid.occupied)
+
     def test_exact_ray_clearing_reaches_adjacent_old_hit_but_not_above_low_obstacles(self):
         origin = np.array([2.689436, -1.297819, 0.302096])
         rays = np.array([[2.2385, -1.1744, 0.0721]]) - origin
@@ -1763,6 +2361,27 @@ class TestGroundPaths(unittest.TestCase):
             grid.update(scan)
 
     def test_speed_limits_ramp_and_stop(self):
+        room = motion_limits(
+            dict(
+                max_speed_m_s=1,
+                min_speed_m_s=0.3,
+                max_yaw_rate_rad_s=math.pi / 3,
+                min_yaw_rate_rad_s=math.pi / 6,
+            )
+        )
+        self.assertAlmostEqual(drive(FakeGo2().state(), (0.08, 0, 0), limits=room)[0][0], 0.3)
+        quicker = motion_limits(dict(max_speed_m_s=1, min_speed_m_s=0.4))
+        self.assertAlmostEqual(drive(FakeGo2().state(), (0.20, 0, 0), limits=quicker)[0][0], 0.4)
+        cruise = motion_limits(dict(max_speed_m_s=1.0, min_speed_m_s=0.5))
+        for distance, speed in ((0.4, 0.5), (0.7, 0.77), (2.0, 1.0)):
+            desired, _, phase = differential_drive(FakeGo2().state(), (distance, 0, 0), cruise)
+            self.assertEqual(phase, 'translate')
+            self.assertAlmostEqual(desired[0], speed)
+        self.assertLess(ramp((0, 0, 0), desired, 0.05, cruise)[0], 0.5)
+        self.assertAlmostEqual(limit_delayed_scan(dict(lidar_degraded=True), desired, 1.0)[0], 0.22)
+        self.assertEqual(ramp(desired, (0, 0, 0), 0.05, cruise), (0, 0, 0))
+        self.assertAlmostEqual(drive(FakeGo2().state(), (0, 0, 0.1), limits=room)[0][2], math.pi / 6)
+        self.assertAlmostEqual(drive(FakeGo2().state(), (0, 0, 1), limits=room)[0][2], math.pi / 3)
         fast = motion_limits(dict(max_speed_m_s=1, max_yaw_rate_rad_s=0.75))
         self.assertEqual(drive(FakeGo2().state(), (3, 0, 0), limits=fast)[0][0], 1)
         self.assertEqual(drive(FakeGo2().state(), (0, 0, 1), limits=fast)[0][2], 0.75)
@@ -1780,6 +2399,8 @@ class TestGroundPaths(unittest.TestCase):
         self.assertEqual(ramp(v, near, 0.4, limits), near)
         for invalid in (
             dict(max_speed_m_s=1.01),
+            dict(min_speed_m_s=0.501, max_speed_m_s=1),
+            dict(min_yaw_rate_rad_s=math.radians(30.01), max_yaw_rate_rad_s=1),
             dict(max_yaw_rate_rad_s=math.radians(60.01)),
             dict(max_speed_m_s=float('nan')),
             dict(min_speed_m_s=-0.1),

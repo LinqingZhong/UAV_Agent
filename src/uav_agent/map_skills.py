@@ -47,6 +47,7 @@ class MapSkills:
         self.timeout_s = localization_timeout_s
         self.registrar_factory = registrar_factory
         self.ground = ground
+        self.saved_ground = None
         self.reference = None
         self.transform = None
         self.context = None
@@ -175,7 +176,7 @@ class MapSkills:
 
     async def load_map(self, name: str) -> dict:
         from robot_sdk.survey_map import FILE_LIMIT, SavedMap
-        from robot_sdk.survey_registration import Registrar
+        from robot_sdk.survey_registration import GroundViews, Registrar
 
         if self.capture is not None:
             raise MapSkillError('save the current map capture before importing another map')
@@ -201,6 +202,7 @@ class MapSkills:
             context = None
             frames = []
             viewpoints = deque(maxlen=3)
+            ground_views = GroundViews() if self.ground else None
             proposal = None
             while True:
                 try:
@@ -212,6 +214,8 @@ class MapSkills:
                 if context != scan.context:
                     context, frames, proposal = scan.context, [], None
                     viewpoints.clear()
+                    if self.ground:
+                        ground_views = GroundViews()
                 frames.append(scan.points)
                 if len(frames) < (6 if self.ground else 3):
                     continue
@@ -219,17 +223,19 @@ class MapSkills:
                 frames.clear()
                 if proposal is not None and await asyncio.to_thread(registrar.verify, points, proposal):
                     return proposal, context
-                # If the operator provides another viewpoint on the ground, retain that independent
-                # geometry for proposing an alignment. Verification still uses only a new scan batch.
-                previous = [
-                    cloud for position, cloud in viewpoints if math.dist(position, scan.position) >= 0.35
-                ]
-                combined = np.concatenate([*previous, points]) if previous else points
+                # Verification above always uses a separate, fresh batch.
+                if ground_views is not None:
+                    combined = ground_views.proposal(scan, points)
+                else:
+                    previous = [
+                        cloud for position, cloud in viewpoints if math.dist(position, scan.position) >= 0.35
+                    ]
+                    combined = np.concatenate([*previous, points]) if previous else points
+                    if not viewpoints or math.dist(viewpoints[-1][0], scan.position) >= 0.35:
+                        viewpoints.append((scan.position, points))
                 proposal, self.message = await asyncio.to_thread(
                     registrar.locate, combined, deadline=deadline
                 )
-                if not viewpoints or math.dist(viewpoints[-1][0], scan.position) >= 0.35:
-                    viewpoints.append((scan.position, points))
 
         try:
             transform, context = await asyncio.wait_for(localize(), self.timeout_s)
@@ -262,7 +268,13 @@ class MapSkills:
         scan = await self.read_scan()
         if scan.context != context:
             raise MapSkillError('localization changed while starting map capture')
-        self.capture = Capture(self.device)
+        ground = None
+        if self.ground:
+            from robot_sdk.ground_route import new_grid
+
+            ground = new_grid(state)
+            self.saved_ground = None
+        self.capture = Capture(self.device, ground=ground)
         self.capture.context = context
         self.capture.ingest(scan)
         self._start_task()
@@ -277,6 +289,8 @@ class MapSkills:
         else:
             reference = self.capture.finish()
             path = await asyncio.to_thread(reference.save, self.directory, name)
+            if self.ground:
+                self.saved_ground = reference
             await self.close()
             self.capture = None
             # A saved capture becomes usable only after independent relocalization.
@@ -304,6 +318,7 @@ class MapSkills:
 
     async def _collect(self) -> None:
         while True:
+            started = time.monotonic()
             try:
                 scan = await self.read_scan()
                 if self.capture is not None:
@@ -339,7 +354,11 @@ class MapSkills:
                 self.message = ''
             except (ValueError, OSError, RuntimeError) as exc:
                 self.message = str(exc)
-            await asyncio.sleep(0.25)
+            if self.ground and self.capture and not self.message:
+                # Include network and grid work in the Go2 capture period.
+                await asyncio.sleep(max(0.05, 0.25 - (time.monotonic() - started)))
+            else:
+                await asyncio.sleep(0.25)
 
     async def close(self) -> None:
         if self._task is not None:

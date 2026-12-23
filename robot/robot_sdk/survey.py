@@ -161,7 +161,11 @@ class Survey:
                     current.message = str(exc)
                     return
             current.message = '正在匹配全局地图'
-            current.future = self.worker.submit(self.registrar.locate, points)
+            proposal = self._registration_points(scan, points)
+            current.future = self.worker.submit(self.registrar.locate, proposal)
+
+    def _registration_points(self, scan, points):
+        return points
 
     def _idle(self):
         if self.capture or any(goal['state'] in ACTIVE for goal in self.goals.values()):

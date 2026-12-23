@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="/agent.css">
   <script defer src="/camera.js"></script>
   <script defer src="/recording.js"></script>
+  <script defer src="/go2_keyboard.js"></script>
+  <script defer src="/ground.js"></script>
   <script defer src="/agent.js"></script>
 </head>
 <body class="agent-page">
@@ -76,6 +78,7 @@
       <div class="section-title"><h2 id="devices-heading">关联设备</h2></div>
       <div id="devices"></div>
       <p id="devices-empty" class="muted">打开会话后查看设备。</p>
+      <section id="ground-panel" class="panel map-panel" hidden></section>
       <section class="panel agent-operator" id="manual-controls" aria-labelledby="operator-heading">
         <h3 id="operator-heading">人工控制</h3>
         <label for="operator-run">任务设备</label>

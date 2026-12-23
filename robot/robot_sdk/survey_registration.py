@@ -14,6 +14,37 @@ FEATURE_M = 0.20
 MATCH_M = 0.20
 MIN_FITNESS = 0.55
 MAX_RMSE_M = 0.12
+MIN_XY_SUPPORT = 0.045
+
+
+class GroundViews:
+    """Recent Go2 viewpoints for proposing, never approving, an alignment."""
+
+    def __init__(self):
+        self.views = []
+
+    def proposal(self, scan, points):
+        other = []
+        for view, cloud in self.views:
+            if view.context != scan.context or not 0 < scan.stamp - view.stamp <= 12:
+                continue
+            distance = math.dist(scan.position, view.position)
+            turn = abs(math.remainder(scan.heading - view.heading, math.tau))
+            if distance <= 2.5 and (distance >= 0.35 or turn >= math.radians(25)):
+                other.append((view, cloud))
+        self.views = [*other[-3:], (scan, points)]
+        if len(self.views) == 1:
+            return points
+        # Keep the newest return from each voxel. Repeated floor samples
+        # from stationary viewpoints should not dominate the proposal.
+        joined = np.concatenate([cloud for _, cloud in reversed(self.views)])
+        _, ids = np.unique(cell_keys(joined, 0.05), axis=0, return_index=True)
+        return joined[ids]
+
+
+def xy_support(normals):
+    horizontal = normals[:, :2]
+    return float(np.linalg.eigvalsh(horizontal.T @ horizontal / len(normals))[0])
 
 
 def apply(transform, points):
@@ -159,8 +190,7 @@ class Registrar:
             return None
         normals = np.asarray(target.normals)[matches[:, 1]]
         # Reject a single wall or a straight corridor with no constraint along its axis.
-        spread = np.linalg.eigvalsh(normals[:, :2].T @ normals[:, :2] / len(normals))
-        if spread[0] < 0.045 or np.mean(normals[:, 2] ** 2) < 0.035:
+        if xy_support(normals) < MIN_XY_SUPPORT or np.mean(normals[:, 2] ** 2) < 0.035:
             return None
         return transform, score.fitness - score.inlier_rmse
 
@@ -174,12 +204,16 @@ class Registrar:
         source = self.cloud(points, 0.12)
         target = self.local_target(apply(transform, center), 8.0)
         result = self.registration.evaluate_registration(source, target, MATCH_M, transform)
-        return dict(
+        result_info = dict(
             fitness=float(result.fitness),
             inlier_rmse_m=float(result.inlier_rmse),
             matched_points=len(result.correspondence_set),
             scan_points=len(source.points),
         )
+        if self.ground and result_info['matched_points']:
+            normals = np.asarray(target.normals)[np.asarray(result.correspondence_set)[:, 1]]
+            result_info.update(xy_support=xy_support(normals), min_xy_support=MIN_XY_SUPPORT)
+        return result_info
 
     @staticmethod
     def check_deadline(deadline):
@@ -262,4 +296,10 @@ class Registrar:
                 candidate = self.refine(points, self.gravity_aligned(proposal.transformation, center))
                 if candidate is not None:
                     scored.append(candidate)
+        if not scored and self.ground:
+            # Explain why waiting at the same wall for more frames cannot
+            # resolve the along-wall displacement. Never lower admission limits.
+            normals = np.asarray(self.cloud(local, 0.12, normals=True).normals)
+            if len(normals) and xy_support(normals) < MIN_XY_SUPPORT:
+                return None, '沿墙方向定位约束不足，需要观察墙角、立柱或其他不同朝向的表面'
         return self._select_candidate(scored, local, center)

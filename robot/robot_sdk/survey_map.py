@@ -12,11 +12,15 @@ from datetime import datetime
 from itertools import count
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .mapping import finite_point
 from .owl.map_feed import observed_free_voxels
+
+if TYPE_CHECKING:
+    from .go2.navigation import GroundGrid
 
 FORMAT = 'owl-survey-v1'
 FILE_LIMIT = 24 * 1024 * 1024
@@ -145,26 +149,30 @@ class SavedMap:
     frame: str
     points: np.ndarray
     free: frozenset
+    ground: GroundGrid | None = None
     occupied: frozenset = field(init=False)
 
     def __post_init__(self):
         self.occupied = frozenset(map(tuple, cell_keys(self.points)))
 
     def encode(self):
-        return json.dumps(
-            dict(
-                format=FORMAT,
-                id=self.id,
-                source=self.source,
-                source_frame=self.frame,
-                cell_m=CELL_M,
-                point_m=POINT_M,
-                points=self.points.tolist(),
-                free=[list(map(int, cell)) for cell in sorted(self.free)],
-            ),
-            separators=(',', ':'),
-            allow_nan=False,
-        ).encode('utf-8')
+        data = dict(
+            format=FORMAT,
+            id=self.id,
+            source=self.source,
+            source_frame=self.frame,
+            cell_m=CELL_M,
+            point_m=POINT_M,
+            points=self.points.tolist(),
+            free=[list(map(int, cell)) for cell in sorted(self.free)],
+        )
+        if self.ground is not None:
+            data['ground'] = dict(
+                cell_m=self.ground.cell_m,
+                free=sorted(self.ground.free),
+                occupied=sorted(self.ground.occupied),
+            )
+        return json.dumps(data, separators=(',', ':'), allow_nan=False).encode('utf-8')
 
     def save(self, directory, name=None):
         stem = map_stem(name)
@@ -218,7 +226,12 @@ class SavedMap:
         free = _cells(data.get('free'), CELL_LIMIT)
         if less_coverage(points, free):
             raise ValueError('地图有效观测不足')
-        return cls(data['id'], data['source'], data['source_frame'], points, free)
+        ground = None
+        if 'ground' in data:
+            from .ground_route import decode_grid
+
+            ground = decode_grid(data['ground'])
+        return cls(data['id'], data['source'], data['source_frame'], points, free, ground)
 
     def preview(self, height):
         level = math.floor(height / CELL_M)
@@ -267,13 +280,15 @@ def less_coverage(points, free):
 
 
 class Capture:
-    def __init__(self, device):
+    def __init__(self, device, *, ground=None):
         self.device = device
+        self.ground = ground
         self.context = None
         self.stamp = 0.0
         self.count = 0
         self.points = {}
         self.point_spacing = POINT_M
+        self.last_scan_pose = None
         self.free = set()
         self.stop_reason = None
         self.message = None
@@ -281,6 +296,26 @@ class Capture:
     def ingest(self, scan, *, full_rays=False):
         if self.stop_reason or scan.stamp <= self.stamp:
             return
+        if self.ground is not None:
+            # Publish immutable generations so a web preview never sees half a scan.
+            grid = self.ground.snapshot()
+            try:
+                grid.update(
+                    dict(
+                        status='ready',
+                        context=dict(zip(('session', 'frame', 'epoch'), scan.context)),
+                        stamp_s=scan.stamp,
+                        origin=scan.origin,
+                        position=scan.position,
+                        points=scan.points,
+                    )
+                )
+            except ValueError as exc:
+                self.stop_reason = str(exc)
+                return
+            if grid.warning:
+                self.message = grid.warning
+                return
         returns = cell_keys(scan.points, self.point_spacing)
         unique, indices = np.unique(returns, axis=0, return_index=True)
         new = {
@@ -314,9 +349,14 @@ class Capture:
         self.message = '已合并密集采样，保留全部已观测体素' if self.point_spacing == CELL_M else None
         self.points.update(new)
         self.free.update(new_free)
+        if self.ground is not None:
+            self.last_scan_pose = (scan.position, scan.heading)
+            self.ground = grid
 
     def finish(self):
         points = np.asarray(list(self.points.values()))
         if less_coverage(points, self.free):
             raise ValueError('采集数据不足，尚未生成地图文件')
-        return SavedMap(uuid.uuid4().hex, self.device, self.context[1], points, frozenset(self.free))
+        return SavedMap(
+            uuid.uuid4().hex, self.device, self.context[1], points, frozenset(self.free), self.ground
+        )

@@ -7,6 +7,10 @@ import time
 
 import numpy as np
 
+LIDAR_FRESH_S = 3.0
+LIDAR_RECEIVE_TIMEOUT_S = 1.0
+LIDAR_SLOW_AFTER_S = 1.0
+
 
 class NoTurnSpace(ValueError):
     """A direct approach to a turn pocket is not feasible."""
@@ -28,6 +32,33 @@ class NoObservedCorridor(ValueError):
     """No safe continuation has yet been observed."""
 
 
+def survey_continuation(position, heading, active, candidate, max_turn_deg):
+    """Classify geometry only. Both planning and execution still check the live corridor."""
+    dx, dy = candidate[0] - position[0], candidate[1] - position[1]
+    distance = math.hypot(dx, dy)
+    turn = abs(math.remainder(math.atan2(dy, dx) - heading, math.tau))
+    if (
+        not 0.60 <= distance <= 3.0
+        or math.dist(candidate[:2], active[:2]) < 0.60
+        or turn > math.radians(max_turn_deg)
+    ):
+        return None
+    c, s = math.cos(heading), math.sin(heading)
+    if (candidate[0] - active[0]) * c + (candidate[1] - active[1]) * s >= 0.35:
+        return 'forward'
+    # Near the end of a corridor the next visible frontier may be on a
+    # flank. Enter the bend before the old point, never turn back toward it.
+    remaining = math.dist(position[:2], active[:2])
+    if (
+        0.35 < remaining <= 1.30
+        and turn >= math.radians(15)
+        and dx * c + dy * s >= 0.50
+        and distance >= max(0.70, 0.8 * remaining)
+    ):
+        return 'bend'
+    return None
+
+
 def inside_region(point, region):
     if region is None:
         return True
@@ -43,10 +74,17 @@ def ray_cells(samples, cell_m):
     if not len(samples):
         return set()
     cells = np.floor(samples / cell_m).astype(np.int64)
-    lower = cells.min(axis=0)
-    span = cells.max(axis=0) - lower + 1
-    codes = np.ravel_multi_index((cells - lower).T, span)
-    rows = np.stack(np.unravel_index(np.unique(codes), span), axis=1) + lower
+    axes = cells.T
+    lower = np.array([a.min() for a in axes])
+    span = np.array([a.max() for a in axes]) - lower + 1
+    codes = np.ravel_multi_index(tuple(a - lo for a, lo in zip(axes, lower)), span)
+    if math.prod(map(int, span)) <= 300000:
+        mask = np.zeros(int(np.prod(span)), dtype=bool)
+        mask[codes] = True
+        unique = np.flatnonzero(mask)
+    else:
+        unique = np.unique(codes)
+    rows = np.stack(np.unravel_index(unique, span), axis=1) + lower
     return set(map(tuple, rows.tolist()))
 
 
@@ -69,15 +107,27 @@ def visible_free_voxels(cells, origin, rays, distance, cell_m):
     visible = []
     for begin in range(0, len(cells), 128):
         batch = cells[begin : begin + 128]
-        lower = batch[:, None, :] * cell_m
+        # A ray reaching a voxel must intersect its enclosing sphere. Only
+        # run the exact finite-ray slab test on those candidate pairs.
+        center = (batch + 0.5) * cell_m - origin
+        radius = math.sqrt(3) * cell_m / 2 + 1e-8
+        d2 = np.einsum('ij,ij->i', center, center)
+        tangent = np.sqrt(np.maximum(0, d2 - radius**2))
+        tangent[d2 <= radius**2] = -np.inf
+        projection = np.einsum('ij,kj->ik', center, unit)
+        i, j = np.nonzero(projection >= tangent[:, None] - 1e-8)
+        if not len(i):
+            continue
+        lower = batch[i] * cell_m
         upper = lower + cell_m
-        a = (lower - origin) * inverse
-        b = (upper - origin) * inverse
-        near = np.where(parallel, -np.inf, np.minimum(a, b)).max(axis=2)
-        far = np.where(parallel, np.inf, np.maximum(a, b)).min(axis=2)
-        outside = (parallel & ((origin <= lower + 1e-9) | (origin >= upper - 1e-9))).any(axis=2)
-        crossed = (np.minimum(far, limits) > np.maximum(near, 0.0) + 1e-7) & ~outside
-        visible.extend(batch[crossed.any(axis=1)].tolist())
+        a = (lower - origin) * inverse[j]
+        b = (upper - origin) * inverse[j]
+        flat = parallel[j]
+        near = np.where(flat, -np.inf, np.minimum(a, b)).max(axis=1)
+        far = np.where(flat, np.inf, np.maximum(a, b)).min(axis=1)
+        outside = (flat & ((origin <= lower + 1e-9) | (origin >= upper - 1e-9))).any(axis=1)
+        crossed = (np.minimum(far, limits[j]) > np.maximum(near, 0.0) + 1e-7) & ~outside
+        visible.extend(batch[np.unique(i[crossed])].tolist())
     return set(map(tuple, visible))
 
 
@@ -198,9 +248,39 @@ class GroundGrid:
             self.free.update(cells)
             self._cache = None
 
-    def footprint_diagnostics(self, position):
-        footprint = self.support_cells(position)
+    def footprint_diagnostics(self, position, heading=None, *, physical=False):
+        # A circular support envelope covers every heading, so a nearby flank
+        # obstacle can lie inside it without touching the current body. When
+        # pose is known, use the same buffered body as motion collision checks.
+        footprint = (
+            self.swept_cells(position, position, heading, physical=physical)
+            if heading is not None and self.side_clearance_m is not None
+            else self.support_cells(position)
+        )
         return dict(unknown_cells=len(footprint - self.free), occupied_cells=len(footprint & self.occupied))
+
+    def support_sources(self, position, heading):
+        """Explain grid overlap at rest. The recorded endpoint is only one sample per voxel."""
+        cells = self.swept_cells(position, position, heading, physical=True) & self.occupied
+        c, s = math.cos(heading), math.sin(heading)
+        samples = []
+        for key, source in self.hit_sources.items():
+            if key[:2] not in cells:
+                continue
+            point = source['point']
+            dx, dy = point[0] - position[0], point[1] - position[1]
+            x, y = c * dx + s * dy, -s * dx + c * dy
+            samples.append(
+                dict(
+                    voxel=list(key),
+                    stamp_s=source['stamp_s'],
+                    point=point,
+                    body_xy_m=[x, y],
+                    endpoint_inside=abs(x) <= 0.35 and abs(y) <= 0.155,
+                    weight=self._evidence.get(key),
+                )
+            )
+        return dict(overlapping_cells=sorted(cells), samples=samples[:32], omitted=max(0, len(samples) - 32))
 
     def support_cells(self, position):
         # A sub-cell pose can differ from its cell centre by up to 3.5 cm.
@@ -213,6 +293,29 @@ class GroundGrid:
         dy = np.maximum(0, abs((iy + 0.5) * self.cell_m - position[1]) - self.cell_m / 2)
         cells = np.argwhere(dx * dx + dy * dy <= radius * radius + 1e-12) + lo
         return set(map(tuple, cells.tolist()))
+
+    def restore_late_hits(self, hits, context, stamp):
+        """Insert delayed obstacles once, without ray carving or advancing scan freshness."""
+        if not hits or self.context not in (None, context):
+            return
+        for hit in hits:
+            if hit['epoch'] != context[2] or not self.stamp < hit['stamp_s'] < stamp:
+                continue
+            for point in hit['points']:
+                cell = tuple(math.floor(x / self.cell_m) for x in point)
+                if self.hit_sources.get(cell, {}).get('stamp_s', 0) >= hit['stamp_s']:
+                    continue
+                self._evidence[cell] = min(5, self._evidence.get(cell, 0) + 2)
+                self.hit_sources[cell] = dict(
+                    point=point,
+                    stamp_s=hit['stamp_s'],
+                    position=hit['position'],
+                    heading=hit['heading'],
+                    body_z=hit['position'][2],
+                    delayed=True,
+                )
+                self.occupied.add(cell[:2])
+                self._cache = None
 
     def update(self, scan):
         c = scan.get('context') or {}
@@ -259,6 +362,7 @@ class GroundGrid:
                 self.ground_plane_at = scan['stamp_s']
         self.height_filter = dict(
             body_z_m=z,
+            ray_origin_m=origin.tolist(),
             min_z_m=low,
             max_z_m=high,
             raw_points=raw_count,
@@ -269,6 +373,7 @@ class GroundGrid:
             obstacle_points=int((band & ~ground).sum()),
             ground_plane=self.ground_plane.tolist() if self.ground_plane is not None else None,
         )
+        self.restore_late_hits(scan.get('late_obstacles'), context, scan['stamp_s'])
         obstacles = points[band & ~ground]
         obstacle_cells = list(map(tuple, np.floor(obstacles / self.cell_m).astype(int).tolist()))
         hit_samples = dict(zip(obstacle_cells, obstacles.tolist()))
@@ -285,12 +390,17 @@ class GroundGrid:
         # Exact near-field intersections remove persistent margin ghosts. Farther
         # cells use conservative ray samples, keeping map updates bounded on ARM.
         free_3d = ray_cells(sample[valid], self.cell_m)
-        near = {
-            cell
-            for cell in self._evidence.keys() - hit_cells
-            if sum(((cell[i] + 0.5) * self.cell_m - origin[i]) ** 2 for i in range(3)) < 1.6**2
-        }
         free_3d &= self._evidence.keys() - hit_cells
+        ox, oy, oz = map(float, origin)
+        spacing = self.cell_m
+        near = {
+            (x, y, z)
+            for x, y, z in self._evidence.keys() - hit_cells - free_3d
+            if ((x + 0.5) * spacing - ox) ** 2
+            + ((y + 0.5) * spacing - oy) ** 2
+            + ((z + 0.5) * spacing - oz) ** 2
+            < 1.6**2
+        }
         free_3d |= visible_free_voxels(near, origin, rays, distance, self.cell_m)
         self.height_filter['observed_free_evidence_voxels'] = len(free_3d)
         # A return blocks immediately. Independent later free rays can clear that
@@ -307,10 +417,18 @@ class GroundGrid:
             self.hit_sources[cell] = dict(
                 stamp_s=scan['stamp_s'],
                 point=hit_samples[cell],
+                position=list(scan['position']),
+                ray_origin_m=origin.tolist(),
+                heading=scan.get('heading'),
                 body_z=z,
                 obstacle_z_min=low,
                 obstacle_z_max=high,
             )
+            if math.dist(hit_samples[cell], scan['position']) <= 0.65:
+                self.hit_sources[cell].update(
+                    pose_quaternion=scan.get('pose_quaternion'),
+                    self_filter=scan.get('self_filter'),
+                )
         self.occupied = {(cell[0], cell[1]) for cell in self._evidence}
         valid &= (sample[:, :, 2] >= low) & (sample[:, :, 2] <= high)
         self.free.update(ray_cells(sample[:, :, :2][valid], self.cell_m))

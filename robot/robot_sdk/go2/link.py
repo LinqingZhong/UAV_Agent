@@ -1,4 +1,4 @@
-"""Per-connection Go2 SDK deployment. No login shell, permanent install or public HTTP port."""
+"""Sync the Go2 runtime and attach to its persistent, loopback-only service."""
 
 import io
 import json
@@ -22,25 +22,32 @@ with tempfile.TemporaryDirectory(prefix='go2-agent-') as tmp:
     with open(path,'wb') as f:
         f.write(sys.stdin.buffer.read(config['size']))
     sys.path.insert(0,path)
-    from go2.service import run
-    run(config)
+    from robot_sdk.go2.deployment import attach
+    attach(config, open(path,'rb').read())
 """
 
 
 def bundle():
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name in (
-            '__init__',
-            'service',
-            'motion',
-            'hardware',
-            'navigation',
-            'recovery',
-            'background_map',
-            'terminal',
-        ):
-            archive.write(Path(__file__).with_name(name + '.py'), 'go2/' + name + '.py')
+
+        def write(name, raw):
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o600 << 16
+            archive.writestr(info, raw)
+
+        directory = Path(__file__).parent
+        sdk = directory.parent
+        for file in sorted(directory.glob('*.py')):
+            if file.name != 'link.py':
+                write('robot_sdk/go2/' + file.name, file.read_bytes())
+        for name in ('__init__', 'client', 'mapping', 'ground_route', 'survey_map', 'survey_registration'):
+            write('robot_sdk/' + name + '.py', (sdk / (name + '.py')).read_bytes())
+        # Only shared geometry is required. The Go2 worker does not load OWL ROS.
+        write('robot_sdk/owl/__init__.py', b'')
+        write('robot_sdk/owl/map_feed.py', (sdk / 'owl' / 'map_feed.py').read_bytes())
     return stream.getvalue()
 
 
@@ -53,6 +60,11 @@ def password(spec, user, host):
         entry = win32cred.CredRead(f'ssh://{user}@{host}:22', win32cred.CRED_TYPE_GENERIC)
         return entry['CredentialBlob'].decode('utf-16-le')
     return None
+
+
+class Go2Relay(socketserver.ThreadingTCPServer):
+    request_queue_size = 64
+    daemon_threads = True
 
 
 class Go2Link(HttpLink):
@@ -108,7 +120,7 @@ class Go2Link(HttpLink):
         )
         transport = self.ssh.get_transport()
         self.channel = channel = transport.open_session(timeout=5)
-        channel.settimeout(12)
+        channel.settimeout(35)
         channel.set_combine_stderr(True)
         channel.exec_command(
             'cd "$HOME" && export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH" '
@@ -122,6 +134,7 @@ class Go2Link(HttpLink):
             size=len(payload),
             token=self.token,
             interface=self.spec.get('dds_interface', 'eth0'),
+            registered_lidar_origin_m=self.spec.get('registered_lidar_origin_m'),
             allow_motion=self.spec.get('allow_motion') is True,
             motion_limits=self.spec.get('motion_limits'),
             navigation=self.spec.get('navigation'),
@@ -132,7 +145,7 @@ class Go2Link(HttpLink):
         )
         channel.sendall(json.dumps(config).encode() + b'\n' + payload)
         startup = b''
-        deadline = time.monotonic() + 14
+        deadline = time.monotonic() + 35
         while b'GO2_READY\n' not in startup:
             part = channel.recv(4096)
             if not part or time.monotonic() > deadline:
@@ -154,7 +167,7 @@ class Go2Link(HttpLink):
 
         self.pulse = threading.Thread(target=pulse, daemon=True)
         self.pulse.start()
-        self.relay = relay = socketserver.ThreadingTCPServer((LOOPBACK, 0), RelayHandler)
+        self.relay = relay = Go2Relay((LOOPBACK, 0), RelayHandler)
         relay.daemon_threads = True
         self.port = relay.server_address[1]
         relay.dial = lambda: transport.open_channel(
@@ -169,7 +182,10 @@ class Go2Link(HttpLink):
             if s['backend'] != 'go2':
                 raise FleetError('unexpected robot type')
             if (
-                s['localisation_ok'] and s['lidar_ok'] and s['battery_fraction'] is not None and s['mode']
+                s['localisation_ok']
+                and s['lidar_ok']
+                and s['battery_fraction'] is not None
+                and (s['mode'] or (s.get('mode_check_pending') and s['avoidance_enabled']))
             ) or time.monotonic() > deadline:
                 break
             time.sleep(0.15)

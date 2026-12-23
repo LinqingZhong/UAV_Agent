@@ -9,7 +9,41 @@ import numpy as np
 from .navigation import inside_region
 
 BODY_MARGIN_M = 0.02
+# A stopped robot can already violate the outer guard after braking. Only
+# pre-existing margin cells may use this smaller reserve on a checked escape;
+# new obstacles retain the full 2 cm reserve and the body is never exempted.
+EXISTING_ESCAPE_MARGIN_M = 0.01
 BRAKE_RESERVE_S = 0.25
+
+
+def scan_turn_safe(grid, position, start, end, region=None):
+    """The same clearance as an in-place recovery, with no occupied exceptions."""
+    if not inside_region(position, region) or grid.side_clearance_m is None:
+        return False
+    body = grid.pivot_cells(position, start, end, BODY_MARGIN_M, physical=True)
+    if body - grid.free or body & grid.occupied:
+        return False
+    return not grid.pivot_cells(position, start, end) & grid.occupied
+
+
+def scan_turn(grid, position, heading, previous=()):
+    """Choose a stationary observation toward an already measured exit."""
+    choices = []
+    for degrees in (45, -45, 60, -60, 75, -75, 90, -90, 30, -30):
+        yaw = heading + math.radians(degrees)
+        if any(abs(math.remainder(yaw - angle, math.tau)) < 0.35 for angle in previous):
+            continue
+        if not grid.swept_clear(position, position, yaw):
+            continue
+        for distance in (1.2, 0.9, 0.6, 0.4, 0.3):
+            end = position[0] + distance * math.cos(yaw), position[1] + distance * math.sin(yaw)
+            if grid.swept_clear(position, end, yaw):
+                choices.append((distance, -abs(degrees), yaw))
+                break
+    for _, _, yaw in sorted(choices, reverse=True):
+        if scan_turn_safe(grid, position, heading, yaw):
+            return math.remainder(yaw, math.tau)
+    return None
 
 
 def body_gaps(grid, position, heading, cells):
@@ -88,6 +122,19 @@ class Recovery:
         axis = np.array([math.cos(self.heading), math.sin(self.heading)])
         return max(0.0, float((np.asarray(self.endpoint) - position[:2]) @ axis) / vx)
 
+    def clear_for_braking(self, grid, position, heading):
+        """Avoid stopping a checked pivot in a momentary gap between blind margin cells."""
+        if not grid.swept_clear(position, position, heading):
+            return False
+        vx, _, yaw = self.velocity
+        if vx or not yaw or self.occupied or not self.unknown:
+            return True
+        # Only an unknown outer strip on an in-place turn can defer early
+        # completion. A new hit always requests braking. Each subsequent
+        # command must still pass recovery_safe, including the 2 cm sweep.
+        sweep = grid.pivot_cells(position, heading, heading + yaw * BRAKE_RESERVE_S)
+        return bool(sweep & grid.occupied) or sweep <= grid.free
+
     def record(self):
         return dict(
             velocity=list(self.velocity),
@@ -100,6 +147,9 @@ class Recovery:
             initial_position=list(self.position),
             initial_heading_rad=self.heading,
             physical_margin_m=BODY_MARGIN_M,
+            existing_escape_margin_m=EXISTING_ESCAPE_MARGIN_M
+            if len(self.minimum) and self.minimum.min() < BODY_MARGIN_M
+            else BODY_MARGIN_M,
             max_duration_s=4.0,
             restores_full_margin=self.full_margin,
             phase=self.phase,
@@ -153,6 +203,7 @@ def recovery_safe(
             gaps_m=gaps[bad].tolist(),
         )
     allowed = plan.occupied
+    tight = {c for c, gap in zip(plan.cells, plan.minimum) if gap < BODY_MARGIN_M}
     vx, _, w = velocity
     steps = max(1, math.ceil(abs(vx) * duration / 0.02), math.ceil(abs(w) * duration / math.radians(1)))
     dt = duration / steps
@@ -168,8 +219,17 @@ def recovery_safe(
             if not vx
             else grid.swept_cells(p, q, (a + b) / 2, BODY_MARGIN_M + padding, physical=True)
         )
-        if physical & grid.occupied:
-            return reject('physical_sweep_occupied', q, b, physical & grid.occupied)
+        occupied = physical & grid.occupied
+        if occupied - tight:
+            return reject('physical_sweep_occupied', q, b, occupied - tight)
+        if occupied:
+            inner = (
+                grid.pivot_cells(p, a, b, EXISTING_ESCAPE_MARGIN_M, physical=True)
+                if not vx
+                else grid.swept_cells(p, q, (a + b) / 2, EXISTING_ESCAPE_MARGIN_M + padding, physical=True)
+            )
+            if inner & grid.occupied:
+                return reject('physical_sweep_occupied', q, b, inner & grid.occupied)
         if physical - grid.free:
             return reject('physical_sweep_unobserved', q, b, physical - grid.free)
         buffered = grid.pivot_cells(p, a, b) if not vx else grid.swept_cells(p, q, (a + b) / 2, padding)
@@ -205,7 +265,8 @@ def find_recovery(grid, position, heading, goal, limits, region=None, budget_s=0
         return None
     minimum = body_gaps(grid, position, heading, cells)
     physical = grid.swept_cells(position, position, heading, BODY_MARGIN_M, physical=True)
-    if physical & grid.occupied or physical - grid.free:
+    inner = grid.swept_cells(position, position, heading, EXISTING_ESCAPE_MARGIN_M, physical=True)
+    if inner & grid.occupied or physical - grid.free:
         return None
     speed = min(0.22, limits['max_speed_m_s'])
     yaw = min(0.52, limits['max_yaw_rate_rad_s'])

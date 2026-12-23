@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="/multi.css">
   <script defer src="/map3d.js"></script>
   <script defer src="/survey.js"></script>
+  <script defer src="/go2_keyboard.js"></script>
+  <script defer src="/ground.js"></script>
   <script defer src="/camera.js"></script>
   <script defer src="/recording.js"></script>
   <script defer src="/multi.js"></script>
@@ -44,6 +46,7 @@
     </aside>
 
     <div class="workspace">
+      <section id="ground-panel" class="panel map-panel" hidden></section>
       <section aria-labelledby="camera-heading">
         <div class="section-title"><h2 id="camera-heading">实时视角</h2><span id="camera-count" class="muted"></span></div>
         <div id="feeds" class="feeds"></div>

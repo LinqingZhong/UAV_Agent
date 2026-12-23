@@ -96,6 +96,7 @@ function members(scope) {
 function canMove(targets, capability, axis) {
   return targets.length > 0 && targets.every(device =>
     device.motion_ready && device.localised && device.capabilities.includes(capability)
+    && !(window.groundPanel?.keyboard?.enabled && window.groundPanel.keyboard.device === device.id)
     && device.job?.status !== "running" && (!axis || device.axes.includes(axis))
   );
 }
@@ -574,6 +575,7 @@ function render() {
     renderMaps();
   }
   for (const device of devices) updateDevice(device);
+  window.groundPanel?.updateDevices(devices);
   surveyPanel?.updateDevices(devices);
   $("#device-count").textContent = devices.length;
   $("#connection-count").textContent = linked.length;
@@ -676,6 +678,7 @@ function keyboardValue(scope) {
 }
 
 function keyboard(event, down) {
+  if (window.groundPanel?.keyboard?.enabled || window.groundPanel?.keyboard?.engaging) return;
   const scope = $("#keyboard-target").value;
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
   if (!down && heldKeys.has(key)) {

@@ -24,6 +24,7 @@ from .fleet_transport import (
     finite_list,
 )
 from .go2.link import Go2Link
+from .ground_survey import GroundSurvey
 from .inventory import DEFAULT_CONFIG, configuration, resolve_config_path, validated_specs
 from .inventory import inventory as inventory
 from .mapping import FusionMap
@@ -45,6 +46,8 @@ FILES = {
     '/recording.js': ('recording.js', 'text/javascript; charset=utf-8'),
     '/map3d.js': ('map3d.js', 'text/javascript; charset=utf-8'),
     '/survey.js': ('survey.js', 'text/javascript; charset=utf-8'),
+    '/ground.js': ('ground.js', 'text/javascript; charset=utf-8'),
+    '/go2_keyboard.js': ('go2_keyboard.js', 'text/javascript; charset=utf-8'),
 }
 LINK_TYPES = {'owl': OwlLink, 'demo': DemoLink, 'http': HttpLink, 'go2': Go2Link}
 PALETTE = ('#087d70', '#4660aa', '#a65d19', '#a34777', '#567426', '#7556a1')
@@ -189,7 +192,10 @@ class Device:
                 'controllable': bool(capabilities & {'velocity', 'waypoint', 'flight'}),
                 'motion_ready': self.link.can_move(state),
                 'motion_blocked': state.get('motion_blocked'),
+                'drive_model': state.get('drive_model', self.spec.get('drive_model')),
                 'avoidance_enabled': state.get('avoidance_enabled'),
+                'native_task': state.get('native_task'),
+                'native_mapping': state.get('native_mapping'),
                 'lidar_ok': state.get('lidar_ok'),
                 'motor_temperatures_c': state.get('motor_temperatures_c'),
                 'can_start': self.link.can_start,
@@ -220,7 +226,7 @@ class Device:
                 'min_takeoff_battery': self.link.min_takeoff_battery,
                 'job': ({k: self.job.get(k) for k in ('op', 'status', 'error')} if self.job else None),
                 'note': self.poll_error or self.note,
-                'agent_busy': self.agent_run is not None,
+                'agent_busy': self.agent_run is not None or state.get('autonomous_control') is True,
             }
 
     def connect(self, on):
@@ -356,14 +362,19 @@ class Device:
         self.last_seq = seq
         forward, left, up, yaw = axes
         norm = max(1.0, math.hypot(forward, left))
+        speed, yaw_rate = 0.30, math.radians(30)
+        if self.provider == 'go2':
+            limits = (self.state or {}).get('motion_limits') or self.spec.get('motion_limits') or {}
+            speed = min(speed, limits.get('max_speed_m_s', 0.30))
+            yaw_rate = min(yaw_rate, limits.get('max_yaw_rate_rad_s', 0.52))
         self.jogging = True
         self.link.request(
             '/velocity',
             {
-                'vx': 0.30 * forward / norm,
-                'vy': 0.30 * left / norm,
+                'vx': speed * forward / norm,
+                'vy': speed * left / norm,
                 'vz': 0.22 * up,
-                'yaw_rate': math.radians(30) * yaw,
+                'yaw_rate': yaw_rate * yaw,
                 'frame': 'body',
                 'timeout_s': JOG_TIMEOUT,
             },
@@ -464,23 +475,40 @@ class Fleet:
         }
         self.pool = ThreadPoolExecutor(max_workers=max(4, len(self.devices) * 2))
         self.maps = FusionMap({device.id: device.transform for device in self.devices.values()}, mapping)
-        self.survey = Survey(self.devices)
+        self.ground_surveys = {d.id: GroundSurvey(d) for d in self.devices.values() if d.provider == 'go2'}
+        self.survey = Survey({k: d for k, d in self.devices.items() if k not in self.ground_surveys})
         self.map_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.devices))))
         self.map_stop = threading.Event()
         self.map_thread = threading.Thread(target=self._collect_maps, name='fleet-mapping', daemon=True)
         self.map_thread.start()
+        self.ground_threads = []
+        for survey in self.ground_surveys.values():
+            thread = threading.Thread(
+                target=self._collect_ground,
+                args=(survey,),
+                daemon=True,
+                name=f'ground-map-{survey.device.id}',
+            )
+            self.ground_threads.append(thread)
+            thread.start()
+
+    def _collect_ground(self, survey):
+        # A slow camera or a different aircraft's map must not delay the next
+        # alignment check, cancellation or navigation leg.
+        while not self.map_stop.wait(0.35):
+            self._collect_survey(survey.device)
 
     def _collect_maps(self):
         sources = [device for device in self.devices.values() if 'map3d' in device.link.capabilities]
         while not self.map_stop.wait(1.0):
             for _ in self.map_pool.map(self._collect_map, sources):
                 pass
-            for _ in self.map_pool.map(self._collect_survey, sources):
+            for _ in self.map_pool.map(self._collect_survey, (d for d in sources if d.provider != 'go2')):
                 pass
 
     def _collect_survey(self, device):
         try:
-            self.survey.update(device)
+            self.ground_surveys.get(device.id, self.survey).update(device)
         except (FleetError, ValueError, TypeError, OSError):
             # A failed scan or an unreachable goal stays eligible for the next polling cycle.
             pass
@@ -590,6 +618,15 @@ class Fleet:
             device, action, params = command
             try:
                 with device.lock:
+                    if device.provider == 'go2':
+                        survey = self.ground_surveys.get(device.id)
+                        if survey and survey.control and action in ('jog', 'waypoint'):
+                            raise FleetError('自主建图任务占用设备，请先结束任务')
+                        if survey and survey.moving and not survey.control:
+                            if action == 'hover' or (action == 'control' and not params):
+                                survey.cancel(device.id)
+                            elif action in ('jog', 'waypoint'):
+                                raise FleetError('请先取消地图导航')
                     device.act(action, params)
                     if action not in ('jog', 'release'):
                         if not (action == 'connect' and device.linked and not device.link.can_start):
@@ -604,9 +641,13 @@ class Fleet:
 
     def close(self):
         self.map_stop.set()
+        for thread in self.ground_threads:
+            thread.join()
         self.map_thread.join()
         self.map_pool.shutdown()
         self.survey.close()
+        for ground in self.ground_surveys.values():
+            ground.close()
         for device in self.devices.values():
             with device.lock:
                 device.close()
@@ -692,6 +733,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise FleetError('请求必须是 JSON 对象')
                 result = service.api(method, path, url.query, body)
                 return self.send(result, 'image/jpeg') if isinstance(result, bytes) else self.send(result)
+            if path == '/api/ground':
+                query = parse_qs(url.query)
+                ground = fleet.ground_surveys.get(query.get('device', [''])[0])
+                if ground is None:
+                    raise FleetError('请选择 Go2 设备')
+                return self.ground_api(method, query, ground)
             if path.startswith('/api/survey') and self.survey_api(
                 method, path, parse_qs(url.query), fleet.survey
             ):
@@ -733,6 +780,84 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({'error': '找不到接口'}, status=404)
         except (FleetError, KeyError, ValueError, TypeError, OSError) as exc:
             return self.send({'error': str(exc)}, status=400)
+
+    def ground_api(self, method, query, ground):
+        device = ground.device
+        with device.lock:
+            device._poll()
+        ground.sync_native()
+        native = (device.state or {}).get('native_task')
+        native_active = native and native.get('status') in ('running', 'cancelling')
+        native_view = native and (native_active or (not ground.activation and not ground.native_mapping_id))
+        if method == 'GET':
+            if native_view:
+                task_id = native['task_id']
+                if 'download' in query:
+                    if query['download'][0] != 'native_' + task_id:
+                        raise FleetError('机载任务已变化，请刷新地图')
+                    data = device.link.request('/autonomy/' + task_id + '/map', timeout=3)
+                    return self.send(json.dumps(data, allow_nan=False).encode(), 'application/octet-stream')
+                data = device.link.request('/autonomy/' + task_id + '/grid', timeout=3)
+                task = data['task']
+                progress = task.get('progress') or {}
+                result = dict(
+                    device=device.id,
+                    native_task=task,
+                    mode='onboard' if native_active else None,
+                    run_id=task_id if native_active else None,
+                    capture=bool(native_active),
+                    activation='native_' + task_id,
+                    token=None,
+                    grid=data.get('grid'),
+                    frames=progress.get('scans', 0),
+                    progress=progress,
+                    position=(data.get('position') or [])[:2] or None,
+                    heading=data.get('heading'),
+                    saved_path=task.get('map_file') or '',
+                    track=task.get('return_trail') or [],
+                    result=dict(
+                        complete=task.get('complete'),
+                        returned_home=task.get('returned_home'),
+                        error=task.get('error'),
+                    ),
+                    revision=task_id + '/' + str(task.get('updated_at')),
+                )
+                return self.send(result)
+            if 'download' in query:
+                return self.send(ground.export(query['download'][0]), 'application/octet-stream')
+            return self.send(
+                ground.snapshot(query.get('revision', [None])[0], watch=query.get('watch', [None])[0])
+            )
+        size = int(self.headers.get('Content-Length', '0'))
+        if self.headers.get_content_type() == 'application/octet-stream' and 0 < size <= FILE_LIMIT:
+            ground.load(self.rfile.read(size))
+            return self.send({})
+        if self.headers.get_content_type() != 'application/json' or not 0 < size <= 8192:
+            raise FleetError('请提交地图操作或有效的地图文件')
+        data = json.loads(self.rfile.read(size))
+        if not isinstance(data, dict):
+            raise FleetError('请求必须是 JSON 对象')
+        action = data.get('action')
+        if action == 'native_cancel':
+            task_id = data.get('task_id')
+            if not native or task_id != native['task_id']:
+                raise FleetError('机载任务已变化，请刷新')
+            return self.send(device.link.request('/autonomy/' + task_id + '/cancel', {}, timeout=2))
+        if native_active:
+            raise FleetError('机载自主任务正在运行，请先停止该任务')
+        if action == 'start':
+            ground.start(ground.device.id)
+        elif action in ('finish', 'discard'):
+            with ground.lock:
+                if not ground.capture or data.get('activation') != ground.activation:
+                    raise FleetError('采集任务已变化，请刷新')
+                if action == 'finish':
+                    ground.finish(data.get('name'))
+                else:
+                    ground.discard()
+        else:
+            return self.send(ground.command(data))
+        return self.send({})
 
     def survey_api(self, method, path, query, survey):
         requested_version = self.headers.get('X-Survey-API-Version')

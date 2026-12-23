@@ -73,6 +73,7 @@ class RunControl:
     last_warning: float = -float('inf')
     status_retry: bool = False
     landing_reason: str | None = None
+    native_terminal: bool = False
 
 
 class AgentConsole:
@@ -103,7 +104,7 @@ class AgentConsole:
         self.wake = threading.Event()
         self.closing = threading.Event()
         for active in self.history.actives():
-            self.controls[active['id']] = RunControl(link_watch=True)
+            self.controls[active['id']] = RunControl(link_watch=not bool(active.get('native_task')))
             if active['device'] in fleet.devices:
                 fleet.devices[active['device']].agent_run = active['id']
         self.monitor = threading.Thread(target=self._monitor, daemon=True, name='agent-recovery')
@@ -263,8 +264,14 @@ class AgentConsole:
             if not device.linked or not device.sdk or (check_state and not device.state):
                 raise FleetError('SDK 未连接，请在集群控制台检查设备')
             if reserve:
+                survey = (
+                    getattr(self.fleet, 'ground_surveys', {}).get(device.id)
+                    if device.provider == 'go2'
+                    else None
+                )
                 if (
                     device.agent_run not in (None, run['id'])
+                    or (survey and survey.moving)
                     or device.jogging
                     or (device.job or {}).get('status') == 'running'
                 ):
@@ -317,6 +324,12 @@ class AgentConsole:
         endpoint, sdk_minimum = self._endpoint(run, reserve=True)
         profile = self.profiles[device_id]
         ground = self._ground(device_id)
+        if ground:
+            from uav_agent.go2_onboard import build_onboard_settings
+
+            native = build_onboard_settings(profile, instruction, run_id)
+            if native is not None:
+                return await self._execute_native(run, instruction, memory, native)
         agent = profile.agent(endpoint, run_id, instruction, memory)
         client = agent.skills.robot.client
         client.agent_interrupted = lambda: control.stop_requested.is_set() or control.unknown.is_set()
@@ -327,6 +340,7 @@ class AgentConsole:
                 raise ValueError('机上 SDK 不支持普通 Agent 任务失联降落')
             if ground:
                 state = await agent.prepare()
+                agent.survey = getattr(self.fleet, 'ground_surveys', {}).get(device_id)
             else:
                 state = await asyncio.to_thread(client.state)
                 self._check_state(state, minimum)
@@ -415,6 +429,57 @@ class AgentConsole:
                 self.previews.pop(device_id, None)
             await agent.skills.close_maps()
 
+    async def _execute_native(self, run, instruction, memory, settings):
+        from uav_agent.go2_onboard import execute_onboard
+
+        run_id = run['id']
+        control = self.controls[run_id]
+        client = self._client(run)
+        health = await asyncio.to_thread(client.health)
+        if health.get('autonomy_api') != 1:
+            raise ValueError('机上 SDK 不支持常驻自主建图，请更新后重试')
+        # Persistence precedes POST. A lost reply is resolved with this same ID.
+        with self.lock:
+            if self.history.run(run_id)['intent']:
+                return 'cancelled', None
+            self.history.update(run_id, native_task=run_id, acquired=1, status='running')
+            control.link_watch = False
+            control.heartbeat_client = None
+        memory.record(run['device'], 1, 'web_onboard_task_started', task_id=run_id)
+        task = asyncio.create_task(
+            execute_onboard(
+                self.profiles[run['device']],
+                client,
+                instruction,
+                memory,
+                run_id,
+                stop_requested=control.stop_requested.is_set,
+                settings=settings,
+            )
+        )
+        try:
+            while not task.done():
+                await asyncio.wait((task,), timeout=0.15)
+                if self.closing.is_set():
+                    # Cancelling a local observer does not send a robot stop.
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    return 'detached', '本机观察已退出，机载任务继续运行'
+            report = await task
+            native_status = (report.get('native_task') or {}).get('status')
+            control.native_terminal = native_status in (
+                'completed',
+                'partial',
+                'failed',
+                'cancelled',
+                'interrupted',
+            )
+            return report['status'], report.get('error')
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     def _run(self, run):
         from uav_agent.memory import MissionMemory
 
@@ -450,6 +515,14 @@ class AgentConsole:
 
     def _finish_run(self, run_id, result, error):
         latest = self._updated_run(run_id)
+        if latest.get('native_task'):
+            if not self.controls[run_id].native_terminal or self.closing.is_set():
+                self._update(run_id, status='running', error=error or '等待重新观察机载任务')
+                self.wake.set()
+            else:
+                self._release_local(latest)
+                self._update(run_id, acquired=0, status=result, error=error)
+            return
         if not latest['acquired']:
             try:
                 self._release_local(latest)
@@ -492,7 +565,10 @@ class AgentConsole:
             for run in runs:
                 control = self.controls[run['id']]
                 executing = control.worker and control.worker.is_alive()
-                if not run['acquired'] or (
+                if run.get('native_task'):
+                    if not run['acquired'] or (executing and not run['intent']):
+                        continue
+                elif not run['acquired'] or (
                     run['status'] not in RECOVERY and not run['intent'] and not control.link_watch
                 ):
                     continue
@@ -517,6 +593,8 @@ class AgentConsole:
             run = self.history.run(run_id)
             if run != self.history.active(run['device']):
                 raise ValueError('任务已结束')
+            if run.get('native_task'):
+                return {'ok': True, 'native': True}
             gap = now - control.present
             if gap < 0 or time.monotonic() - now > 0.5:
                 return {'ok': False}
@@ -569,6 +647,9 @@ class AgentConsole:
 
     def _recover_run(self, run, executing):
         try:
+            if run.get('native_task'):
+                self._reconcile_native(run)
+                return
             self._reconcile(run, executing)
         except (FleetError, RobotClientError, OSError, ValueError, KeyError) as exc:
             with self.lock:
@@ -585,6 +666,51 @@ class AgentConsole:
                 self.history.update(run['id'], status='unverified', error=f'状态未确认 · {exc}', **fields)
             if control.link_watch and not run['intent']:
                 self._link_landing(run, control, 'sdk_unavailable')
+
+    def _reconcile_native(self, run):
+        if not self._updated_run(run['id'])['acquired']:
+            return
+        client = self._client(run)
+        control = self.controls[run['id']]
+        path = '/autonomy/' + run['native_task']
+        if run['intent'] and control.sent != (run['id'], run['intent']):
+            reply = client._json('POST', path + '/cancel', {})
+            control.sent = (run['id'], run['intent'])
+        else:
+            reply = client._json('GET', path)
+        task = reply['task']
+        if task['task_id'] != run['native_task']:
+            raise ValueError('机载任务编号不匹配')
+        if task['status'] == 'running':
+            self._update(run['id'], status='stopping' if run['intent'] else 'running', error=None)
+            return
+        if task['status'] == 'unverified':
+            self._update(run['id'], status='unverified', error=task.get('error'))
+            return
+        if control.worker and control.worker.is_alive():
+            # The initial observer owns its artifact writer until it exits.
+            return
+        from uav_agent.go2_onboard import execute_onboard
+        from uav_agent.memory import MissionMemory
+
+        memory = MissionMemory(self.history.directory(run['id']))
+        try:
+            report = asyncio.run(
+                execute_onboard(
+                    self.profiles[run['device']],
+                    client,
+                    run['resolved'] or run['instruction'],
+                    memory,
+                    run['id'],
+                    settings=task.get('settings') or dict(request_id=run['native_task']),
+                    resume_status=task,
+                )
+            )
+        finally:
+            memory.close()
+        self._operator_event(run, 'web_onboard_task_observed', task=task)
+        self._release_local(run)
+        self._update(run['id'], acquired=0, status=report['status'], error=report.get('error'))
 
     def _reconcile(self, run, executing):
         if not self._updated_run(run['id'])['acquired']:
@@ -749,10 +875,12 @@ class AgentConsole:
         with self.lock:
             runs = self.history.actives()
             for run in runs:
-                if not run['intent']:
+                if not run['intent'] and not run.get('native_task'):
                     self.interrupt(run['id'], 'stop')
             runs = self.history.actives()
         for run in runs:
+            if run.get('native_task'):
+                continue
             if run['acquired'] and run['intent']:
                 with suppress(FleetError, RobotClientError, OSError, ValueError, KeyError):
                     self._client(run).operator(run['intent'])

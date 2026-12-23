@@ -5,9 +5,15 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 
 from .background_map import BackgroundMap
+from .entry_arc import EntryArc
+from .hardware import HandoverError
 from .navigation import (
+    LIDAR_FRESH_S,
+    LIDAR_RECEIVE_TIMEOUT_S,
+    LIDAR_SLOW_AFTER_S,
     DestinationOccupied,
     GroundGrid,
     NoGroundPath,
@@ -15,9 +21,14 @@ from .navigation import (
     NoStartSpace,
     NoTurnSpace,
     inside_region,
+    survey_continuation,
 )
 from .recovery import BRAKE_RESERVE_S, find_recovery, recovery_safe
-from .terminal import TerminalPose
+from .terminal import ObservationPose, ObservationShifted, TerminalPose
+
+
+class DriveStalled(ValueError):
+    """Sustained forward command without measured displacement needs inspection."""
 
 
 def motion_limits(raw=None):
@@ -32,8 +43,8 @@ def motion_limits(raw=None):
     caps = dict(
         max_speed_m_s=1.0,
         max_yaw_rate_rad_s=math.radians(60),
-        min_speed_m_s=0.22,
-        min_yaw_rate_rad_s=0.52,
+        min_speed_m_s=0.50,
+        min_yaw_rate_rad_s=math.radians(30),
         acceleration_m_s2=1.0,
     )
     if not isinstance(raw, dict) or set(raw) - set(defaults):
@@ -73,6 +84,34 @@ def ramp(previous, desired, dt, limits):
     return previous[0] + dx * fraction, previous[1] + dy * fraction, previous[2] + yaw_delta
 
 
+def limit_delayed_scan(state, velocity, cruise=None):
+    """Shorten an already checked arc, preserving curvature and stop commands."""
+    if cruise is not None:
+        scale = max(1.0, math.hypot(*velocity[:2]) / cruise)
+        velocity = tuple(v / scale for v in velocity)
+    if not state.get('lidar_degraded'):
+        return velocity
+    scale = max(1.0, math.hypot(*velocity[:2]) / 0.22, abs(velocity[2]) / math.radians(30))
+    return tuple(v / scale for v in velocity)
+
+
+def resample_turn_approach(state, observation, phase, remaining, velocity, moved, idle_s):
+    """Give up a short, low-speed survey approach after actual travel, never the final goal."""
+    return (
+        observation
+        and phase == ('turn_approach', 0)
+        and moved >= 0.12
+        and idle_s >= 1.0
+        and 0 < remaining <= 0.10
+        and 0 < math.hypot(*velocity[:2]) <= 0.125
+        and abs(velocity[2]) <= 0.15
+        and not state.get('lidar_degraded')
+        and stationary(state)
+        and len(state.get('roll_pitch_deg') or []) == 2
+        and max(map(abs, state['roll_pitch_deg'])) <= 5
+    )
+
+
 def number(value, limit):
     if type(value) not in (float, int) or not math.isfinite(value) or abs(value) > limit:
         raise ValueError('invalid or out-of-bounds motion parameter')
@@ -98,7 +137,7 @@ def target(s, op, p):
     x, y, _ = s['position']
     a = s['heading']
     fields = {
-        'goto': {'x', 'y', 'z', 'yaw', 'frame', 'rolling'},
+        'goto': {'x', 'y', 'z', 'yaw', 'frame', 'rolling', 'observation', 'entry_arc_deg'},
         'move_by': {'dx', 'dy', 'dz', 'frame'},
         'rotate': {'dyaw'},
         'set_yaw': {'yaw'},
@@ -110,10 +149,22 @@ def target(s, op, p):
     if op == 'goto':
         if type(p.get('rolling', False)) is not bool:
             raise ValueError('invalid rolling navigation flag')
+        if type(p.get('observation', False)) is not bool or (
+            p.get('observation') and (not p.get('rolling') or p.get('yaw') is None)
+        ):
+            raise ValueError('Go2 observation requires a rolling pose goal')
         if p.get('frame', 'world') != 'world' or p.get('z') is not None:
             raise ValueError('Go2 uses planar odometry goals')
         x, y = number(p.get('x'), 1000), number(p.get('y'), 1000)
         a = a if p.get('yaw') is None else number(p['yaw'], math.tau)
+        if 'entry_arc_deg' in p:
+            arc = EntryArc(s['position'], s['heading'], p['entry_arc_deg'])
+            if (
+                not p.get('observation')
+                or math.dist((x, y), arc.endpoint) > 0.04
+                or abs(math.remainder(a - arc.end_heading, math.tau)) > 0.05
+            ):
+                raise ValueError('Go2 entry arc requires a matching autonomous observation')
     elif op == 'move_by':
         dx, dy = number(p.get('dx'), 5), number(p.get('dy'), 5)
         if number(p.get('dz', 0), 0) or p.get('frame', 'body') != 'body':
@@ -235,10 +286,26 @@ def drive(
 
 
 def blocked(s, *, minimum_battery_fraction=0.25):
+    if s.get('sensor_error'):
+        return s['sensor_error']
+    if (s.get('lidar_self_filter') or {}).get('status') == 'waiting for original self window':
+        return '正在复核原雷达帧的机身和关节姿态'
     if not s['localisation_ok'] or not s['lidar_ok']:
         return '定位或激光雷达数据已过期'
-    if not s['avoidance_enabled'] or s['mode'] != 'mcf':
-        return '未确认原厂避障服务及 MCF 模式'
+    return _chassis_blocked(s, minimum_battery_fraction)
+
+
+def _chassis_blocked(s, minimum_battery_fraction):
+    if s['mode'] != 'mcf' and not s.get('mode_check_pending'):
+        return '未确认 MCF 运动模式'
+    if not s['avoidance_enabled']:
+        if (s.get('avoidance_check') or {}).get('switch_code') == 3104:
+            return '原厂避障开关查询超时 (SwitchGet 3104)'
+        return '未确认原厂避障服务已开启'
+    return _body_blocked(s, minimum_battery_fraction)
+
+
+def _body_blocked(s, minimum_battery_fraction):
     if not 0.20 <= (s['body_height_m'] or 0) <= 0.50:
         return '请先确认机器狗已站立'
     missing = s.get('bms_status') == 'no_cell_voltage'
@@ -338,9 +405,11 @@ class Controller:
         self.lock = threading.RLock()
         self.watch_lock = threading.RLock()
         self.owner = self.watch = self.intent = self.current = self.fault = None
+        self.autonomy_owner = None
         self.revoked = set()
         self.jobs = {}
         self.navigation = {}
+        self.continuation = None
         self.closing = False
         self.worker = None
         self.guard_failure = None
@@ -364,8 +433,7 @@ class Controller:
         if task is None:
             return
         if reason:
-            task['guard_stop_reason'] = reason
-            self.control_stop_reason = reason
+            self.control_stop_reason = task.setdefault('guard_stop_reason', reason)
         task['stop'] = True
         if task.get('released'):
             return
@@ -385,7 +453,7 @@ class Controller:
                 reason = None
                 if self.watch is not None and now - self.watch['time'] > 1.5:
                     reason = 'control heartbeat expired'
-                elif now - self.link_at > 1.5:
+                elif not self._onboard_owner(self.owner) and now - self.link_at > 1.5:
                     reason = 'SSH heartbeat expired'
                 elif any(self.last_motion[0]) and now - self.last_motion[1] > 0.8:
                     reason = 'validated motion command window expired'
@@ -400,7 +468,7 @@ class Controller:
                 or self.intent
                 or task['owner'] != self.owner
                 or self._expired()
-                or time.monotonic() - self.link_at > 1.5
+                or (not self._onboard_owner(self.owner) and time.monotonic() - self.link_at > 1.5)
             ):
                 raise ValueError(
                     task.get('guard_stop_reason') or 'control link unavailable or ownership changed'
@@ -409,6 +477,36 @@ class Controller:
             self.hw.move(*velocity)
             self.last_move_s = time.monotonic() - sent_at
             self.last_motion = tuple(velocity), sent_at
+
+    def _release_after_job(self, task):
+        # This is the sole writer, still inside watch_lock, before a new
+        # owner can be admitted. A timeout does not tell us whether the
+        # requested False reached the server. Repeat only that same setter.
+        try:
+            self._move_checked(task, (0.0, 0.0, 0.0))
+        except Exception as exc:
+            self.fault = 'Stop or release unconfirmed: ' + str(exc)
+        for attempt in range(2):
+            try:
+                if attempt and hasattr(self.hw, 'retry_release'):
+                    self.hw.retry_release()
+                else:
+                    self.hw.route(False)
+            except HandoverError as exc:
+                task.setdefault('release_failures', []).append(dict(exc.details))
+                if (
+                    not self.fault
+                    and not attempt
+                    and exc.details['stage'] == 'release'
+                    and exc.details['code'] == 3104
+                ):
+                    continue
+                self.fault = self.fault or 'Stop or release unconfirmed: ' + str(exc)
+            except Exception as exc:
+                self.fault = self.fault or 'Stop or release unconfirmed: ' + str(exc)
+            else:
+                task['released'] = True
+            break
 
     def state(self):
         with self.lock:
@@ -434,7 +532,7 @@ class Controller:
                     self.grid.update(self.hw.frame())
                     self.grid_error = (
                         (self.grid.warning or 'validated ground scan is stale')
-                        if time.monotonic() - self.grid.accepted_at > 0.6
+                        if time.monotonic() - self.grid.accepted_at > LIDAR_FRESH_S
                         else None
                     )
                 except (KeyError, TypeError, ValueError) as exc:
@@ -442,7 +540,7 @@ class Controller:
                 self.grid_at = time.monotonic()
                 # Use the pose after processing the cloud, especially near a stop.
                 s = self.hw.state()
-            if self.grid and supported and time.monotonic() - self.grid.accepted_at > 0.6:
+            if self.grid and supported and time.monotonic() - self.grid.accepted_at > LIDAR_FRESH_S:
                 self.grid_error = self.grid_error or 'validated ground scan is stale'
             if self.grid and supported and s.get('localisation_ok') and s.get('position'):
                 self.grid.mark_support(s['position'])
@@ -466,14 +564,100 @@ class Controller:
                 s['battery_telemetry_override_remaining_s'] = max(
                     0.0, self.battery_override_until - time.monotonic()
                 )
+            # Idle status describes readiness to request a task, never a
+            # cached grant to move. Admission requires a fresh MCF reply.
+            s['mode_check_pending'] = (
+                self.owner is None and self.current is None and hasattr(self.hw, 'check_task_mode')
+            )
             reason = (
                 self.fault
                 or blocked(s, minimum_battery_fraction=self.minimum_battery_fraction)
                 or self.grid_error
                 or ('只读连接' if not self.allow_motion else None)
             )
+            # Diagnostic only. Even a short interruption still ends the motion job.
+            lidar_gap_only = bool(
+                self.allow_motion
+                and not self.fault
+                and s['localisation_ok']
+                and not s.get('sensor_error')
+                and (
+                    not self.grid
+                    or self.grid.context == (s['localization_session'], s['odom_frame'], s['odom_epoch'])
+                )
+                and (
+                    # DDS can still be receiving while the last *accepted*
+                    # scan expires during processing. Both stop motion and
+                    # may wait for fresh registered data in the same context.
+                    (
+                        not s['lidar_ok']
+                        and (
+                            (s.get('lidar_receive_age_s') or 0) > LIDAR_RECEIVE_TIMEOUT_S
+                            or (s.get('lidar_age_s') or 0) > LIDAR_FRESH_S
+                            or (s.get('lidar_self_filter') or {}).get('status')
+                            == 'waiting for original self window'
+                        )
+                    )
+                    or (s['lidar_ok'] and self.grid_error == 'validated ground scan is stale')
+                )
+                and self.grid_error
+                in (
+                    None,
+                    'validated ground scan is stale',
+                    'ground navigation requires a fresh registered scan',
+                )
+                and not _chassis_blocked(s, self.minimum_battery_fraction)
+            )
+            odom_gap_only = bool(
+                self.allow_motion
+                and not self.fault
+                and not s['localisation_ok']
+                and s['lidar_ok']
+                and 0.35 < (s.get('odom_receive_age_s') or 0) <= 0.60
+                and not s.get('sensor_error')
+                and self.grid_error in (None, 'validated ground scan is stale')
+                and (
+                    not self.grid
+                    or self.grid.context == (s['localization_session'], s['odom_frame'], s['odom_epoch'])
+                )
+                and not _chassis_blocked(s, self.minimum_battery_fraction)
+            )
+            grid_age = None
+            if self.grid and supported and math.isfinite(self.grid.accepted_at):
+                grid_age = max(0.0, time.monotonic() - self.grid.accepted_at)
+            floor_recheck_only = bool(
+                self.allow_motion
+                and not self.fault
+                and s['localisation_ok']
+                and s.get('sensor_error') == 'registered ground exceeds the flat-floor navigation envelope'
+                and self.grid
+                and self.grid.context == (s['localization_session'], s['odom_frame'], s['odom_epoch'])
+                and self.grid_error in (None, 'validated ground scan is stale')
+                and not _chassis_blocked(s, self.minimum_battery_fraction)
+            )
+            check = s.get('avoidance_check') or {}
+            avoidance_timeout_only = bool(
+                self.allow_motion
+                and not self.fault
+                and not self.grid_error
+                and s.get('mode') == 'mcf'
+                and not s.get('avoidance_enabled')
+                and check.get('switch_code') == 3104
+                and check.get('version_match') is True
+                and self.grid
+                and self.grid.context == (s['localization_session'], s['odom_frame'], s['odom_epoch'])
+                and not blocked(
+                    dict(s, avoidance_enabled=True), minimum_battery_fraction=self.minimum_battery_fraction
+                )
+            )
             return dict(
                 s,
+                avoidance_timeout_only=avoidance_timeout_only,
+                floor_recheck_only=floor_recheck_only,
+                lidar_degraded=max(s.get('lidar_age_s') or 0, grid_age or 0) > LIDAR_SLOW_AFTER_S,
+                validated_grid_age_s=grid_age,
+                lidar_gap_only=lidar_gap_only,
+                odom_gap_only=odom_gap_only,
                 allow_motion=self.allow_motion,
                 minimum_battery_fraction=self.minimum_battery_fraction,
                 motion_ready=not reason,
@@ -489,6 +673,14 @@ class Controller:
                 motion_rpc_s=self.last_move_s,
                 mapping_processing_s=self.mapping_processing_s,
                 background_mapping=self.mapping is not None,
+                autonomous_control=self.owner is not None and self.owner == self.autonomy_owner,
+                control_heartbeat=dict(
+                    age_s=time.monotonic() - self.watch['time'] if self.watch else None,
+                    sequence=self.watch['sequence'] if self.watch else None,
+                    expired=self._expired(),
+                    stop_reason=self.control_stop_reason,
+                ),
+                transport_heartbeat_age_s=time.monotonic() - self.link_at,
                 ground_grid=dict(
                     free=len(self.grid.free),
                     occupied=len(self.grid.occupied),
@@ -497,7 +689,14 @@ class Controller:
                     generation=self.grid.generation,
                     scan_stamp_s=self.grid.stamp,
                     warning=self.grid.warning,
-                    support=self.grid.footprint_diagnostics(s['position']) if s.get('position') else None,
+                    support=self.grid.footprint_diagnostics(s['position'], s.get('heading'))
+                    if s.get('position')
+                    else None,
+                    physical_support=self.grid.footprint_diagnostics(
+                        s['position'], s.get('heading'), physical=True
+                    )
+                    if s.get('position') and s.get('heading') is not None
+                    else None,
                     side_clearance_m=self.grid.side_clearance_m,
                     obstacle_height_offsets_m=[
                         self.grid.obstacle_height_min_m,
@@ -514,6 +713,21 @@ class Controller:
                 else None,
                 velocity={'active': self.current is not None and self.current['op'] == 'velocity'},
             )
+
+    def _onboard_owner(self, owner):
+        return owner is not None and owner == self.autonomy_owner
+
+    def set_autonomy_owner(self, owner):
+        """Only the in-process mission manager grants local mission authority."""
+        with self.lock, self.watch_lock:
+            if owner is not None:
+                if not isinstance(owner, str) or not re.fullmatch('[a-f0-9]{32}', owner):
+                    raise ValueError('invalid onboard owner')
+                if self.current or self.owner not in (None, owner):
+                    raise ValueError('Go2 already controlled by another task')
+            elif self.current and self._onboard_owner(self.owner):
+                raise ValueError('stop onboard motion before clearing its owner')
+            self.autonomy_owner = owner
 
     def _expired(self):
         with self.watch_lock:
@@ -588,6 +802,9 @@ class Controller:
             if action == 'acquire' and self.owner is None:
                 if self.current or owner in self.revoked or self.fault:
                     raise ValueError('Go2 busy, faulted or run revoked')
+                self.continuation = None
+                if self.allow_motion and hasattr(self.hw, 'check_task_mode'):
+                    self.hw.check_task_mode()
                 self.owner = owner
             if owner != self.owner:
                 if self.owner is None and action in ('stop', 'release', 'status'):
@@ -648,29 +865,84 @@ class Controller:
             or self.closing
             or self._expired()
             or (owner and (not self.watch or not self.watch['sequence']))
-            or time.monotonic() - self.link_at > 1.5
+            or (not self._onboard_owner(owner) and time.monotonic() - self.link_at > 1.5)
         ):
             raise ValueError('control link unavailable or ownership changed')
         state = self.state()
+        if state['mode'] != 'mcf' and state['mode_check_pending']:
+            raise ValueError('Go2 task mode has not been confirmed')
         if not state['motion_ready']:
             self.guard_failure = {
                 k: state.get(k)
                 for k in (
                     'motion_blocked',
+                    'avoidance_check',
+                    'avoidance_timeout_only',
+                    'avoidance_sequence',
+                    'avoidance_faults',
+                    'avoidance_age_s',
+                    'task_mode_check',
+                    'lidar_gap_only',
+                    'floor_recheck_only',
+                    'odom_gap_only',
+                    'lidar_ok',
+                    'lidar_age_s',
+                    'lidar_receive_age_s',
+                    'lidar_odom_offset_s',
+                    'lidar_paired_odom_offset_s',
+                    'unpaired_lidar_frames',
+                    'rejected_lidar_frames',
+                    'sensor_error',
+                    'lidar_stream',
+                    'lidar_recent_gaps',
+                    'ground_grid',
                     'supply_voltage_v',
                     'bms_status',
                     'battery_fraction',
                     'battery_telemetry_override_active',
                     'battery_telemetry_override_remaining_s',
                     'odom_stamp_s',
+                    'odom_receive_age_s',
+                    'localisation_ok',
                     'motor_temperatures_c',
                 )
             }
             raise ValueError(state['motion_blocked'])
         return state
 
-    def submit(self, owner, op, p):
+    def submit(self, owner, op, p, *, previous_goal_id=None, more_legs=False, survey_pass=False):
         with self.lock:
+            if survey_pass and not (
+                self._onboard_owner(owner)
+                and op == 'goto'
+                and p.get('rolling')
+                and p.get('observation')
+                and p.get('entry_arc_deg') is None
+            ):
+                raise ValueError('only onboard moving survey views support a pass')
+            cruise = None
+            if 'cruise_speed_m_s' in p:
+                if not self._onboard_owner(owner) or op not in ('goto', 'move_by'):
+                    raise ValueError('cruise speed requires an onboard navigation task')
+                p = dict(p)
+                cruise = number(p.pop('cruise_speed_m_s'), 1.0)
+                if cruise < 0.30:
+                    raise ValueError('invalid onboard cruise speed')
+            if self.allow_motion and self.current is None and owner is None and self.owner is None:
+                # A standalone map click may be split into several short legs.
+                # Only the immediately preceding successful leg can continue.
+                previous, self.continuation = self.continuation, None
+                if previous_goal_id is not None:
+                    if (
+                        op != 'goto'
+                        or not previous
+                        or previous_goal_id != previous[0]
+                        or previous[1] != p.get('map_context')
+                        or time.monotonic() > previous[2]
+                    ):
+                        raise ValueError('Go2 map leg is no longer current')
+                elif hasattr(self.hw, 'check_task_mode'):
+                    self.hw.check_task_mode()
             s = self._check(owner)
             now = time.monotonic()
             if op == 'velocity':
@@ -698,6 +970,8 @@ class Controller:
                 goal = target(s, op, p)
                 if p.get('rolling') and not s['rolling_navigation']:
                     raise ValueError('rolling navigation requires onboard footprint checks')
+                if 'entry_arc_deg' in p and (self.drive_model != 'differential' or not stationary(s)):
+                    raise ValueError('Go2 entry arc requires a stationary differential chassis')
                 v = None
                 duration = number(p.get('motion_timeout_s', p.get('timeout_s', 45)), 300)
                 if duration <= 0:
@@ -706,6 +980,7 @@ class Controller:
                 raise ValueError('motion already active')
             key = uuid.uuid4().hex
             self.guard_failure = None
+            self.control_stop_reason = None
             job = dict(id=key, op=op, status='running', motion_timeout_s=duration)
             if len(self.jobs) >= 64:
                 del self.jobs[next(iter(self.jobs))]
@@ -713,11 +988,16 @@ class Controller:
             self.current = dict(
                 id=key,
                 job=job,
+                cruise_speed_m_s=cruise,
                 op=op,
+                more_legs=more_legs is True and owner is None and op == 'goto',
                 goal=goal,
                 position_only=op == 'goto' and p.get('yaw') is None,
                 region=p.get('region'),
                 rolling=p.get('rolling', False),
+                observation=p.get('observation', False),
+                survey_pass=survey_pass,
+                entry_arc_deg=p.get('entry_arc_deg'),
                 velocity=v,
                 deadline=now + duration,
                 context=context(s),
@@ -726,15 +1006,110 @@ class Controller:
             )
             self.navigation = dict(
                 id=key,
+                cruise_speed_m_s=cruise,
                 state='planning' if self.grid else 'executing',
                 target=list(goal) if goal else None,
                 commanded_velocity=[0.0, 0.0, 0.0],
                 motion_timeout_s=duration,
-                arrival_mode='position' if self.current['position_only'] else 'pose',
+                arrival_mode='observation'
+                if self.current['observation']
+                else ('position' if self.current['position_only'] else 'pose'),
             )
             self.worker = threading.Thread(target=self._run, args=(self.current,), daemon=True)
             self.worker.start()
             return dict(job)
+
+    def _observation_route(self, s, task, goal, *, max_turn_deg=None):
+        """A straight, fully observed, forward continuation with a modest heading change."""
+        if not inside_region(goal, task['region']):
+            raise NoObservedCorridor('observation continuation is outside the exploration region')
+        pos = s['position'][:2]
+        bearing = math.atan2(goal[1] - pos[1], goal[0] - pos[0])
+        max_turn = task.get('stream_turn_deg', 20) if max_turn_deg is None else max_turn_deg
+        kind = survey_continuation(pos, s['heading'], task['goal'], goal, max_turn)
+        if (
+            not kind
+            or (kind == 'bend' and not task.get('survey_pass'))
+            or abs(math.remainder(goal[2] - bearing, math.tau)) > math.radians(20)
+        ):
+            raise NoObservedCorridor('observation continuation requires a gentle forward segment')
+        self.grid.check_destination(pos, goal, goal[2], approach=True)
+        if not self.grid.segment_clear(pos, goal[:2]):
+            raise NoObservedCorridor('observation continuation lacks observed segment clearance')
+        if not self.grid.swept_clear(pos, goal[:2], s['heading']):
+            raise NoObservedCorridor('observation continuation lacks swept footprint clearance')
+        if not self.grid.arc_clear(pos, s['heading'], self.last_motion[0], 0.8, task['region']):
+            raise NoObservedCorridor('observation continuation lacks current arc clearance')
+        return [tuple(goal[:2])]
+
+    def append_observation(
+        self, owner, job_id, parameters, *, deadline=None, max_turn_deg=20, handoff_distance_m=0.45
+    ):
+        """In-process native exploration only. This API is never exposed over HTTP."""
+        with self.lock:
+            task = self.current
+            if (
+                not owner
+                or owner != self.autonomy_owner
+                or owner != self.owner
+                or not task
+                or task['id'] != job_id
+                or task['owner'] != owner
+                or task['stop']
+                or task['op'] != 'goto'
+                or not task['rolling']
+                or not task['observation']
+                or task.get('entry_arc_deg') is not None
+                or task.get('terminal') is not None
+                or task.get('queued_observation') is not None
+            ):
+                raise ValueError('only the current native observation job can append one goal')
+            s = self._check(owner)
+            if context(s) != task['context'] or parameters.get('map_context') != task['context']:
+                raise ValueError('observation continuation context changed')
+            if set(parameters) != {'x', 'y', 'yaw', 'map_context'}:
+                raise ValueError('invalid observation continuation parameters')
+            goal = target(s, 'goto', parameters)
+            if not 10 <= number(max_turn_deg, 55) <= 55:
+                raise ValueError('invalid observation continuation turn limit')
+            if not 0.40 <= number(handoff_distance_m, 0.80) <= 0.80:
+                raise ValueError('invalid observation handoff distance')
+            self._observation_route(s, task, goal, max_turn_deg=max_turn_deg)
+            now = time.monotonic()
+            if deadline is not None:
+                number(deadline, now + 900)
+                if deadline <= now or (
+                    task.get('stream_deadline') is not None and task['stream_deadline'] != deadline
+                ):
+                    raise ValueError('invalid observation stream deadline')
+            task.setdefault('stream_deadline', deadline if deadline is not None else task['deadline'])
+            task['stream_turn_deg'] = max_turn_deg
+            task['handoff_distance_m'] = handoff_distance_m
+            task['queued_observation'] = goal
+            task['queued_bend'] = (
+                survey_continuation(s['position'], s['heading'], task['goal'], goal, max_turn_deg) == 'bend'
+            )
+            task['job']['queued_observation'] = list(goal)
+            self.navigation['queued_observation'] = list(goal)
+            return dict(queued=True, job_id=job_id, goal=list(goal))
+
+    def discard_observation(self, owner, job_id):
+        with self.lock:
+            task = self.current
+            if (
+                not owner
+                or owner != self.autonomy_owner
+                or owner != self.owner
+                or not task
+                or task['id'] != job_id
+                or task['owner'] != owner
+            ):
+                return False
+            task.pop('queued_observation', None)
+            task.pop('queued_bend', None)
+            task['job'].pop('queued_observation', None)
+            self.navigation.pop('queued_observation', None)
+            return True
 
     def _plan(self, s, task):
         started = time.monotonic()
@@ -762,6 +1137,63 @@ class Controller:
             fixed_heading=s['heading'] if task['op'] == 'move_by' else None,
         )
 
+    def _poll_extension(self, state, task, endpoint, now):
+        """One speculative search per job. Only the control thread may adopt it."""
+        pos = tuple(state['position'][:2])
+        yaw = state['heading']
+        key = (tuple(task['goal']), tuple(endpoint), self.grid.context)
+        pending = task.get('extension_search')
+        if pending is not None:
+            future, started, origin, heading, original = pending
+            if not future.done():
+                return None
+            task.pop('extension_search')
+            self.navigation['extension_pending'] = False
+            self.navigation['extension_latency_s'] = now - started
+            route = future.result()
+            if not route or original != key or task.get('stop') or now - started > 1.0:
+                return None
+            if math.dist(origin, pos) > 0.25 or abs(math.remainder(yaw - heading, math.tau)) > 0.25:
+                return None
+            # A long or changed path is handled from rest. Never install a
+            # detour based on an older map. Validate the new direct leg on
+            # the current grid before the usual per-command swept arc test.
+            if len(route) != 1 or not self.grid.swept_clear(pos, route[0], yaw):
+                return None
+            if not self.grid.segment_clear(pos, route[0]):
+                return None
+            if route[0] == key[0][:2] and self.drive_model == 'differential':
+                goal = self._planning_goal(state, task)
+                if not self.grid.swept_clear(goal, goal, goal[2]):
+                    return None
+            return route
+        if now - task.get('extension_started', -math.inf) < 0.24:
+            return None
+        grid = self.grid.snapshot()
+        goal = tuple(self._planning_goal(state, task))
+        region = tuple(task['region']) if task.get('region') else None
+        differential = self.drive_model == 'differential'
+        limit = self.path_limit_m
+        future = Future()
+
+        def search():
+            try:
+                result = grid.rolling_route(
+                    pos, yaw, goal, region, differential=differential, max_path_length_m=limit
+                )
+            except ValueError:
+                result = None
+            except Exception as exc:
+                future.set_exception(exc)
+                return
+            future.set_result(result)
+
+        task['extension_search'] = future, now, pos, yaw, key
+        task['extension_started'] = now
+        self.navigation['extension_pending'] = True
+        threading.Thread(target=search, name='go2-route-extension', daemon=True).start()
+        return None
+
     def _planning_goal(self, s, task):
         goal = task['goal']
         if not task.get('position_only'):
@@ -779,7 +1211,9 @@ class Controller:
             return False
         rotation = task.get('op') in ('rotate', 'set_yaw')
         return math.dist(s['position'][:2], goal[:2]) <= (0.15 if rotation else 0.065) and (
-            task.get('position_only') or abs(math.remainder(s['heading'] - goal[2], math.tau)) <= 0.045
+            task.get('position_only')
+            or abs(math.remainder(s['heading'] - goal[2], math.tau))
+            <= (0.045 if rotation else TerminalPose.RELEASE_YAW_TOLERANCE_RAD)
         )
 
     def _waypoint_command(self, s, task, route, index, phase, previous):
@@ -915,16 +1349,31 @@ class Controller:
             and task.get('op') == 'goto'
             and math.dist(s['position'][:2], task['goal'][:2]) <= TerminalPose.ENTER_M
         ):
-            terminal = task['terminal'] = TerminalPose(
+            arrival = ObservationPose if task.get('observation') else TerminalPose
+            terminal = task['terminal'] = arrival(
                 task['goal'], task.get('position_only', False), s, time.monotonic()
+            )
+            if task.get('observation'):
+                terminal.onboard_view = self._onboard_owner(task.get('owner'))
+            terminal.scan_turn = bool(
+                task.get('observation')
+                and self._onboard_owner(task.get('owner'))
+                and math.dist(task['goal'][:2], s['position'][:2]) <= 0.02
+                and abs(math.remainder(task['goal'][2] - s['heading'], math.tau)) <= math.radians(92)
             )
         return terminal
 
     def _run(self, task):
         error = None
+        arc = None
+        route_blocked = False
+        view_shifted = False
+        inspection_required = False
         claimed = False
+        handover_failure = None
         best = {}
         progress = time.monotonic()
+        stalled_at = None
         settled = None
         route, route_index, replans = [], 0, 0
         replan_burst, replan_budget_at = 0, 0.0
@@ -934,9 +1383,9 @@ class Controller:
         fixed = task['op'] == 'move_by'
         stopped_for_obstacle = None
         destination_wait_at = None
-        extended_at = -math.inf
         extensions = 0
         travelled = 0.0
+        segment_offset = 0.0
         entry = pivot = pocket = None
         corner_entry = False
         initial_pending = False
@@ -953,11 +1402,29 @@ class Controller:
                 if task['stop']:
                     return
                 initial = self._check(task['owner'])
+                survey_origin = tuple(initial['position'][:2]) if task.get('survey_pass') else None
                 if self.grid:
                     if not self.mapping:
                         self.grid.update(self.hw.frame())
                     self.grid.mark_support(initial['position'])
-                    if task['goal'] is not None:
+                    if task.get('entry_arc_deg') is not None:
+                        arc = EntryArc(initial['position'], initial['heading'], task['entry_arc_deg'])
+                        if (
+                            not stationary(initial)
+                            or math.dist(arc.endpoint, task['goal'][:2]) > 0.04
+                            or abs(math.remainder(arc.end_heading - task['goal'][2], math.tau)) > 0.05
+                            or not arc.clear(self.grid, task['region'])
+                        ):
+                            raise NoObservedCorridor('Go2 entry arc not available on the onboard grid')
+                        self.navigation.update(
+                            state='executing',
+                            rolling=True,
+                            phase='entry_arc_start',
+                            entry_arc_deg=arc.degrees,
+                            route=[arc.pose(i / 10)[0] for i in range(1, 7)],
+                        )
+                        last_position = initial['position'][:2]
+                    elif task['goal'] is not None:
                         recovery = self._buffer_recovery(initial, task)
                         if recovery is not None:
                             recoveries += 1
@@ -987,10 +1454,15 @@ class Controller:
                         )
                         last_position = initial['position'][:2]
             claimed = True
-            self.hw.route(True)
+            try:
+                self.hw.route(True)
+            except HandoverError as exc:
+                handover_failure = exc.details
+                raise
             while True:
                 if (
                     stopped_for_obstacle is not None
+                    or arc is not None
                     or initial_pending
                     or recovery is not None
                     or arrival_settled_at is not None
@@ -1014,13 +1486,123 @@ class Controller:
                         raise ValueError('Go2 motion timed out')
                     if task['rolling']:
                         pos = s['position'][:2]
+                        # A sustained forward command with no measured displacement
+                        # can indicate a snag below the LiDAR slice. Never auto-retry.
+                        if not task.get('observation') or self.last_motion[0][0] < 0.20:
+                            stalled_at = None
+                        elif stalled_at is None or math.dist(pos, stalled_at[1]) >= 0.015:
+                            stalled_at = now, tuple(pos)
+                        elif now - stalled_at[0] >= 1.25:
+                            raise DriveStalled(
+                                'Go2 sustained drive without displacement; inspect feet and cables'
+                            )
                         travelled += math.dist(last_position, pos)
                         last_position = pos
-                        if travelled > self.path_limit_m:
+                        if travelled - segment_offset > self.path_limit_m:
                             raise ValueError('Go2 rolling path exceeds distance budget')
                         if travelled - replan_budget_at > 0.75:
                             replan_burst, replan_budget_at = 0, travelled
                         self.navigation['travelled_m'] = travelled
+                        self.navigation['segment_travelled_m'] = travelled - segment_offset
+                    queued = task.get('queued_observation')
+                    bend = task.get('queued_bend', False)
+                    if (
+                        queued is not None
+                        and arc is None
+                        and recovery is None
+                        and not initial_pending
+                        and stopped_for_obstacle is None
+                        and entry is None
+                        and pivot is None
+                        and task.get('terminal') is None
+                        and arrival_settled_at is None
+                        and (
+                            math.dist(s['position'][:2], task['goal'][:2])
+                            <= task.get('handoff_distance_m', 0.45)
+                            or (bend and math.dist(s['position'][:2], survey_origin) >= 0.15)
+                        )
+                    ):
+                        self.discard_observation(task['owner'], task['id'])
+                        try:
+                            next_route = self._observation_route(s, task, queued)
+                        except (ValueError, NoGroundPath) as exc:
+                            # The old destination remains authoritative and stops normally.
+                            self.navigation['continuation_rejected'] = str(exc)
+                        else:
+                            observed = dict(
+                                rerouted=bend,
+                                position=list(s['position']),
+                                heading=s['heading'],
+                                target=list(task['goal']),
+                                odom_stamp_s=s.get('odom_stamp_s'),
+                            )
+                            task['job'].setdefault('observations', []).append(observed)
+                            task['goal'] = queued
+                            # Only a validated native handoff starts a new bounded leg.
+                            # Preserve total travel for diagnostics and manager budgeting.
+                            segment_offset = travelled
+                            if survey_origin is not None:
+                                survey_origin = tuple(s['position'][:2])
+                            task['job']['current_goal'] = list(queued)
+                            task['deadline'] = min(task['stream_deadline'], now + 180)
+                            task.pop('terminal', None)
+                            route, route_index = next_route, 0
+                            entry = pivot = pocket = None
+                            corner_entry = initial_pending = False
+                            destination_wait_at = arrival_settled_at = settled = None
+                            task.pop('extension_started', None)
+                            extensions = terminal_retries = 0
+                            phase = None
+                            best.clear()
+                            progress = now
+                            initial = s
+                            for key in ('terminal', 'continuation_rejected'):
+                                self.navigation.pop(key, None)
+                            self.navigation.update(
+                                target=list(queued),
+                                route=route,
+                                partial=False,
+                                phase='observation_continuation',
+                                state='executing',
+                                observation_passes=len(task['job']['observations']),
+                            )
+                    if arc is not None:
+                        if travelled > 0.90:
+                            raise ValueError('Go2 entry arc exceeded its local travel bound')
+                        v, name = arc.command(
+                            s, self.grid, self.limits, previous_velocity, now - last_tick, now, task['region']
+                        )
+                        v = limit_delayed_scan(s, v, task.get('cruise_speed_m_s'))
+                        self.navigation.update(phase=name, commanded_velocity=list(v), tick_s=now - last_tick)
+                        self._move_checked(task, v)
+                        previous_velocity, last_tick = v, now
+                        if arc.done:
+                            break
+                        continue
+                    # A moving survey samples the actual pose. With no valid
+                    # continuation, finish the pass before entering precision
+                    # control. The manager verifies rest and takes a new scan.
+                    if (
+                        survey_origin is not None
+                        and task.get('terminal') is None
+                        and previous_velocity[0] > 0
+                        and recovery is None
+                        and entry is None
+                        and pivot is None
+                        and not initial_pending
+                        and stopped_for_obstacle is None
+                    ):
+                        remaining = math.dist(s['position'][:2], task['goal'][:2])
+                        if (
+                            remaining <= TerminalPose.ENTER_M
+                            and math.dist(survey_origin, task['goal'][:2]) - remaining >= 0.10
+                        ):
+                            self._move_checked(task, (0.0, 0.0, 0.0))
+                            task['job']['survey_stop'] = list(s['position'][:2])
+                            self.navigation.update(
+                                phase='survey_resample', commanded_velocity=[0.0, 0.0, 0.0]
+                            )
+                            break
                     terminal = self._terminal(s, task)
                     if terminal is not None:
                         # Local arrival owns the rest of this goal, including
@@ -1037,6 +1619,7 @@ class Controller:
                             now,
                             task['region'],
                         )
+                        v = limit_delayed_scan(s, v, task.get('cruise_speed_m_s'))
                         self.navigation.update(
                             state='terminal',
                             phase=name,
@@ -1072,8 +1655,11 @@ class Controller:
                             or abs(math.remainder(s['heading'] - recovery.heading, math.tau)) > math.pi / 2
                         ):
                             raise ValueError('Go2 bounded margin recovery exceeded its limit')
-                        clear = self.grid.swept_clear(s['position'], s['position'], s['heading'])
                         remaining = recovery.remaining_s(s['position'], s['heading'])
+                        if recovery.clear_at is None and remaining > 0:
+                            clear = recovery.clear_for_braking(self.grid, s['position'], s['heading'])
+                        else:
+                            clear = self.grid.swept_clear(s['position'], s['position'], s['heading'])
                         if clear or remaining <= 0 or recovery.clear_at is not None:
                             self._move_checked(task, (0.0, 0.0, 0.0))
                             previous_velocity = (0.0, 0.0, 0.0)
@@ -1094,6 +1680,10 @@ class Controller:
                                 debt = len((cells & self.grid.occupied) | (cells - self.grid.free))
                                 route_available = self._normal_route_available(s, task)
                                 if debt >= len(recovery.occupied | recovery.unknown) and not route_available:
+                                    if not recovery.occupied and not cells & self.grid.occupied:
+                                        raise NoObservedCorridor(
+                                            'Go2 turn ended with an unobserved outer margin'
+                                        )
                                     raise ValueError('Go2 recovery ended without reducing its margin overlap')
                                 self.navigation['recovery_route_available'] = route_available
                                 self.navigation['recovery_partial_progress'] = True
@@ -1111,6 +1701,7 @@ class Controller:
                             )
                             continue
                         v = ramp(previous_velocity, recovery.velocity, now - last_tick, self.limits)
+                        v = limit_delayed_scan(s, v, task.get('cruise_speed_m_s'))
                         rejection = {}
                         if not recovery_safe(
                             self.grid,
@@ -1124,7 +1715,32 @@ class Controller:
                             diagnostics=rejection,
                         ):
                             self.navigation['recovery_rejection'] = rejection
-                            raise ValueError('Go2 recovery rejected: ' + rejection['reason'])
+                            if rejection['reason'] == 'measured_clearance_decreased' and recoveries < 2:
+                                # Brake before evaluating a new measured start.
+                                # The next escape must pass the complete kernel;
+                                # never keep driving the rejected prediction.
+                                self._move_checked(task, (0.0, 0.0, 0.0))
+                                previous_velocity = (0.0, 0.0, 0.0)
+                                recovery = None
+                                initial_pending = True
+                                initial_error = 'Go2 recovery rejected: ' + rejection['reason']
+                                initial_started = now
+                                initial_retry_at = now + 0.25
+                                initial_retry_generation = self.grid.generation
+                                route = []
+                                entry = pivot = pocket = None
+                                route_index = 0
+                                best.clear()
+                                phase = None
+                                progress = last_tick = now
+                                self.navigation.update(
+                                    state='braking',
+                                    phase='recovery_reobserve',
+                                    route=[],
+                                    commanded_velocity=[0.0, 0.0, 0.0],
+                                )
+                                continue
+                            raise NoObservedCorridor('Go2 recovery rejected: ' + rejection['reason'])
                         previous_velocity, last_tick = v, now
                         self.navigation.update(
                             state='recovering',
@@ -1249,16 +1865,8 @@ class Controller:
                                 partial = route[-1] != task['goal'][:2]
                                 self.navigation.update(route=route)
                         elif partial and stopped_for_obstacle is None:
-                            if (
-                                remaining <= 0.65
-                                and now - extended_at > 0.24
-                                and self.grid.segment_clear(pos, route[route_index])
-                            ):
-                                extended_at = now
-                                try:
-                                    new = self._plan(s, task)
-                                except ValueError:
-                                    new = None
+                            if remaining <= 0.65 and self.grid.segment_clear(pos, route[route_index]):
+                                new = self._poll_extension(s, task, route[-1], now)
                                 if new and (
                                     new[-1] == task['goal'][:2]
                                     or math.dist(new[-1], task['goal'][:2]) + 0.18
@@ -1386,6 +1994,7 @@ class Controller:
                                 v = (v[0] * cap / speed, v[1] * cap / speed, v[2])
                     self.navigation['tick_s'] = now - last_tick
                     v = ramp(previous_velocity, v, now - last_tick, self.limits)
+                    v = limit_delayed_scan(s, v, task.get('cruise_speed_m_s'))
                     if self.grid:
                         if corridor and v[2]:
                             corridor = self.grid.arc_clear(
@@ -1419,7 +2028,7 @@ class Controller:
                             )
                             settled = None
                             if task['op'] not in ('goto', 'move_by'):
-                                raise ValueError('ground corridor blocked or no longer observed')
+                                raise NoObservedCorridor('ground corridor blocked or no longer observed')
                             if stopped_for_obstacle is None:
                                 stopped_for_obstacle = (now, self.grid.generation)
                                 self.navigation['obstacle_stops'] = replans + 1
@@ -1471,7 +2080,7 @@ class Controller:
                                 continue
                             destination_wait_at = None
                             if replan_burst >= 3:
-                                raise ValueError('ground corridor blocked or no longer observed')
+                                raise NoObservedCorridor('ground corridor blocked or no longer observed')
                             try:
                                 route = self._plan(s, task)
                             except ValueError:
@@ -1555,6 +2164,24 @@ class Controller:
                                     break
                         else:
                             settled = None
+                        if (
+                            entry is not None
+                            and pivot is None
+                            and resample_turn_approach(
+                                s,
+                                task.get('observation'),
+                                phase,
+                                residual,
+                                v,
+                                math.dist(pos, initial['position'][:2]),
+                                now - progress,
+                            )
+                        ):
+                            # Reject only the temporary view. The manager waits
+                            # for release and fresh support before replanning.
+                            raise NoObservedCorridor(
+                                'short survey turn approach settled; choose another view'
+                            )
                         if settled is None and now - progress > 3.5:
                             raise ValueError('Go2 blocked or not making progress')
                     previous_velocity, last_tick = v, now
@@ -1563,29 +2190,60 @@ class Controller:
                 time.sleep(0.05)
         except Exception as exc:
             error = str(exc)
+            inspection_required = isinstance(exc, DriveStalled)
+            view_shifted = isinstance(exc, ObservationShifted)
+            route_blocked = isinstance(
+                exc, (NoGroundPath, NoObservedCorridor, DestinationOccupied, NoTurnSpace)
+            ) or (
+                isinstance(exc, NoStartSpace)
+                and task['op'] == 'move_by'
+                and self._onboard_owner(task['owner'])
+            )
         finally:
             with self.lock:
                 task['stop'], cancelled = True, task['stop']
+                task.pop('queued_observation', None)
+                task['job'].pop('queued_observation', None)
             if claimed:
                 with self.watch_lock:
-                    for fn, args in (
-                        (self._move_checked, (task, (0.0, 0.0, 0.0))),
-                        (self.hw.route, (False,)),
-                    ):
-                        try:
-                            fn(*args)
-                        except Exception as exc:
-                            self.fault = error = 'Stop or release unconfirmed: ' + str(exc)
-                    task['released'] = True
+                    self._release_after_job(task)
+                    if self.fault:
+                        error = self.fault
             with self.lock:
                 job = task['job']
+                if task.get('release_failures'):
+                    job['release_failures'] = list(task['release_failures'])
+                    job['release_confirmed'] = bool(task.get('released') and not self.fault)
+                    self.navigation.update(
+                        release_failures=job['release_failures'], release_confirmed=job['release_confirmed']
+                    )
                 job['status'] = 'error' if error else 'cancelled' if cancelled else 'done'
+                if job['status'] == 'done' and task.get('more_legs'):
+                    self.continuation = (job['id'], task['context'], time.monotonic() + 3.0)
                 self.navigation.update(
                     state='failed' if error else 'cancelled' if cancelled else 'arrived',
                     commanded_velocity=[0.0, 0.0, 0.0],
                 )
                 if error:
                     job['error'] = {'message': error}
+                    if handover_failure:
+                        job['error']['handover'] = handover_failure
+                        # The first nonzero write follows a successful claim.
+                        # A missed claim reply may be reconsidered only after
+                        # BOTH the zero write and the release returned success.
+                        if (
+                            handover_failure['code'] == 3104
+                            and handover_failure['stage'] in ('switch check', 'acquire')
+                            and self._onboard_owner(task['owner'])
+                            and not (self.fault or self.guard_failure or cancelled)
+                        ):
+                            job['error']['handover_timeout_released'] = True
+                    if inspection_required:
+                        job['error']['inspection_required'] = True
+                    if route_blocked and not (self.fault or self.guard_failure or cancelled):
+                        job['error']['route_blocked'] = True
+                    if view_shifted and not (self.fault or self.guard_failure or cancelled):
+                        job['error']['view_shifted'] = True
                     if task.get('terminal') is not None:
                         self.navigation['terminal'] = task['terminal'].record(time.monotonic())
                         job['error']['terminal'] = self.navigation['terminal']
@@ -1595,14 +2253,19 @@ class Controller:
                         job['error']['guard_sample'] = dict(self.guard_failure)
                     self.navigation['error'] = error
                     if self.grid and task['goal'] is not None:
-                        job['error']['goal_footprint'] = self.grid.footprint_diagnostics(task['goal'])
+                        job['error']['goal_footprint'] = self.grid.footprint_diagnostics(
+                            task['goal'], task['goal'][2]
+                        )
                         job['error']['goal_evidence'] = self.grid.destination_evidence(
                             task['goal'], task['goal'][2] if self.drive_model == 'differential' else None
                         )
                         state = self.hw.state()
                         if state.get('position'):
                             job['error']['current_footprint'] = self.grid.footprint_diagnostics(
-                                state['position']
+                                state['position'], state.get('heading')
+                            )
+                            job['error']['current_evidence'] = self.grid.destination_evidence(
+                                state['position'], state.get('heading')
                             )
                 self.current = None
 

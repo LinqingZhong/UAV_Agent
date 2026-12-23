@@ -58,6 +58,13 @@ class BackgroundMap:
                     continue
                 supported = True
                 frame = self.hardware.frame()
+                if frame.get('status') == 'stale':
+                    # The sensor can recover before the next published grid.
+                    # Keep this a recoverable freshness stop, rather than
+                    # passing an unavailable frame to the geometry validator.
+                    with self.lock:
+                        self.error = 'validated ground scan is stale'
+                    continue
                 ctx = frame.get('context') or {}
                 context = (ctx.get('session'), ctx.get('frame'), ctx.get('epoch'))
                 if self.grid.context not in (None, context) and frame.get('status') == 'ready':

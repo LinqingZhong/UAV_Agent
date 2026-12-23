@@ -4,8 +4,9 @@
   "mission": {
     "max_distance_m": 200,
     "instruction": "查看状态",
-    "timeout_s": 300,
-    "exploration": {"max_actions": 48, "max_leg_m": 1.5, "return_time_reserve_s": 60}
+    "timeout_s": 900,
+    "return_time_reserve_s": 120,
+    "exploration": {"max_actions": 160, "max_leg_m": 3.0, "spacing_m": 0.4}
   },
   "waypoint_timeout_s": 240,
   "saved_maps": {"directory": "../maps/survey"},

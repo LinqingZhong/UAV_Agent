@@ -138,7 +138,7 @@ function updateComposer() {
   const busy = state.activeRuns.find(run => targets.includes(run.device));
   const offline = targets.some(id => !state.devices.get(id)?.online || !state.configured.includes(id));
   const ground = targets.length > 0 && targets.every(id => state.devices.get(id)?.provider === 'go2');
-  $('instruction').placeholder = ground ? '例如：查看状态，读取雷达，拍照' : '例如：查看当前无人机状态';
+  $('instruction').placeholder = ground ? '例如：全局建图，保存地图 Hall' : '例如：查看当前无人机状态';
   $('submit-run').disabled = unavailable || !targets.length || offline || Boolean(busy)
     || !$('instruction').value.trim();
   const help = busy
@@ -415,6 +415,7 @@ async function refresh() {
     state.activeRuns = root.active_runs || (root.active ? [root.active] : []);
     // A failed telemetry refresh must not suppress a connected page's heartbeats.
     state.devices = new Map((fleet?.devices || []).map((device) => [device.id, device]));
+    if (fleet) window.groundPanel?.updateDevices(fleet.devices);
     state.connected = true;
     if (!fleet) notify('设备遥测暂不可用，请检查连接');
     if (!state.selected && state.sessions.length) selectSession(root.active?.session_id || state.sessions[0].id);

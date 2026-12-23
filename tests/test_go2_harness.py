@@ -129,7 +129,9 @@ class GroundSimulation(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['status'], 'completed', result)
                 self.assertEqual(sent[0], (5, 0, 0))
                 self.assertEqual(sent[-1], (0, 0, 0.47))
-                self.assertEqual(len(sent), 2)
+                # A return longer than the live scan radius may use observed
+                # trail positions before restoring the final home heading.
+                self.assertGreaterEqual(len(sent), 2)
 
     async def test_cancel_in_flight_goal(self):
         room = self.room('导航到(2,0)，拍照')
@@ -213,7 +215,8 @@ class GroundSimulation(unittest.IsolatedAsyncioTestCase):
         result = await agent.run()
         self.assertEqual(result['status'], 'completed', result)
         self.assertIsNone(sent[0].get('yaw'))
-        self.assertEqual(sent[1]['yaw'], 0.47)
+        self.assertTrue(all(p.get('yaw') is None for p in sent[1:-1]))
+        self.assertEqual(sent[-1]['yaw'], 0.47)
         self.assertFalse(result['results'][0]['heading_required'])
 
     async def test_waypoint_completion_is_rechecked_after_release(self):

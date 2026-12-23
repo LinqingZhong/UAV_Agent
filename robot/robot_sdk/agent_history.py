@@ -46,9 +46,14 @@ class AgentHistory:
             # Historical runs predate the selector. Leave their actual mode unknown.
             if 'vision_mode' not in {row['name'] for row in self.db.execute('PRAGMA table_info(runs)')}:
                 self.db.execute('ALTER TABLE runs ADD COLUMN vision_mode TEXT')
+            if 'native_task' not in {row['name'] for row in self.db.execute('PRAGMA table_info(runs)')}:
+                self.db.execute('ALTER TABLE runs ADD COLUMN native_task TEXT')
             self.db.execute("""UPDATE runs SET status = 'unverified', intent = COALESCE(intent, 'stop'),
                                error = '控制台已重启，等待真机状态确认'
-                               WHERE acquired = 1""")
+                               WHERE acquired = 1 AND native_task IS NULL""")
+            self.db.execute("""UPDATE runs SET status = 'running',
+                               error = '正在重新观察机载自主任务'
+                               WHERE acquired = 1 AND native_task IS NOT NULL AND intent IS NULL""")
             self.db.execute("""UPDATE runs SET status = 'cancelled', error = '控制台在预检期间重启'
                                WHERE acquired = 0 AND status IN ('preflight', 'stopping', 'landing')""")
 

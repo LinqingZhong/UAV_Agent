@@ -54,7 +54,10 @@ class SurveyPanel {
   find(name) { return this.root.querySelector("#survey-" + name); }
 
   updateDevices(devices) {
-    this.devices = devices.filter(device => ["owl", "demo", "go2"].includes(device.provider));
+    this.devices = devices.filter(device => ["owl", "demo"].includes(device.provider));
+    this.empty = !this.devices.length;
+    this.root.hidden = this.empty || !this.state;
+    if (this.empty) this.unavailable.hidden = true;
     const ids = this.devices.map(device => device.id);
     if (ids.join() !== [...this.device.options].slice(1).map(option => option.value).join()) {
       const previous = this.device.value;
@@ -69,8 +72,6 @@ class SurveyPanel {
 
   sliceHeight() {
     if (this.target) return this.target.xyz[2];
-    if (this.devices.some(d => d.id === this.device.value && d.provider === "go2"))
-      return this.selectedPose()?.position?.[2] ?? 0.32;
     const locked = this.height.valueAsNumber;
     return Number.isFinite(locked) ? locked : (this.selectedPose()?.position?.[2] ?? 1);
   }
@@ -82,14 +83,14 @@ class SurveyPanel {
   }
 
   async refresh() {
-    if (this.loading || this.busy || document.hidden) return;
+    if (this.empty || this.loading || this.busy || document.hidden) return;
     const version = this.version;
     this.loading = true;
     try {
       const state = this.checkVersion(await this.request("/api/survey", { signal: AbortSignal.timeout(3000) }));
       if (version !== this.version) return;
       this.state = state;
-      this.root.hidden = false;
+      this.root.hidden = Boolean(this.empty);
       this.unavailable.hidden = true;
       if (this.target && (this.target.activation !== state.activation || this.target.token !== this.selectedPose()?.token)) {
         this.target = null;
@@ -216,13 +217,11 @@ class SurveyPanel {
         : pose?.message || "等待实时雷达扫描");
       return item;
     }));
-    const ground = this.devices.some(d => d.id === this.device.value && d.provider === "go2");
-    this.height.disabled = ground;
-    this.height.placeholder = this.selectedPose()?.position?.[2]?.toFixed(2) || (ground ? "0.32" : "1.00");
+    this.height.placeholder = this.selectedPose()?.position?.[2]?.toFixed(2) || "1.00";
     this.find("target").textContent = this.target
       ? "航点 " + this.target.xyz.map(v => v.toFixed(2)).join(", ") + " m"
       : this.selectedPose()?.ready && !this.selectedPose().can_navigate
-        ? ground ? "已定位。请确认 Go2 允许运动、避障就绪并解锁控制。" : "已定位。发送航点前需起飞、解锁控制并确认 EGO 就绪。"
+        ? "已定位。发送航点前需起飞、解锁控制并确认 EGO 就绪。"
         : "在绿色的已观测空闲区选点。";
     if (this.map3d) {
       const markers = this.devices.filter(d => poses[d.id]?.ready && poses[d.id].position)

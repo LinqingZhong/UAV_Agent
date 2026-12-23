@@ -20,12 +20,13 @@
       "ssh_user": "unitree",
       "windows_credential": true,
       "dds_interface": "eth0",
+      "registered_lidar_origin_m": [0.28216, 0.0, -0.02467],
       "allow_motion": false,
       "motion_limits": {
-        "max_speed_m_s": 0.5,
+        "max_speed_m_s": 1.0,
         "max_yaw_rate_rad_s": 1.0471975511965976,
-        "min_speed_m_s": 0.22,
-        "min_yaw_rate_rad_s": 0.52,
+        "min_speed_m_s": 0.5,
+        "min_yaw_rate_rad_s": 0.5235987755982988,
         "acceleration_m_s2": 0.60
       },
       "navigation": {"enabled": true, "cell_m": 0.05, "clearance_m": 0.40, "side_clearance_m": 0.05, "max_path_length_m": 200, "obstacle_height_min_m": -0.20, "obstacle_height_max_m": 0.30, "ground_clearance_m": 0.04, "footprint_mode": "rounded"}
